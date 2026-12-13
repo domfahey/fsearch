@@ -104,6 +104,10 @@ the client's `cwd`. A relative `cwd` starts at the daemon's home directory.
 Without `cwd`, single-file grep uses `in` if present. The other paths
 default to the home directory.
 
+`git:modified` and `git:staged` can list deleted files. Ask for `"git": true`
+to see the status. Deleted paths have zero size and modification time in
+the response and are omitted from metadata filters and content searches.
+
 For coding agents, `fsearch mcp` is an MCP server on stdio with
 `find_files`, `grep` and `multi_grep`.
 

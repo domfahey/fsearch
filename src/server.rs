@@ -340,7 +340,7 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
                 cx.git.load(&[d, b"/."].concat());
             }
             let top = frecent(cx, q.scope.as_deref(), fsearch::query::now_secs());
-            let hits = top.into_iter().filter_map(|(p, s)| Some(Found { score: (s * 100.0) as i32, ..found(&q, &p)? }));
+            let hits = top.into_iter().filter_map(|(p, s)| Some(Found { score: (s * 100.0) as i32, ..found(&q, &p, false)? }));
             Ok(Reply::Hits(hits.take(q.limit).collect(), 0, None, v.get("git") == Some(&Value::Bool(true))))
         }
         "git" => {
@@ -383,7 +383,7 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
             let reranks = x.boost || x.near.is_some();
             let (limit, want) = (q.limit, if reranks { x.offset.saturating_add(q.limit).max(RERANK) } else { x.offset.saturating_add(q.limit) });
             let (mut found, cut) = if x.listed() {
-                let mut all = from_git(cx, &q, &x, want.saturating_add(1));
+                let mut all = from_git(cx, &q, &x, want.saturating_add(1), true);
                 all.retain(|f| x.keep(&cx.git, &path(f)));
                 (all, false)
             } else {
@@ -572,18 +572,18 @@ impl Extras {
 /// matches them, best first. A folder git lists whole (untracked, ignored)
 /// is searched within the scope, at most MAX_DIRS of them, and at most
 /// `want` hits from each.
-fn from_git(cx: &Ctx, q: &Query, x: &Extras, want: usize) -> Vec<Found> {
+fn from_git(cx: &Ctx, q: &Query, x: &Extras, want: usize, include_deleted: bool) -> Vec<Found> {
     let deadline = Instant::now() + GIT_WAIT;
     let pass = |bits: u8| x.sels.iter().filter(|(s, neg)| !neg && s.listed()).all(|(s, _)| s.test(Some(bits)));
     let (mut out, mut dirs) = (Vec::new(), Vec::new());
     for r in repos_at(cx, x.base(q)) {
         let Some(snap) = r.snap(deadline.saturating_duration_since(Instant::now())) else { continue };
-        for (rel, _) in snap.files.iter().chain(&snap.dirs).filter(|(_, b)| pass(**b)) {
+        for (rel, &bits) in snap.files.iter().chain(&snap.dirs).filter(|(_, b)| pass(**b)) {
             let path = [&r.root[..], b"/", rel].concat();
             if !cx.engine.in_root(&path) {
                 continue;
             }
-            if let Some(f) = found(q, &path) {
+            if let Some(f) = found(q, &path, include_deleted && bits & git::DELETED != 0) {
                 out.push(f);
             }
             if snap.dirs.contains_key(rel) {
@@ -630,21 +630,27 @@ fn within(path: &[u8], dir: &[u8]) -> bool {
     path.starts_with(dir) && (path.len() == dir.len() || dir.ends_with(b"/") || path[dir.len()] == b'/')
 }
 
-/// A path as a hit, if it exists and the query matches it.
-fn found(q: &Query, path: &[u8]) -> Option<Found> {
+/// Only a Git name listing can supply a deleted path. It has no size or
+/// modification time to match against a metadata filter.
+fn found(q: &Query, path: &[u8], deleted: bool) -> Option<Found> {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
-    let t = m.file_type();
-    let kind = if t.is_dir() {
-        KIND_DIR
-    } else if t.is_symlink() {
-        KIND_LINK
-    } else if t.is_file() {
-        KIND_FILE
-    } else {
-        KIND_OTHER
+    let (kind, size, mtime) = match std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path)) {
+        Ok(m) => {
+            let t = m.file_type();
+            let kind = if t.is_dir() {
+                KIND_DIR
+            } else if t.is_symlink() {
+                KIND_LINK
+            } else if t.is_file() {
+                KIND_FILE
+            } else {
+                KIND_OTHER
+            };
+            (kind, m.size(), m.mtime().clamp(0, u32::MAX as i64) as u32)
+        }
+        Err(e) if deleted && e.kind() == std::io::ErrorKind::NotFound && q.size == (0, u64::MAX) && q.mtime == (0, u32::MAX) => (KIND_FILE, 0, 0),
+        Err(_) => return None,
     };
-    let (size, mtime) = (m.size(), m.mtime().clamp(0, u32::MAX as i64) as u32);
     let score = q.match_path(path, kind, size, mtime)?;
     Some(Found { path: PathBuf::from(std::ffi::OsStr::from_bytes(path)), kind, size, mtime, score })
 }
@@ -985,7 +991,7 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
     } else if x.listed() {
         // Only the files git lists (modified...), newest first: read them.
         x.ready(cx, &q)?;
-        let mut paths = from_git(cx, &q.clone_for_scan(), &x, MAX_GREP);
+        let mut paths = from_git(cx, &q.clone_for_scan(), &x, MAX_GREP, false);
         paths.retain(|f| f.kind & 3 == KIND_FILE && f.size <= fsearch::content::MAX_REPO_FILE && x.keep(&cx.git, f.path.as_os_str().as_bytes()));
         paths.sort_by_key(|f| std::cmp::Reverse(f.mtime));
         let paths: Vec<Vec<u8>> = paths.into_iter().map(|f| f.path.as_os_str().as_bytes().to_vec()).collect();
@@ -1356,6 +1362,24 @@ mod tests {
         let re = glob_regex("[.-0].rs", b"/p").unwrap();
         assert!(re.is_match(b"/p/..rs") && re.is_match(b"/p/0.rs"));
         assert!(!re.is_match(b"/p//.rs"));
+    }
+
+    #[test]
+    fn only_git_deletions_can_match_a_missing_path() {
+        let dir = test_dir("deleted");
+        let file = dir.join("removed.rs");
+        let path = file.as_os_str().as_bytes();
+        let hit = |s, deleted| found(&Query::parse(s, "/h").unwrap(), path, deleted);
+        assert!(hit("removed ext:rs", false).is_none());
+        let f = hit("removed ext:rs", true).unwrap();
+        assert_eq!((f.path, f.kind, f.size, f.mtime), (file.clone(), KIND_FILE, 0, 0));
+        for s in ["kind:dir", "ext:txt", "size:<10b", "mtime:>1d", "in:/elsewhere"] {
+            assert!(hit(s, true).is_none(), "{s}");
+        }
+        // A recreated file has real metadata even before the status refresh.
+        std::fs::write(&file, b"restored").unwrap();
+        assert_eq!(hit("size:>1b", true).unwrap().size, 8);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
