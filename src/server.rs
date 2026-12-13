@@ -322,10 +322,11 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
                 _ => return Err("open needs a path (or paths)".into()),
             };
             let now = fsearch::query::now_secs();
+            let cwd = request_cwd(v, engine.home());
             let scores: Vec<f32> = paths
                 .iter()
                 .map(|p| {
-                    let path = real(p, engine.home());
+                    let path = real(&request_path(p, engine.home(), cwd.as_deref()));
                     if engine.in_root(&path) { cx.frecency.open(&path, now) } else { 0.0 }
                 })
                 .collect();
@@ -346,7 +347,7 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
             // The repo holding a folder, its status read in the background
             // (`fsearch mcp` asks at start, so the first search has it).
             let p = v.get("path").and_then(Value::as_str).ok_or("git needs a path")?;
-            let dir = real(p, engine.home());
+            let dir = real(&request_path(p, engine.home(), request_cwd(v, engine.home()).as_deref()));
             if !engine.in_root(&dir) {
                 return Err("folder outside FSEARCH_ROOT".into());
             }
@@ -448,7 +449,8 @@ const MAX_DIRS: usize = 64;
 
 impl Extras {
     fn parse(v: &Value, q: &mut Query, sels: Vec<(git::Sel, bool)>, glob_op: bool, grep: bool, home: &str) -> Result<Extras, String> {
-        let cwd = v.get("cwd").and_then(Value::as_str).map(|p| real(p, home));
+        let cwd = request_cwd(v, home);
+        let near = v.get("near").and_then(Value::as_str).map(|p| real(&request_path(p, home, cwd.as_deref())));
         // `cursor` too, except in a grep: there it is where the content
         // index's ranking resumes (see `grep`), not a count of files shown.
         let at = v.get("offset").or(v.get("cursor").filter(|_| !grep));
@@ -461,7 +463,7 @@ impl Extras {
             sels,
             cwd,
             boost: v.get("boost") == Some(&Value::Bool(true)),
-            near: v.get("near").and_then(Value::as_str).map(|p| real(p, home)),
+            near,
         };
         if let Some(o) = at {
             // Past what a page can be fetched from, every page is empty.
@@ -658,22 +660,22 @@ fn git_root(dir: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// A path as the index has it: `~` expanded, symlinks resolved.
-fn real(p: &str, home: &str) -> Vec<u8> {
-    let p = if p == "~" {
-        home.to_string()
-    } else if let Some(rest) = p.strip_prefix("~/") {
-        format!("{}/{rest}", home.trim_end_matches('/'))
-    } else {
-        p.to_string()
-    };
-    std::fs::canonicalize(&p).map_or_else(
-        |_| {
-            let t = p.trim_end_matches('/');
-            if t.is_empty() && p.starts_with('/') { b"/".to_vec() } else { t.as_bytes().to_vec() }
-        },
-        |c| c.as_os_str().as_bytes().to_vec(),
-    )
+/// Relative paths belong to the client. A daemon can start in any directory.
+fn request_path(p: &str, home: &str, base: Option<&[u8]>) -> PathBuf {
+    if p.starts_with('/') || p == "~" || p.starts_with("~/") {
+        return fsearch::query::expand_home(p, home).into();
+    }
+    let base = base.unwrap_or(home.as_bytes());
+    Path::new(std::ffi::OsStr::from_bytes(if base.is_empty() { b"/" } else { base })).join(p)
+}
+
+fn request_cwd(v: &Value, home: &str) -> Option<Vec<u8>> {
+    v.get("cwd").and_then(Value::as_str).map(|p| real(&request_path(p, home, None)))
+}
+
+/// Use the path held by the index. A missing path can still be a Git deletion.
+fn real(p: &Path) -> Vec<u8> {
+    p.canonicalize().map_or_else(|_| p.components().as_path().as_os_str().as_bytes().to_vec(), |c| c.as_os_str().as_bytes().to_vec())
 }
 
 /// The most hits a search looks through for a page that passes its globs.
@@ -956,19 +958,7 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         (None, Some(p)) => fsearch::Grep::with_case(&p, mode, case)?,
         (None, None) => return Err("grep needs a pattern".into()),
     };
-    let file = v.get("file").and_then(Value::as_str).map(|f| {
-        if f == "~" {
-            engine.home().to_string()
-        } else if let Some(r) = f.strip_prefix("~/") {
-            format!("{}/{r}", engine.home().trim_end_matches('/'))
-        } else if f.starts_with('/') {
-            f.to_string()
-        } else {
-            let base = x.cwd.as_deref().or(q.scope.as_deref()).map(|b| String::from_utf8_lossy(b).into_owned());
-            let base = base.as_deref().unwrap_or(engine.home()).trim_end_matches('/');
-            format!("{base}/{f}")
-        }
-    });
+    let file = v.get("file").and_then(Value::as_str).map(|f| request_path(f, engine.home(), x.cwd.as_deref().or(q.scope.as_deref())));
     let num = |k: &str| req_num(v, k);
     // One file: its matching lines, up to 200 unless told.
     g.max_per_file = num("per_file").unwrap_or(if file.is_some() { 200 } else { g.max_per_file });
@@ -982,10 +972,10 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
     let t = Instant::now();
     let source = |indexed| if indexed { "index" } else { "scan" };
     let (r, source, next) = if let Some(f) = &file {
-        if !engine.in_root(&real(f, engine.home())) {
+        if !engine.in_root(&real(f)) {
             return Err("file outside FSEARCH_ROOT".into());
         }
-        let r = fsearch::content::grep_file(&g, f.as_bytes());
+        let r = fsearch::content::grep_file(&g, f.as_os_str().as_bytes());
         let next = r.next;
         (r, "file", next)
     } else if x.plain() {
@@ -1369,11 +1359,26 @@ mod tests {
     }
 
     #[test]
+    fn relative_near_uses_the_request_directory() {
+        let parse = |near| {
+            let v = json!({"cwd":"work", "near":near});
+            Extras::parse(&v, &mut Query::default(), Vec::new(), false, false, "/example").unwrap()
+        };
+        let x = parse("src/lib.rs");
+        assert_eq!(x.cwd.unwrap(), b"/example/work");
+        assert_eq!(x.near.unwrap(), b"/example/work/src/lib.rs");
+        assert_eq!(parse("~/file").near.unwrap(), b"/example/file");
+        assert_eq!(parse("/file").near.unwrap(), b"/file");
+    }
+
+    #[test]
     fn real_expands_tilde_safely_and_strips_trailing_slash() {
-        assert_eq!(real("~user/foo", "/Users/me"), b"~user/foo");
-        assert_eq!(real("~/foo/", "/Users/me"), b"/Users/me/foo");
-        assert_eq!(real("~", "/Users/me"), b"/Users/me");
-        assert_eq!(real("/zzz_nonexistent/dir/", "/Users/me"), b"/zzz_nonexistent/dir");
+        let path = |p| real(&request_path(p, "/Users/me", None));
+        assert_eq!(path("~user/foo"), b"/Users/me/~user/foo");
+        assert_eq!(path("~/foo/"), b"/Users/me/foo");
+        assert_eq!(path("~"), b"/Users/me");
+        assert_eq!(path("/zzz_nonexistent/dir/"), b"/zzz_nonexistent/dir");
+        assert_eq!(request_path("file", "/h", Some(b"")), Path::new("/file"));
     }
 
     #[test]

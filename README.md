@@ -99,6 +99,11 @@ JSON lines over `~/Library/Application Support/FSearch/fsearch.sock`, or
 while, `near` favors files close to the one you're in, and `recent` lists
 what you worked on lately. `"git": true` adds each hit's git status.
 
+Relative paths in `open`, `near`, `git` and single-file grep requests use
+the client's `cwd`. A relative `cwd` starts at the daemon's home directory.
+Without `cwd`, single-file grep uses `in` if present. The other paths
+default to the home directory.
+
 For coding agents, `fsearch mcp` is an MCP server on stdio with
 `find_files`, `grep` and `multi_grep`.
 

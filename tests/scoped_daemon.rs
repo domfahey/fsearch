@@ -113,6 +113,9 @@ fn app_searches_only_its_fixture_across_live_updates_and_restarts() {
     assert_eq!(f.until(json!({"op":"recent"}), |_| true)["hits"], json!([]));
     let opened = f.until(json!({"op":"open", "paths":[inside, outside]}), |_| true);
     assert_eq!(opened["scores"], json!([1.0, 0.0]));
+    let opened =
+        f.until(json!({"op":"open", "cwd":"root/proj", "paths":["heronfile.txt", "../../other/heronfile.txt", "../../missing.txt"]}), |_| true);
+    assert_eq!(opened["scores"], json!([1.0, 0.0, 0.0]));
     assert_eq!(f.until(json!({"op":"recent"}), |_| true)["hits"][0]["path"], inside.to_str().unwrap());
     let names = f.until(json!({"q":"heronfile"}), |_| true);
     assert_eq!(names["hits"].as_array().unwrap().len(), 1);
@@ -123,6 +126,8 @@ fn app_searches_only_its_fixture_across_live_updates_and_restarts() {
     let direct = |file: &Path| f.request(&json!({"op":"grep", "pattern":"heron needle", "file":file})).unwrap();
     assert_eq!(direct(&inside)["files"][0]["matches"][0]["line"], 2);
     assert_eq!(direct(&outside)["ok"], false);
+    let relative = f.request(&json!({"op":"grep", "pattern":"heron needle", "cwd":"root/proj", "file":"heronfile.txt"})).unwrap();
+    assert_eq!(relative["files"][0]["path"], inside.to_str().unwrap());
     let link = root.join("other-link");
     std::os::unix::fs::symlink(&outside, &link).unwrap();
     assert_eq!(direct(&link)["ok"], false);

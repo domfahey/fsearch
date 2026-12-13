@@ -413,7 +413,8 @@ impl Engine {
     /// Also applies to daemon hits supplied by git or recent opens, which
     /// do not go through the name index.
     pub fn in_root(&self, path: &[u8]) -> bool {
-        self.s.root == b"/" || under(path, &self.s.root)
+        // A missing path can still contain unresolved parent components.
+        self.s.root == b"/" || (under(path, &self.s.root) && !path.split(|&b| b == b'/').any(|p| p == b".."))
     }
 
     /// Keep the cores clocked up for `d` from now. After ~20 ms idle macOS
@@ -2097,6 +2098,8 @@ mod tests {
         s.home = home.to_str().unwrap().into();
         *s.live.write().unwrap() = None;
         let engine = Engine { s: shared.clone() };
+        assert!(engine.in_root(inside.as_os_str().as_bytes()));
+        assert!(!engine.in_root(root.join("../missing.txt").as_os_str().as_bytes()));
         let q = Query { scope: Some(home.as_os_str().as_bytes().to_vec()), ..Query::parse("probe", engine.home()).unwrap() };
         assert!(matches!(engine.search(&q), Err(e) if e.starts_with("indexing")));
         assert!(shared.early.lock().unwrap().is_empty());
