@@ -351,7 +351,7 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
                 return Err("folder outside FSEARCH_ROOT".into());
             }
             let r = cx.git.load(&[&dir[..], b"/."].concat());
-            let snap = r.as_ref().and_then(|r| r.snap(Duration::ZERO));
+            let snap = r.as_ref().and_then(|r| r.snap(Duration::ZERO)).filter(|s| !s.untrusted);
             Ok(Reply::Value(json!({
                 "ok": true,
                 "root": r.as_ref().map(|r| String::from_utf8_lossy(&r.root).into_owned()),

@@ -103,7 +103,7 @@ pub struct Snap {
     head: Vec<u8>,
     /// Its config names programs git would run (see `Git::trusted`): no
     /// status is read.
-    untrusted: bool,
+    pub(crate) untrusted: bool,
     /// Folders ("" the root) holding a `.gitignore` above an ignored entry:
     /// only deleting one of those can un-ignore anything.
     ignores: HashSet<Box<[u8]>>,
@@ -291,6 +291,10 @@ impl Git {
     pub fn status(&self, path: &[u8]) -> Option<u8> {
         let r = self.repo(path)?;
         let s = r.snap(Duration::ZERO)?;
+        // An unread snapshot has no evidence that a file is clean or tracked.
+        if s.untrusted {
+            return None;
+        }
         Some(s.status(r.rel(path)?))
     }
 
@@ -838,6 +842,24 @@ mod tests {
     fn run_git(dir: &std::path::Path, args: &[&str]) {
         let out = std::process::Command::new(git_bin().expect("git binary")).arg("-C").arg(dir).args(args).output().unwrap();
         assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn unread_status_cannot_match_clean_or_tracked() {
+        let g = Git::new("/nonexistent");
+        if g.bin.is_none() {
+            return;
+        }
+        let dir = TempDir::new("unread");
+        std::fs::create_dir(dir.0.join(".git")).unwrap();
+        let file = dir.0.join("example.rs");
+        let path = file.as_os_str().as_bytes();
+        let repo = g.repo(path).unwrap();
+        *repo.snap.write().unwrap() = Some(Arc::new(Snap { untrusted: true, ..Snap::default() }));
+        assert_eq!(g.status(path), None);
+        assert!(!Sel::Clean.test(g.status(path)) && !Sel::Tracked.test(g.status(path)));
+        *repo.snap.write().unwrap() = Some(Arc::new(Snap::default()));
+        assert_eq!(g.status(path), Some(0));
     }
 
     #[test]

@@ -298,7 +298,7 @@ impl Session {
             }
         }
         // Nothing the project tracks: maybe in what git ignores (build output).
-        let r = self.ask(&req(&p.words, false)).unwrap_or_default();
+        let r = self.ask(&req(&p.words, false))?;
         let hits = r["hits"].as_array().cloned().unwrap_or_default();
         if !hits.is_empty() {
             return Ok(v.list_files(&hits, &p.words, r["next"].as_u64(), Some("0 matches outside git-ignored files; ignored:".into())));
@@ -366,7 +366,7 @@ impl Session {
         if let Some(s) = scope {
             (changed["in"], recent["in"]) = (s.as_str().into(), s.as_str().into());
         }
-        let mut hits = self.ask(&changed).ok().and_then(|r| r["hits"].as_array().cloned()).unwrap_or_default();
+        let mut hits = self.ask(&changed)?["hits"].as_array().cloned().unwrap_or_default();
         hits.truncate(max);
         for h in self.ask(&recent)?["hits"].as_array().cloned().unwrap_or_default() {
             if hits.len() < max && !hits.iter().any(|o| o["path"] == h["path"]) {
@@ -759,7 +759,7 @@ impl View {
                 }
             }
         }
-        if r["next"].as_u64().is_some() || taken < ranked.len() {
+        if taken > 0 && (r["next"].as_u64().is_some() || taken < ranked.len()) {
             out.push(format!("cursor: {}", offset + taken));
         }
         if r["complete"] == false {
@@ -1392,6 +1392,15 @@ mod tests {
     }
 
     #[test]
+    fn empty_page_does_not_repeat_the_cursor() {
+        let v = View { base: "/p".into(), head: None };
+        let page = json!({"files": [], "next": 5, "complete":false});
+        let out = v.list_matches(&page, "needle", false, None, Out::Content, 10, 0, 5, None);
+        assert!(!out.contains("cursor:"), "{out}");
+        assert!(out.contains("stopped early"), "{out}");
+    }
+
+    #[test]
     fn spellings() {
         let re = regex::Regex::new(&variants("prepareUpload")).unwrap();
         assert!(re.is_match("prepare_upload") && re.is_match("PrepareUpload") && re.is_match("PREPARE-UPLOAD"));
@@ -1514,6 +1523,40 @@ mod tests {
         let r = json!({"files":[{"path": path, "matches": matches}]});
         let out = View { base: "/".into(), head: None }.list_matches(&r, "need.e", true, None, Out::Content, 20, 0, 0, None);
         assert_eq!(out.matches("needle").count(), 3);
+    }
+
+    #[test]
+    fn find_files_reports_daemon_errors() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("me-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let socket = crate::server::socket_path(&d);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut text = String::new();
+                if BufReader::new(&stream).read_line(&mut text).unwrap() == 0 {
+                    break;
+                }
+                let r: Value = serde_json::from_str(&text).unwrap();
+                let reply = if r["q"] == "git:modified" {
+                    json!({"ok":false,"error":"still reading git status"})
+                } else if r["q"] == "needle" && r.get("ignored").is_none() {
+                    json!({"ok":false,"error":"cannot search ignored files"})
+                } else {
+                    json!({"ok":true,"hits":[],"files":[]})
+                };
+                writeln!(stream, "{reply}").unwrap();
+            }
+        });
+        let s = Session { dir: d.clone(), home: "/h".into(), root: "/p".into(), outbox: vec![], asked_roots: 0, asks: Default::default() };
+        let changed = s.find_files(&json!({}));
+        let ignored = s.find_files(&json!({"query":"needle"}));
+        drop(UnixStream::connect(socket).unwrap());
+        handle.join().unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert_eq!((changed, ignored), (Err("still reading git status".into()), Err("cannot search ignored files".into())));
     }
 
     #[test]
