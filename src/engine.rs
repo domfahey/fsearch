@@ -2513,4 +2513,37 @@ mod tests {
         assert!(queued.0.is_empty());
         assert_eq!(queued.1, vec![src.as_os_str().as_bytes().to_vec()]);
     }
+
+    #[test]
+    fn combined_retries_a_listing_during_idle_without_moving_the_event_id() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("combined-retry-{}", std::process::id()));
+        let cache = d.join("cache");
+        let data = d.join("data");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let (s, _) = owner(&cache, Index::build(above(&data), 100, 0, b"/h"));
+        let file = data.join("test.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let path = data.as_os_str().as_bytes().to_vec();
+        let name = file.as_os_str().as_bytes();
+        let observed = s.content_rx.lock().unwrap().take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = s.clone();
+        let worker = std::thread::spawn(move || apply_loop(&shared, rx));
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o000)).unwrap();
+        tx.send(vec![fsevents::Event { path: path.clone(), flags: MUST_SCAN_SUBDIRS, id: 101, stream: 0 }]).unwrap();
+        let first = observed.recv_timeout(Duration::from_secs(6));
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(first.unwrap().1.contains(&path));
+        assert!(!s.live.read().unwrap().as_ref().unwrap().over.contains_key(name));
+        assert!(observed.recv_timeout(Duration::from_secs(10)).unwrap().1.contains(&path));
+        drop(tx);
+        worker.join().unwrap();
+        let guard = s.live.read().unwrap();
+        let live = guard.as_ref().unwrap();
+        assert!(live.over.contains_key(name) || live.base.lookup(name).is_some_and(|i| !live.is_dead(i)));
+        assert_eq!(live.event_id, 101);
+        std::fs::remove_dir_all(d).unwrap();
+    }
 }

@@ -1134,4 +1134,32 @@ mod tests {
         assert_eq!(snap.status(b"sub/deep/ign/f.txt"), UNTRACKED);
         assert_eq!(snap.status(b"sub/deep/x.log"), UNTRACKED);
     }
+
+    #[test]
+    fn combined_intent_in_a_collapsed_directory_then_commit() {
+        let tmp = TempDir::new("combined-ita");
+        let root = &tmp.0;
+        run_git(root, &["init"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        run_git(root, &["commit", "--allow-empty", "-m", "init"]);
+        std::fs::create_dir_all(root.join("new/sub")).unwrap();
+        std::fs::write(root.join("new/sub/a"), b"a").unwrap();
+        std::fs::write(root.join("new/sub/b"), b"b").unwrap();
+        let g = Git::new("/nonexistent");
+        let r = g.add(root.as_os_str().as_bytes());
+        let old = g.read_all(&r).unwrap();
+        assert_eq!(old.dirs.get(b"new".as_slice()), Some(&UNTRACKED));
+        run_git(root, &["add", "-N", "new/sub/a"]);
+        let intent = g.update(&r, &old, HashMap::new(), true).unwrap();
+        assert_eq!(intent.status(b"new/sub/a"), ADDED);
+        assert_eq!(intent.status(b"new/sub/b"), UNTRACKED);
+        run_git(root, &["add", "new/sub/a"]);
+        run_git(root, &["commit", "-m", "finish add"]);
+        for from in [&intent, &old] {
+            let fresh = g.update(&r, from, HashMap::new(), true).unwrap();
+            assert_eq!(fresh.status(b"new/sub/a"), 0);
+            assert_eq!(fresh.status(b"new/sub/b"), UNTRACKED);
+        }
+    }
 }

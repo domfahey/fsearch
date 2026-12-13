@@ -1163,4 +1163,25 @@ mod tests {
         assert!(live.hidden_flips.is_empty());
         std::fs::remove_dir_all(&d).unwrap();
     }
+
+    #[test]
+    fn combined_retains_changed_visibility_on_an_incomplete_rescan() {
+        let (d, root, mut live) = sub_with_file("combined-hidden");
+        let sub = join(&root, b"sub");
+        let c = std::ffi::CString::new(sub.as_slice()).unwrap();
+        assert_eq!(unsafe { libc::chflags(c.as_ptr(), libc::UF_HIDDEN) }, 0);
+        live.apply_dir(&root, false);
+        std::fs::remove_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("new"), b"observed").unwrap();
+        let mut f = live.fetch(&root, true);
+        f.failed.push(0);
+        live.apply(f);
+        let saved = Index::build(live.to_listings(), 0, 0, b"");
+        assert_ne!(saved.kind(saved.lookup(&sub).unwrap() as usize) & walk::FLAG_HIDDEN, 0);
+        assert!(saved.lookup(&join(&sub, b"file")).is_some());
+        assert!(saved.lookup(&join(&root, b"new")).is_some());
+        live.apply_dir(&root, true);
+        assert!(!alive(&live, &sub));
+        std::fs::remove_dir_all(d).unwrap();
+    }
 }

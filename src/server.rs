@@ -1472,4 +1472,11 @@ mod tests {
         assert!(result.is_err());
         assert!(alive, "signalled the daemon of a different socket");
     }
+
+    #[test]
+    fn combined_mcp_nested_ui_glob() {
+        let re = glob_regex("src/ui/", b"/p").unwrap();
+        assert!(re.is_match(b"/p/src/ui/main.rs"));
+        assert!(!re.is_match(b"/p/vendor/src/ui/main.rs"));
+    }
 }

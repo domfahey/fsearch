@@ -1515,4 +1515,29 @@ mod tests {
         let out = View { base: "/".into(), head: None }.list_matches(&r, "need.e", true, None, Out::Content, 20, 0, 0, None);
         assert_eq!(out.matches("needle").count(), 3);
     }
+
+    #[test]
+    fn combined_mcp_requests_and_displays_a_shifted_match() {
+        use std::os::unix::net::UnixListener;
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("mc-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let listener = UnixListener::bind(crate::server::socket_path(&d)).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut text = String::new();
+            BufReader::new(&stream).read_line(&mut text).unwrap();
+            let request: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(request["op"], "grep");
+            assert_eq!(request["match_window"], true);
+            assert_eq!(request["mode"], "regex");
+            let line = format!("{}needle{}", "z".repeat(133), "y".repeat(261));
+            let resp = json!({"ok":true,"files":[{"path":"/p/source","matches":[{"line":2,"text":line,"col":600,"ranges":[[133,139]]}]}]});
+            writeln!(stream, "{resp}").unwrap();
+        });
+        let s = Session { dir: d.clone(), home: "/h".into(), root: "/p".into(), outbox: vec![], asked_roots: 0, asks: Default::default() };
+        let text = s.grep(&json!({"query":"need.e","regex":true}), false).unwrap();
+        handle.join().unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert!(text.contains("needle"), "{text}");
+    }
 }
