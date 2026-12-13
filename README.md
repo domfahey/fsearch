@@ -112,6 +112,19 @@ let hits = engine.search(&fsearch::Query::parse("fsearch main", &home)?)?;
 An app and the CLI share one index: the first process owns it, the rest
 follow.
 
+## Testing the daemon in isolation
+
+This fork supports the Mac app’s test fixtures. Start `fsearch serve` with
+a fresh, short `HOME` under `/private/tmp` and set `FSEARCH_ROOT` to an
+existing folder inside it. Use the same `HOME` for clients so they connect
+to the test socket. Each canonical root gets its own name index, content
+index and recent-file history. An invalid root fails at startup.
+
+With `FSEARCH_ROOT` unset, the engine indexes the whole disk as usual.
+The setting controls indexing scope and does not restrict file permissions.
+Run `cargo test --locked --test scoped_daemon` to exercise the socket,
+live changes and restarts with temporary fixtures.
+
 ## How it works
 
 - Crawls the disk once with `getattrlistbulk`, then follows FSEvents:

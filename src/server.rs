@@ -47,16 +47,11 @@ pub fn serve(dir: PathBuf, home: String) {
     let _ = lock.set_len(0).and_then(|_| write!(lock, "{}", std::process::id()));
     let git = Git::new(&home);
     git::kill_on_term();
-    let engine = match Engine::start(Options { dir: dir.clone(), home, skip: None }) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("{} {e}", fsearch::query::now_secs());
-            return;
-        }
-    };
+    let engine = Engine::start(Options { dir: dir.clone(), home, skip: None }).unwrap_or_else(|e| super::die(&e));
     let g = git.clone();
     engine.on_change(move |dirs| g.changed(dirs));
-    let cx = Arc::new(Ctx { engine, git, frecency: Frecency::load(dir.join("frecency")) });
+    let frecency = Frecency::load(engine.data_dir().join("frecency"));
+    let cx = Arc::new(Ctx { engine, git, frecency });
     let sock = socket_path(&dir);
     let _ = std::fs::remove_file(&sock);
     let listener = match UnixListener::bind(&sock) {
@@ -327,7 +322,13 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
                 _ => return Err("open needs a path (or paths)".into()),
             };
             let now = fsearch::query::now_secs();
-            let scores: Vec<f32> = paths.iter().map(|p| cx.frecency.open(&real(p, engine.home()), now)).collect();
+            let scores: Vec<f32> = paths
+                .iter()
+                .map(|p| {
+                    let path = real(p, engine.home());
+                    if engine.in_root(&path) { cx.frecency.open(&path, now) } else { 0.0 }
+                })
+                .collect();
             Ok(Reply::Value(json!({"ok": true, "scores": scores})))
         }
         "recent" => {
@@ -345,7 +346,11 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
             // The repo holding a folder, its status read in the background
             // (`fsearch mcp` asks at start, so the first search has it).
             let p = v.get("path").and_then(Value::as_str).ok_or("git needs a path")?;
-            let r = cx.git.load(&[&real(p, engine.home())[..], b"/."].concat());
+            let dir = real(p, engine.home());
+            if !engine.in_root(&dir) {
+                return Err("folder outside FSEARCH_ROOT".into());
+            }
+            let r = cx.git.load(&[&dir[..], b"/."].concat());
             let snap = r.as_ref().and_then(|r| r.snap(Duration::ZERO));
             Ok(Reply::Value(json!({
                 "ok": true,
@@ -573,6 +578,9 @@ fn from_git(cx: &Ctx, q: &Query, x: &Extras, want: usize) -> Vec<Found> {
         let Some(snap) = r.snap(deadline.saturating_duration_since(Instant::now())) else { continue };
         for (rel, _) in snap.files.iter().chain(&snap.dirs).filter(|(_, b)| pass(**b)) {
             let path = [&r.root[..], b"/", rel].concat();
+            if !cx.engine.in_root(&path) {
+                continue;
+            }
             if let Some(f) = found(q, &path) {
                 out.push(f);
             }
@@ -706,7 +714,9 @@ fn frecent(cx: &Ctx, dir: Option<&[u8]>, now: u32) -> Vec<(Vec<u8>, f32)> {
     let mut m: std::collections::HashMap<Vec<u8>, f32> = std::collections::HashMap::new();
     let commits = dir.map(|d| cx.git.history_under(d, now)).unwrap_or_default();
     for (p, s) in cx.frecency.under(dir.unwrap_or(b"/"), now).into_iter().chain(commits) {
-        *m.entry(p).or_default() += s;
+        if cx.engine.in_root(&p) {
+            *m.entry(p).or_default() += s;
+        }
     }
     let mut v: Vec<(Vec<u8>, f32)> = m.into_iter().collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -972,6 +982,9 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
     let t = Instant::now();
     let source = |indexed| if indexed { "index" } else { "scan" };
     let (r, source, next) = if let Some(f) = &file {
+        if !engine.in_root(&real(f, engine.home())) {
+            return Err("file outside FSEARCH_ROOT".into());
+        }
         let r = fsearch::content::grep_file(&g, f.as_bytes());
         let next = r.next;
         (r, "file", next)

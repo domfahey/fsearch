@@ -8,7 +8,9 @@ use crate::index::Index;
 use crate::live::{Applied, Live};
 use crate::query::{Query, Searcher};
 use crate::walk::{self, KIND_DIR, Listing, NONE, RawEnt};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -46,7 +48,8 @@ const REPLAY_MAX: Duration = Duration::from_secs(60);
 const RELIST_COOLDOWN: Duration = Duration::from_secs(300);
 
 pub struct Options {
-    /// Where the index lives (`index.bin`, `content/`).
+    /// Where the index lives (`index.bin`, `content/`). A scoped engine
+    /// keeps these in a separate subdirectory for each `FSEARCH_ROOT`.
     pub dir: PathBuf,
     pub home: String,
     /// Folders never to open. `None` decides from Full Disk Access: without
@@ -104,6 +107,8 @@ struct Shared {
     loading: (Mutex<bool>, Condvar),
     content: RwLock<Content>,
     home: String,
+    /// Canonical path of the folder to index and watch, normally "/".
+    root: Vec<u8>,
     dir: PathBuf,
     /// Wakes the apply loop; an empty batch is a no-op wake-up.
     wake: Sender<Vec<fsevents::Event>>,
@@ -238,11 +243,40 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
         .expect("spawn");
 }
 
+fn resolve_root(path: Option<std::ffi::OsString>) -> Result<Vec<u8>, String> {
+    let Some(path) = path else { return Ok(b"/".to_vec()) };
+    let root = std::fs::canonicalize(&path).map_err(|e| format!("FSEARCH_ROOT {}: {e}", path.to_string_lossy()))?;
+    if !root.is_dir() {
+        return Err(format!("FSEARCH_ROOT {} is not a directory", root.display()));
+    }
+    // FSEvents takes UTF-8 paths. Never fall back to watching "/" on error.
+    let path = root.to_str().ok_or("FSEARCH_ROOT must be a UTF-8 path")?;
+    Ok(path.as_bytes().to_vec())
+}
+
+/// Keep the socket where clients expect it, but never load an unrelated
+/// name index or content segments when a test reuses its HOME.
+fn scoped_dir(dir: &Path, root: &[u8]) -> PathBuf {
+    if root == b"/" {
+        return dir.to_owned();
+    }
+    let mut h = DefaultHasher::new();
+    root.hash(&mut h);
+    dir.join(format!("root-{:016x}", h.finish()))
+}
+
+/// Directory of the saved name and content indexes for this process.
+pub fn index_dir(dir: &Path) -> Result<PathBuf, String> {
+    Ok(scoped_dir(dir, &resolve_root(std::env::var_os("FSEARCH_ROOT"))?))
+}
+
 impl Engine {
     /// Start indexing in the background and return at once. Searches wait
     /// while a saved index loads, and answer `Err` while the very first run
     /// builds one.
     pub fn start(mut opts: Options) -> Result<Engine, String> {
+        let root = resolve_root(std::env::var_os("FSEARCH_ROOT"))?;
+        opts.dir = scoped_dir(&opts.dir, &root);
         std::fs::create_dir_all(&opts.dir).map_err(|e| e.to_string())?;
         // Home as paths are compared to it: "/h/" put nothing in content scope.
         if opts.home.len() > 1 && opts.home.ends_with('/') {
@@ -284,6 +318,7 @@ impl Engine {
             loading: (Mutex::new(loading.is_some()), Condvar::new()),
             content: RwLock::new(content),
             home: opts.home,
+            root,
             dir,
             wake: tx,
             save_requested: AtomicBool::new(false),
@@ -370,6 +405,17 @@ impl Engine {
         &self.s.home
     }
 
+    /// The cache directory selected at startup, including any root scope.
+    pub fn data_dir(&self) -> &Path {
+        &self.s.dir
+    }
+
+    /// Also applies to daemon hits supplied by git or recent opens, which
+    /// do not go through the name index.
+    pub fn in_root(&self, path: &[u8]) -> bool {
+        self.s.root == b"/" || under(path, &self.s.root)
+    }
+
     /// Keep the cores clocked up for `d` from now. After ~20 ms idle macOS
     /// slows them down, and a search then runs 3-6x slower while they ramp
     /// back up; one spinning thread keeps them up, so the next keystroke's
@@ -389,10 +435,11 @@ impl Engine {
     /// Name search.
     pub fn search(&self, q: &Query) -> Result<Vec<Found>, String> {
         WARM_UNTIL.store(0, Ordering::Relaxed);
+        let q = self.s.scoped_query(q);
         let (found, early) = self.s.with_names(q.scope.as_deref(), |live| {
             let mut p = Vec::new();
             search_pool()
-                .install(|| Searcher { live }.search(q))
+                .install(|| Searcher { live }.search(&q))
                 .into_iter()
                 .map(|h| {
                     let (kind, size, mtime) = match &h.over {
@@ -420,6 +467,8 @@ impl Engine {
     /// picked from the name index and read, for folders it doesn't cover).
     pub fn grep(&self, q: &Query, g: &Grep) -> Result<(GrepResult, bool), String> {
         WARM_UNTIL.store(0, Ordering::Relaxed);
+        let query = self.s.scoped_query(q);
+        let q = query.as_ref();
         let home = self.s.home.as_bytes();
         let indexed = q.scope.as_ref().is_none_or(|s| content::in_scope(s, home));
         let built = indexed && self.s.content_holds(q.scope.as_deref());
@@ -485,7 +534,7 @@ impl Engine {
 
     /// The answer while the first index builds, with its progress.
     pub fn indexing(&self) -> String {
-        indexing()
+        self.s.indexing()
     }
 
     /// Compact and save the name index soon (on the background thread).
@@ -505,13 +554,24 @@ impl Engine {
 /// (dirs, trees) for the content worker to re-sync.
 type Resync = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 
-/// The answer while the first index builds, with its progress.
-fn indexing() -> String {
-    let n = walk::LISTED.load(Ordering::Relaxed);
-    format!("indexing: {:.1}M entries so far (the first run lists the whole disk, ~25s)", n as f64 / 1e6)
-}
-
 impl Shared {
+    fn indexing(&self) -> String {
+        if self.root != b"/" {
+            return "indexing: listing FSEARCH_ROOT".into();
+        }
+        let n = walk::LISTED.load(Ordering::Relaxed);
+        format!("indexing: {:.1}M entries so far (the first run lists the whole disk, ~25s)", n as f64 / 1e6)
+    }
+
+    /// The synthetic parent directories exist only to reconstruct absolute paths.
+    fn scoped_query<'a>(&self, q: &'a Query) -> Cow<'a, Query> {
+        if self.root != b"/" && q.scope.as_deref().is_none_or(|p| p != self.root && under(&self.root, p)) {
+            Cow::Owned(Query { scope: Some(self.root.clone()), ..q.clone() })
+        } else {
+            Cow::Borrowed(q)
+        }
+    }
+
     fn live(&self) -> RwLockReadGuard<'_, Option<Live>> {
         let (loading, cv) = &self.loading;
         drop(cv.wait_while(loading.lock().unwrap(), |l| *l).unwrap());
@@ -532,7 +592,9 @@ impl Shared {
             if let Some(live) = self.live().as_ref() {
                 return Ok((f(live), None));
             }
-            let Some(dir) = scope.filter(|s| s.len() > 1) else { return Err(indexing()) };
+            // A scoped run waits for its first scan. An early listing would
+            // open all the parents of the requested folder, even outside it.
+            let Some(dir) = scope.filter(|s| self.root == b"/" && s.len() > 1) else { return Err(self.indexing()) };
             if let Some(early) = self.early(dir) {
                 return Ok((f(&early.live), Some(early)));
             }
@@ -582,14 +644,21 @@ impl Shared {
 
     /// (Re)start the FSEvents stream from `since`, replacing any old one.
     fn watch(&self, since: u64) {
-        self.replaying.store(true, Ordering::Relaxed);
-        self.since.store(since, Ordering::Relaxed);
-        let n = self.streams.fetch_add(1, Ordering::Relaxed) + 1;
+        let n = self.streams.load(Ordering::Relaxed).wrapping_add(1);
         // 0.5 s of latency lets fseventsd batch a burst of churn into one
         // wakeup instead of one per write (an isolated change still arrives
         // at once: the stream keeps NO_DEFER). `Pace` keeps a busy folder
         // from being listed that often anyway.
-        let new = fsevents::watch(since, self.wake.clone(), n, &self.ours);
+        let new = match fsevents::watch(since, self.wake.clone(), n, &self.root, &self.ours) {
+            Ok(new) => new,
+            Err(e) => {
+                log(format!("cannot watch for changes: {e}"));
+                return;
+            }
+        };
+        self.replaying.store(true, Ordering::Relaxed);
+        self.since.store(since, Ordering::Relaxed);
+        self.streams.store(n, Ordering::Relaxed);
         *self.stream.lock().unwrap() = Some(new);
     }
 
@@ -714,7 +783,7 @@ fn rescan_unskipped(shared: &Shared) {
     };
     let mut now = Vec::new();
     for path in was {
-        if walk::blocked(&path) {
+        if !under(&path, &shared.root) || walk::blocked(&path) {
             continue;
         }
         let readable = std::fs::read_dir(std::ffi::OsStr::from_bytes(&path)).map_or_else(|e| e.raw_os_error() != Some(libc::EPERM), |_| true);
@@ -735,7 +804,7 @@ fn rescan_unskipped(shared: &Shared) {
 
 /// Is `path` `dir` or inside it?
 pub(crate) fn under(path: &[u8], dir: &[u8]) -> bool {
-    path.starts_with(dir) && (path.len() == dir.len() || path[dir.len()] == b'/')
+    path.starts_with(dir) && (dir == b"/" || path.len() == dir.len() || path[dir.len()] == b'/')
 }
 
 /// Threads for listing one folder a search waits on (the whole-disk crawl
@@ -774,8 +843,12 @@ fn folder_listings(dir: &[u8]) -> Vec<Listing> {
             return out;
         }
     }
-    let k = comps.len() as u32;
-    for mut l in walk::scan(dir, EARLY_THREADS) {
+    append_scan(out, walk::scan(dir, EARLY_THREADS))
+}
+
+fn append_scan(mut out: Vec<Listing>, scan: Vec<Listing>) -> Vec<Listing> {
+    let k = out.len() as u32;
+    for mut l in scan {
         l.id += k;
         for e in l.ents.iter_mut().filter(|e| e.child != NONE) {
             e.child += k;
@@ -783,6 +856,19 @@ fn folder_listings(dir: &[u8]) -> Vec<Listing> {
         out.push(l);
     }
     out
+}
+
+/// A one-child listing per parent makes paths absolute without ever
+/// opening those parents or indexing the siblings of the selected folder.
+fn ancestors(root: &[u8]) -> Vec<Listing> {
+    root.split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .enumerate()
+        .map(|(i, name)| {
+            let e = RawEnt { name_off: 0, name_len: name.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, child: i as u32 + 1 };
+            Listing { id: i as u32, names: name.to_vec(), ents: vec![e] }
+        })
+        .collect()
 }
 
 /// The index the owner saves, or None once we took over from an owner that
@@ -1031,7 +1117,11 @@ fn saved_index(idx: Index, dir: &Path) -> Index {
 fn full_build(shared: &Shared, event_id: u64) -> Index {
     let t = Instant::now();
     let started = crate::query::now_secs();
-    let ls = walk::scan_disk(SCAN_THREADS);
+    let ls = if shared.root == b"/" {
+        walk::scan_disk(SCAN_THREADS)
+    } else {
+        append_scan(ancestors(&shared.root), walk::scan(&shared.root, SCAN_THREADS))
+    };
     let idx = saved_index(Index::build(ls, event_id, started, shared.home.as_bytes()), &shared.dir);
     log(format!("indexed {} entries in {:.2?}", idx.n, t.elapsed()));
     release_memory();
@@ -1081,6 +1171,10 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32) {
         (from, live.changed_dirs(from))
     };
     dirs.extend(shared.content.read().unwrap().changed_dirs(from));
+    // Relisting a synthetic parent would pull in all its other children.
+    if shared.root != b"/" {
+        dirs.retain(|d| under(d, &shared.root));
+    }
     dirs.sort();
     dirs.dedup();
     let stat_time = t.elapsed();
@@ -1100,9 +1194,10 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32) {
     if shared.owner() {
         let _ = shared.content_tx.send((dirs, trees));
     }
-    shared.on_change.read().unwrap().iter().for_each(|f| f(&[(&b"/"[..], true)]));
+    shared.on_change.read().unwrap().iter().for_each(|f| f(&[(&shared.root, true)]));
     log(format!(
-        "FSEvents lost track of / ({why}, flags {flags:#x}): relisted {n} folders changed since {from} in {:.2?} ({stat_time:.2?} checking)",
+        "FSEvents lost track of {} ({why}, flags {flags:#x}): relisted {n} folders changed since {from} in {:.2?} ({stat_time:.2?} checking)",
+        String::from_utf8_lossy(&shared.root),
         t.elapsed()
     ));
 }
@@ -1299,6 +1394,16 @@ impl Retries {
     }
 }
 
+/// Lost history is reported at the watched root. Dropped events can also
+/// be reported at an ancestor, where an ordinary change is unrelated.
+fn lost_track(e: &fsevents::Event, root: &[u8]) -> bool {
+    if e.flags & MUST_SCAN_SUBDIRS == 0 {
+        return false;
+    }
+    let at = crate::live::normalize(&e.path);
+    at == root || (e.flags & (USER_DROPPED | KERNEL_DROPPED) != 0 && under(root, &at))
+}
+
 fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
     apply_loop_from(shared, rx, Instant::now(), Instant::now());
 }
@@ -1374,7 +1479,13 @@ fn apply_loop_from(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>, mut
             let (evt, wall) = (Instant::now(), crate::query::now_secs());
             let (mut last_good, synced) = shared.live.read().unwrap().as_ref().map_or((0, 0), |l| (l.event_id, l.synced_at));
             for e in events {
-                if e.path == b"/" && e.flags & MUST_SCAN_SUBDIRS != 0 {
+                let lost = lost_track(&e, &shared.root);
+                // Events under a separate data directory wake the follower
+                // above. Those folders do not belong in its search index.
+                if shared.root != b"/" && !lost && e.flags & HISTORY_DONE == 0 && !under(&e.path, &shared.root) {
+                    continue;
+                }
+                if lost {
                     // A replaced stream's drop is covered by the stream that replaced it.
                     if e.stream != current {
                         continue;
@@ -1412,12 +1523,19 @@ fn apply_loop_from(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>, mut
                     }
                     continue;
                 }
+                if lost && shared.root != b"/" {
+                    rebuild = true;
+                    continue;
+                }
                 let d = crate::live::normalize(&e.path);
                 // A lazy folder's changes batch under its unit instead of
                 // listing now; Pace is for prompt paths only. (Not a
                 // restoration's id 0: its record goes with the save it asks for.)
                 if e.id != 0
                     && let Some(u) = walk::LAZY.get().and_then(|l| l.unit(&d))
+                    // A collapsed unit under /private/tmp can otherwise
+                    // request a recursive scan above the selected root.
+                    && u >= shared.root.len()
                 {
                     let unit = d[..u].to_vec();
                     // A replayed event happened any time since the save: it
@@ -1855,6 +1973,7 @@ mod tests {
             loading: (Mutex::new(false), Condvar::new()),
             content: RwLock::new(Content::open_shared(d.join("content"))),
             home: "/h".into(),
+            root: b"/".to_vec(),
             dir: d.to_path_buf(),
             wake: tx,
             save_requested: AtomicBool::new(false),
@@ -1925,14 +2044,79 @@ mod tests {
     /// The folders above `path`, as listings of an index that holds nothing
     /// else.
     fn above(path: &Path) -> Vec<Listing> {
-        let comps: Vec<&[u8]> = path.as_os_str().as_bytes().split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
-        let dir = |i: usize, c: &[u8]| {
-            let e = RawEnt { name_off: 0, name_len: c.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, child: i as u32 + 1 };
-            Listing { id: i as u32, names: c.to_vec(), ents: vec![e] }
-        };
-        let mut ls: Vec<Listing> = comps.iter().enumerate().map(|(i, c)| dir(i, c)).collect();
-        ls.push(Listing { id: comps.len() as u32, ..Default::default() });
+        let mut ls = ancestors(path.as_os_str().as_bytes());
+        ls.push(Listing { id: ls.len() as u32, ..Default::default() });
         ls
+    }
+
+    #[test]
+    fn scoped_root_must_resolve_to_a_directory_and_keeps_its_own_cache() {
+        let d = std::env::temp_dir().join(format!("fsearch-scope-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("one")).unwrap();
+        std::fs::create_dir_all(d.join("two")).unwrap();
+        std::fs::write(d.join("file"), b"x").unwrap();
+        let root = |name: &str| resolve_root(Some(d.join(name).into_os_string()));
+        let a = root("one/").unwrap();
+        assert_eq!(a, root("two/../one").unwrap());
+        assert_eq!(resolve_root(None).unwrap(), b"/");
+        assert!(resolve_root(Some("".into())).is_err());
+        assert!(root("missing").unwrap_err().contains("FSEARCH_ROOT"));
+        assert!(root("file").unwrap_err().contains("FSEARCH_ROOT"));
+        assert_eq!(scoped_dir(&d, b"/"), d);
+        assert_ne!(scoped_dir(&d, &a), d);
+        assert_ne!(scoped_dir(&d, &a), scoped_dir(&d, &root("two").unwrap()));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn scoped_drops_cover_the_root_but_ignore_ordinary_changes_above_it() {
+        let root = b"/tmp/fixture";
+        let lost = |path: &[u8], flags| lost_track(&fsevents::Event { path: path.to_vec(), flags, id: 4, stream: 1 }, root);
+        assert!(lost(b"/tmp/fixture/", MUST_SCAN_SUBDIRS));
+        assert!(lost(b"/", MUST_SCAN_SUBDIRS | KERNEL_DROPPED));
+        assert!(lost(b"/tmp", MUST_SCAN_SUBDIRS | USER_DROPPED));
+        assert!(!lost(b"/tmp", MUST_SCAN_SUBDIRS));
+        assert!(!lost(b"/tmp/fix", MUST_SCAN_SUBDIRS | KERNEL_DROPPED));
+        assert!(!lost(b"/tmp/fixture/child", MUST_SCAN_SUBDIRS));
+        assert!(!lost(root, HISTORY_DONE));
+    }
+
+    #[test]
+    fn scoped_first_scan_and_recovery_never_list_a_sibling() {
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-scope-recovery-{}", std::process::id()));
+        let (root, data) = (home.join("root"), home.join("data"));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let inside = root.join("sub/probe-inside.txt");
+        let outside = home.join("probe-outside.txt");
+        std::fs::write(&inside, b"hello").unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+        let (mut shared, rx) = owner(&data, Index::build(above(&root), 0, 0, b"/h"));
+        let s = Arc::get_mut(&mut shared).unwrap();
+        s.root = root.as_os_str().as_bytes().to_vec();
+        s.home = home.to_str().unwrap().into();
+        *s.live.write().unwrap() = None;
+        let engine = Engine { s: shared.clone() };
+        let q = Query { scope: Some(home.as_os_str().as_bytes().to_vec()), ..Query::parse("probe", engine.home()).unwrap() };
+        assert!(matches!(engine.search(&q), Err(e) if e.starts_with("indexing")));
+        assert!(shared.early.lock().unwrap().is_empty());
+        let mut idx = full_build(&shared, 10);
+        assert!(idx.lookup(inside.as_os_str().as_bytes()).is_some());
+        assert!(idx.lookup(outside.as_os_str().as_bytes()).is_none());
+        idx.synced_at = 0;
+        *shared.live.write().unwrap() = Some(Live::new(idx));
+        let new = root.join("probe-new.txt");
+        std::fs::write(&new, b"another").unwrap();
+        std::fs::write(data.join(SKIPPED), home.as_os_str().as_bytes()).unwrap();
+        rescan_unskipped(&shared);
+        assert!(rx.try_recv().is_err());
+        relist_changed(&shared, "test", KERNEL_DROPPED);
+        let hits: HashSet<_> = engine.search(&q).unwrap().into_iter().map(|h| h.path).collect();
+        assert_eq!(hits, HashSet::from([inside, new]));
+        let guard = shared.live.read().unwrap();
+        let live = guard.as_ref().unwrap();
+        assert!(!live.over.contains_key(outside.as_os_str().as_bytes()));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     /// A folder the saved index lacked is restored when access is granted:
@@ -2479,6 +2663,7 @@ mod tests {
             loading: (Mutex::new(false), Condvar::new()),
             content: RwLock::new(Content::open_shared(data.join("content"))),
             home: home_str.clone(),
+            root: b"/".to_vec(),
             dir: data.clone(),
             wake: tx,
             save_requested: AtomicBool::new(false),

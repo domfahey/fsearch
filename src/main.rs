@@ -182,7 +182,7 @@ fn stdio() {
 }
 
 fn bench(qs: &str) {
-    let dir = data_dir();
+    let dir = fsearch::index_dir(&data_dir()).unwrap_or_else(|e| die(&e));
     let idx = index::Index::load(&dir.join("index.bin")).unwrap_or_else(|| die("no index yet; run fsearch serve"));
     let live = live::Live::new(idx);
     let home = home();
