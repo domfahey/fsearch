@@ -104,6 +104,9 @@ pub struct Snap {
     /// Its config names programs git would run (see `Git::trusted`): no
     /// status is read.
     untrusted: bool,
+    /// Folders ("" the root) holding a `.gitignore` above an ignored entry:
+    /// only deleting one of those can un-ignore anything.
+    ignores: HashSet<Box<[u8]>>,
 }
 
 impl Snap {
@@ -211,9 +214,12 @@ fn ms() -> u64 {
 
 impl Git {
     pub fn new(home: &str) -> Arc<Git> {
+        let mut home = home.as_bytes();
+        while home.len() > 1 && home.ends_with(b"/") {
+            home = &home[..home.len() - 1];
+        }
         let (tx, rx) = std::sync::mpsc::channel();
-        let g =
-            Arc::new(Git { home: home.as_bytes().to_vec(), bin: git_bin(), repos: Mutex::default(), dirs: Mutex::default(), work: Mutex::new(tx) });
+        let g = Arc::new(Git { home: home.to_vec(), bin: git_bin(), repos: Mutex::default(), dirs: Mutex::default(), work: Mutex::new(tx) });
         let w = g.clone();
         std::thread::Builder::new().name("fsearch-git".into()).spawn(move || w.worker(rx)).expect("spawn");
         g
@@ -308,7 +314,13 @@ impl Git {
 
     /// Repos already known at or under `dir`.
     pub fn known_under(&self, dir: &[u8]) -> Vec<Arc<Repo>> {
-        self.repos.lock().unwrap().iter().filter(|r| r.root.starts_with(dir) && r.root.get(dir.len()).is_none_or(|&b| b == b'/')).cloned().collect()
+        self.repos
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.root.starts_with(dir) && (dir.ends_with(b"/") || r.root.get(dir.len()).is_none_or(|&b| b == b'/')))
+            .cloned()
+            .collect()
     }
 
     /// FSEvents saw these folders change (`Engine::on_change`; true: and
@@ -320,10 +332,12 @@ impl Git {
         {
             let mut memo = self.dirs.lock().unwrap();
             let stale = dirs.iter().any(|(d, _)| {
-                memo.get(*d).is_some_and(|r| {
-                    let root = r.as_ref().is_some_and(|r| r.root == *d);
-                    root != std::fs::symlink_metadata(OsStr::from_bytes(&[d, &b"/.git"[..]].concat())).is_ok()
-                })
+                d.len() > 1
+                    && *d != self.home.as_slice()
+                    && memo.get(*d).is_some_and(|r| {
+                        let root = r.as_ref().is_some_and(|r| r.root == *d);
+                        root != std::fs::symlink_metadata(OsStr::from_bytes(&[d, &b"/.git"[..]].concat())).is_ok()
+                    })
             });
             if stale {
                 memo.clear();
@@ -435,7 +449,9 @@ impl Git {
             s.untrusted = true;
             return Some(s);
         }
-        for (path, bits) in parse(&self.run(&r.root, &status_args(), &[])?) {
+        let found = parse(&self.run(&r.root, &status_args(), &[])?);
+        note_ignores(&mut s, &r.root, &found);
+        for (path, bits) in found {
             insert(&mut s, path, bits);
         }
         s.head = self.head(&r.root);
@@ -467,14 +483,20 @@ impl Git {
             return if head { self.read_all(r) } else { None };
         }
         let mut s = old.clone();
-        // A changed .gitignore re-decides everything below it.
+        // A changed .gitignore re-decides everything below it, and an event on
+        // a previously collapsed untracked/ignored dir re-checks its subtree.
         let mut dirs = dirs;
         for (d, rec) in dirs.iter_mut() {
+            if s.dirs.contains_key(d.as_slice()) {
+                *rec = true;
+            }
             let gi = [&r.root[..], b"/", d, if d.is_empty() { b"" } else { b"/" }, b".gitignore"].concat();
-            let fresh = std::fs::metadata(OsStr::from_bytes(&gi))
-                .and_then(|m| m.modified())
-                .is_ok_and(|m| m.elapsed().is_ok_and(|e| e < Duration::from_secs(5)));
-            *rec |= fresh;
+            // A deleted one re-decides only if it ignored something.
+            let recheck = match std::fs::metadata(OsStr::from_bytes(&gi)) {
+                Ok(m) => m.modified().is_ok_and(|m| m.elapsed().is_ok_and(|e| e < Duration::from_secs(5))),
+                Err(_) => s.ignores.remove(d.as_slice()),
+            };
+            *rec |= recheck;
         }
         if dirs.iter().any(|(d, rec)| *rec && d.is_empty()) || dirs.len() > MAX_PATHSPECS {
             return self.read_all(r);
@@ -487,15 +509,31 @@ impl Git {
                 // The root's own entries, one by one (a folder as itself, not
                 // all below): a `*` there makes git look through every folder
                 // for untracked files (1.5 s on Chromium).
+                let mut present = HashSet::new();
                 for e in std::fs::read_dir(OsStr::from_bytes(&r.root)).into_iter().flatten().flatten() {
                     let name = e.file_name();
                     if name.as_bytes() == b".git" {
                         continue;
                     }
+                    present.insert(name.as_bytes().to_vec());
                     specs.push(match e.file_type().is_ok_and(|t| t.is_dir()) {
                         true => [b":(glob)", &glob_escape(name.as_bytes())[..]].concat(),
                         false => [b":(literal)", name.as_bytes()].concat(),
                     });
+                }
+                // Deleted root-level entries are absent from `read_dir`; check
+                // previously known root entries and HEAD's root tree.
+                for p in s.files.keys().chain(s.dirs.keys()) {
+                    if !p.contains(&b'/') && present.insert(p.to_vec()) {
+                        specs.push([b":(literal)", &p[..]].concat());
+                    }
+                }
+                if let Some(tree) = self.run(&r.root, &["ls-tree", "--name-only", "-z", "HEAD"], &[]) {
+                    for name in tree.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+                        if present.insert(name.to_vec()) {
+                            specs.push([b":(literal)", name].concat());
+                        }
+                    }
                 }
             } else {
                 specs.push([b":(glob)", &glob_escape(d)[..], b"/*"].concat());
@@ -509,15 +547,44 @@ impl Git {
             if !self.trusted(&r.root) {
                 return Some(Snap { untrusted: true, ..Snap::default() });
             }
-            let cached = self.run(&r.root, &["diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv"], &[])?;
+            // Intent-to-add changes only the index. Include it in both sets so
+            // resetting an intent also refreshes its (unstaged) ADDED status.
+            let args = ["diff", "--cached", "--ita-visible-in-index", "--name-only", "-z", "--no-ext-diff", "--no-textconv"];
+            let cached = self.run(&r.root, &args, &[])?;
             let now: HashSet<&[u8]> = cached.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
-            let was: HashSet<&[u8]> = s.files.iter().filter(|(_, b)| **b & STAGED != 0).map(|(p, _)| &p[..]).collect();
+            let was: HashSet<&[u8]> = s.files.iter().filter(|(_, b)| **b & (STAGED | ADDED) != 0).map(|(p, _)| &p[..]).collect();
             specs.extend(now.union(&was).map(|p| [b":(literal)", *p].concat()));
             let h = self.head(&r.root);
             if h != s.head {
+                // A file staged and committed between two events may appear
+                // in neither set. Refresh both sides of renames as well.
+                let (Ok(prev), Ok(next)) = (std::str::from_utf8(s.head.trim_ascii()), std::str::from_utf8(h.trim_ascii())) else {
+                    return self.read_all(r);
+                };
+                let args = ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--end-of-options", prev, next, "--"];
+                let Some(changed) = self.run(&r.root, &args, &[]) else {
+                    // First commit or an old commit no longer available.
+                    return self.read_all(r);
+                };
+                specs.extend(changed.split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| [b":(literal)", p].concat()));
                 (s.history, s.at) = self.history_of(&r.root);
                 s.head = h;
             }
+        }
+        // Staging or committing inside a collapsed directory splits it.
+        // Ask for the directory too, so its siblings stay listed.
+        let mut split = HashSet::new();
+        for path in specs.iter().filter_map(|s| s.strip_prefix(b":(literal)")) {
+            for cut in memchr::memchr_iter(b'/', path) {
+                if let Some((dir, _)) = s.dirs.get_key_value(&path[..cut]) {
+                    split.insert(dir.as_ref());
+                    break;
+                }
+            }
+        }
+        specs.extend(split.into_iter().map(|dir| [b":(literal)", dir].concat()));
+        if specs.len() > MAX_PATHSPECS {
+            return self.read_all(r);
         }
         if specs.is_empty() {
             return Some(s);
@@ -530,7 +597,8 @@ impl Git {
         };
         let restaged: HashSet<Vec<u8>> = specs.iter().filter_map(|s| s.strip_prefix(b":(literal)")).map(<[u8]>::to_vec).collect();
         s.files.retain(|p, _| !covered(p) && !restaged.contains(&p[..]));
-        s.dirs.retain(|p, _| !covered(p));
+        s.dirs.retain(|p, _| !covered(p) && !dirs.contains_key(p.as_ref()) && !restaged.contains(p.as_ref()));
+        note_ignores(&mut s, &r.root, &found);
         for (path, bits) in found {
             insert(&mut s, path, bits);
         }
@@ -596,6 +664,7 @@ impl Git {
         // Before it's waited for: a signal must never find a reaped pid here.
         RUNNING.store(0, Ordering::Relaxed);
         if out.is_none() {
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.kill();
         }
         let ok = child.wait().is_ok_and(|s| s.success());
@@ -605,6 +674,26 @@ impl Git {
 
 fn status_args() -> [&'static str; 6] {
     ["status", "--porcelain=v2", "-z", "--ignored=traditional", "--untracked-files=normal", "--ignore-submodules=all"]
+}
+
+/// Record the folders above `found`'s ignored entries that hold a `.gitignore`
+/// (see `Snap::ignores`). One stat per folder not yet seen.
+fn note_ignores(s: &mut Snap, root: &[u8], found: &[(Vec<u8>, u8)]) {
+    let mut seen: HashSet<&[u8]> = HashSet::new();
+    for (path, _) in found.iter().filter(|(_, b)| b & IGNORED != 0) {
+        let path = path.strip_suffix(b"/").unwrap_or(path);
+        let ends = std::iter::once(0).chain(path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(i, _)| i));
+        for end in ends {
+            let d = &path[..end];
+            if !seen.insert(d) || s.ignores.contains(d) {
+                continue;
+            }
+            let gi = [root, b"/", d, if d.is_empty() { b"" } else { b"/" }, b".gitignore"].concat();
+            if std::fs::metadata(OsStr::from_bytes(&gi)).is_ok_and(|m| m.is_file()) {
+                s.ignores.insert(d.into());
+            }
+        }
+    }
 }
 
 fn insert(s: &mut Snap, path: Vec<u8>, bits: u8) {
@@ -650,6 +739,7 @@ fn xy(rec: &[u8]) -> u8 {
     };
     let work = match y {
         b'M' | b'T' => MODIFIED,
+        b'A' => ADDED,
         b'D' => DELETED,
         _ => 0,
     };
@@ -725,5 +815,323 @@ mod tests {
         assert_eq!(pending(), (vec![(Vec::new(), true)], false), "FSEvents lost track of /");
         g.changed(&[(&b"/p/repo/.git"[..], false)]);
         assert_eq!(pending(), (Vec::new(), true));
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!("fsearch-git-test-{}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed), name));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run_git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new(git_bin().expect("git binary")).arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn known_under_matches_root_and_boundaries() {
+        let g = Git::new("/nonexistent");
+        g.add(b"/Users/a/repo");
+        g.add(b"/Users/ab/repo");
+
+        let mut under_root: Vec<Vec<u8>> = g.known_under(b"/").into_iter().map(|r| r.root.clone()).collect();
+        under_root.sort();
+        assert_eq!(under_root, vec![b"/Users/a/repo".to_vec(), b"/Users/ab/repo".to_vec()]);
+
+        let under_a: Vec<Vec<u8>> = g.known_under(b"/Users/a").into_iter().map(|r| r.root.clone()).collect();
+        assert_eq!(under_a, vec![b"/Users/a/repo".to_vec()]);
+
+        let under_a_slash: Vec<Vec<u8>> = g.known_under(b"/Users/a/").into_iter().map(|r| r.root.clone()).collect();
+        assert_eq!(under_a_slash, vec![b"/Users/a/repo".to_vec()]);
+    }
+
+    #[test]
+    fn home_trailing_slash_and_dotfiles_memo() {
+        let tmp = TempDir::new("home");
+        let home = tmp.0.join("home");
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        std::fs::create_dir_all(home.join("sub")).unwrap();
+        let file = home.join("sub/file.txt");
+        std::fs::write(&file, b"hi").unwrap();
+
+        let home_with_slash = format!("{}/", home.display());
+        let g = Git::new(&home_with_slash);
+
+        // `$HOME` with `.git` must never be treated as a repo even if `home` had a trailing `/`.
+        assert!(g.repo(file.as_os_str().as_bytes()).is_none());
+
+        // `changed` on `$HOME` must not invalidate the memo when `$HOME/.git` exists.
+        let home_bytes = home.as_os_str().as_bytes();
+        assert!(g.dirs.lock().unwrap().contains_key(home_bytes));
+        g.changed(&[(home_bytes, false)]);
+        assert!(g.dirs.lock().unwrap().contains_key(home_bytes));
+    }
+
+    #[test]
+    fn changed_does_not_clear_memo_for_home_dotfiles() {
+        let tmp = TempDir::new("home-memo");
+        let home = tmp.0.join("home");
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        std::fs::create_dir_all(home.join("sub")).unwrap();
+        let file = home.join("sub/file.txt");
+        std::fs::write(&file, b"hi").unwrap();
+
+        let g = Git::new(home.to_str().unwrap());
+        assert!(g.repo(file.as_os_str().as_bytes()).is_none());
+
+        let home_bytes = home.as_os_str().as_bytes();
+        assert!(g.dirs.lock().unwrap().contains_key(home_bytes));
+        g.changed(&[(home_bytes, false)]);
+        assert!(g.dirs.lock().unwrap().contains_key(home_bytes));
+    }
+
+    #[test]
+    fn parses_intent_to_add() {
+        let out = b"1 .A N... 000000 000000 100644 0000000 0000000 intent.txt\x00";
+        let v = parse(out);
+        assert_eq!(v, vec![(b"intent.txt".to_vec(), ADDED)]);
+        assert_eq!(word(ADDED), Some("added"));
+        assert!(Sel::Modified.test(Some(ADDED)));
+    }
+
+    #[test]
+    fn update_detects_deleted_root_files() {
+        // 1. Tracked + untracked files at repo root alongside a subdirectory.
+        let tmp = TempDir::new("root-del");
+        let root = &tmp.0;
+        run_git(root, &["init"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("init.txt"), b"init").unwrap();
+        std::fs::write(root.join("sub/keep.txt"), b"keep").unwrap();
+        run_git(root, &["add", "init.txt", "sub/keep.txt"]);
+        run_git(root, &["commit", "-m", "init"]);
+        std::fs::write(root.join("scratch.txt"), b"u").unwrap();
+
+        let g = Git::new("/nonexistent");
+        let r = g.add(root.as_os_str().as_bytes());
+        let old = g.read_all(&r).unwrap();
+        assert_eq!(old.status(b"init.txt"), 0);
+        assert_eq!(old.status(b"scratch.txt"), UNTRACKED);
+
+        std::fs::remove_file(root.join("init.txt")).unwrap();
+        std::fs::remove_file(root.join("scratch.txt")).unwrap();
+        let snap = g.update(&r, &old, HashMap::from([(Vec::new(), false)]), false).unwrap();
+        assert_eq!(snap.status(b"init.txt"), DELETED);
+        assert_eq!(snap.files.get(b"scratch.txt".as_slice()), None);
+
+        // 2. Deleting the sole tracked file at root leaves only `.git` on disk.
+        let tmp2 = TempDir::new("sole-root-del");
+        let root2 = &tmp2.0;
+        run_git(root2, &["init"]);
+        run_git(root2, &["config", "user.email", "test@example.com"]);
+        run_git(root2, &["config", "user.name", "Test"]);
+        std::fs::write(root2.join("only.txt"), b"only").unwrap();
+        run_git(root2, &["add", "only.txt"]);
+        run_git(root2, &["commit", "-m", "only"]);
+
+        let r2 = g.add(root2.as_os_str().as_bytes());
+        let old2 = g.read_all(&r2).unwrap();
+        assert_eq!(old2.status(b"only.txt"), 0);
+
+        std::fs::remove_file(root2.join("only.txt")).unwrap();
+        let snap2 = g.update(&r2, &old2, HashMap::from([(Vec::new(), false)]), false).unwrap();
+        assert_eq!(snap2.status(b"only.txt"), DELETED);
+
+        // 3. Unborn repo (no HEAD) with an untracked root file deleted: clears `s.files` without failing.
+        let tmp3 = TempDir::new("unborn-root-del");
+        let root3 = &tmp3.0;
+        run_git(root3, &["init"]);
+        std::fs::write(root3.join("temp.txt"), b"temp").unwrap();
+
+        let r3 = g.add(root3.as_os_str().as_bytes());
+        let old3 = g.read_all(&r3).unwrap();
+        assert_eq!(old3.status(b"temp.txt"), UNTRACKED);
+
+        std::fs::remove_file(root3.join("temp.txt")).unwrap();
+        let snap3 = g.update(&r3, &old3, HashMap::from([(Vec::new(), false)]), false).unwrap();
+        assert_eq!(snap3.files.get(b"temp.txt".as_slice()), None);
+    }
+
+    #[test]
+    fn metadata_only_update_tracks_intent_to_add_and_reset() {
+        let tmp = TempDir::new("intent-to-add");
+        let root = &tmp.0;
+        run_git(root, &["init"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        std::fs::write(root.join("init.txt"), b"init").unwrap();
+        run_git(root, &["add", "init.txt"]);
+        run_git(root, &["commit", "-m", "init"]);
+        std::fs::write(root.join("scratch.txt"), b"u").unwrap();
+
+        let g = Git::new("/nonexistent");
+        let r = g.add(root.as_os_str().as_bytes());
+        let old = g.read_all(&r).unwrap();
+        assert_eq!(old.status(b"init.txt"), 0);
+        assert_eq!(old.status(b"scratch.txt"), UNTRACKED);
+
+        run_git(root, &["add", "-N", "scratch.txt"]);
+        let inc = g.update(&r, &old, HashMap::new(), true).unwrap();
+        assert_eq!(inc.status(b"scratch.txt"), ADDED);
+        run_git(root, &["restore", "--staged", "scratch.txt"]);
+        let reset = g.update(&r, &inc, HashMap::new(), true).unwrap();
+        assert_eq!(reset.status(b"scratch.txt"), UNTRACKED);
+    }
+
+    #[test]
+    fn update_clears_dirs_on_commit_and_gitignore_delete() {
+        let tmp = TempDir::new("repo");
+        let root = &tmp.0;
+        run_git(root, &["init"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::write(root.join("init.txt"), b"init").unwrap();
+        std::fs::write(root.join("a/tracked.txt"), b"t").unwrap();
+        std::fs::write(root.join("sub/deep/tracked.txt"), b"t").unwrap();
+        run_git(root, &["add", "init.txt", "a/tracked.txt", "sub/deep/tracked.txt"]);
+        run_git(root, &["commit", "-m", "init"]);
+
+        // Untracked dir `newdir/{a,b}.txt`, untracked `a/b/c.txt`, and `sub/.gitignore` ignoring `deep/ign/` & `deep/*.log`.
+        std::fs::create_dir_all(root.join("newdir")).unwrap();
+        std::fs::write(root.join("newdir/a.txt"), b"a").unwrap();
+        std::fs::write(root.join("newdir/b.txt"), b"b").unwrap();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/c.txt"), b"c").unwrap();
+        std::fs::create_dir_all(root.join("sub/deep/ign")).unwrap();
+        std::fs::write(root.join("sub/.gitignore"), b"ign/\n*.log\n").unwrap();
+        std::fs::write(root.join("sub/deep/ign/f.txt"), b"ign").unwrap();
+        std::fs::write(root.join("sub/deep/x.log"), b"log").unwrap();
+
+        let g = Git::new("/nonexistent");
+        let r = g.add(root.as_os_str().as_bytes());
+        let old = g.read_all(&r).unwrap();
+        assert_eq!(old.dirs.get(b"newdir".as_slice()), Some(&UNTRACKED));
+        assert_eq!(old.dirs.get(b"a/b".as_slice()), Some(&UNTRACKED));
+        assert_eq!(old.status(b"sub/deep/ign/f.txt"), IGNORED);
+        assert_eq!(old.status(b"sub/deep/x.log"), IGNORED);
+
+        // 1. `git add newdir/a.txt` with only `.git` events (`dirs` empty, `head = true`)
+        //    clears collapsed `s.dirs["newdir"]` while keeping sibling `newdir/b.txt` untracked.
+        run_git(root, &["add", "newdir/a.txt"]);
+        let snap1a = g.update(&r, &old, HashMap::new(), true).unwrap();
+        assert_eq!(snap1a.dirs.get(b"newdir".as_slice()), None);
+        assert_eq!(snap1a.status(b"newdir/a.txt"), STAGED | ADDED);
+        assert_eq!(snap1a.status(b"newdir/b.txt"), UNTRACKED);
+        run_git(root, &["commit", "-m", "add newdir"]);
+        let snap1 = g.update(&r, &snap1a, HashMap::new(), true).unwrap();
+        assert_eq!(snap1.dirs.get(b"newdir".as_slice()), None);
+        assert_eq!(snap1.status(b"newdir/a.txt"), 0);
+        assert_eq!(snap1.status(b"newdir/b.txt"), UNTRACKED);
+
+        // The same add and commit may arrive together, with no intermediate
+        // status refresh and no working tree event.
+        let batched = g.update(&r, &old, HashMap::new(), true).unwrap();
+        assert_eq!(batched.dirs.get(b"newdir".as_slice()), None);
+        assert_eq!(batched.status(b"newdir/a.txt"), 0);
+        assert_eq!(batched.status(b"newdir/b.txt"), UNTRACKED);
+
+        // 2. Direct event on `d = b"a/b"` after `a/b/c.txt` is committed clears `s.dirs["a/b"]`.
+        run_git(root, &["add", "a/b/c.txt"]);
+        run_git(root, &["commit", "-m", "add a/b"]);
+        let snap2 = g.update(&r, &snap1, HashMap::from([(b"a/b".to_vec(), false)]), false).unwrap();
+        assert_eq!(snap2.dirs.get(b"a/b".as_slice()), None);
+        assert_eq!(snap2.status(b"a/b/c.txt"), 0);
+
+        // 3. Deleting `sub/.gitignore` re-evaluates ignored entries under `sub`.
+        std::fs::remove_file(root.join("sub/.gitignore")).unwrap();
+        let snap3 = g.update(&r, &snap2, HashMap::from([(b"sub".to_vec(), false)]), false).unwrap();
+        assert_eq!(snap3.status(b"sub/deep/ign/f.txt"), UNTRACKED);
+        assert_eq!(snap3.status(b"sub/deep/x.log"), UNTRACKED);
+    }
+
+    /// Only folders whose `.gitignore` ignores something are tracked (so an
+    /// event at a root without one is not a full re-read); one added later is
+    /// tracked once it ignores something, and deleting it re-evaluates its folder.
+    #[test]
+    fn gitignore_folders_are_tracked() {
+        let tmp = TempDir::new("gitignore-track");
+        let root = &tmp.0;
+        run_git(root, &["init"]);
+        std::fs::write(root.join(".gitignore"), b"*.log\n").unwrap();
+        std::fs::create_dir_all(root.join("a/deep")).unwrap();
+        std::fs::create_dir_all(root.join("sub/ign")).unwrap();
+        std::fs::write(root.join("a/deep/x.log"), b"log").unwrap();
+        std::fs::write(root.join("a/deep/t.txt"), b"t").unwrap();
+        std::fs::write(root.join("sub/.gitignore"), b"ign/\n").unwrap();
+        std::fs::write(root.join("sub/ign/f.txt"), b"f").unwrap();
+
+        let g = Git::new("/nonexistent");
+        let r = g.add(root.as_os_str().as_bytes());
+        let old = g.read_all(&r).unwrap();
+        let set = |s: &Snap| {
+            let mut v: Vec<Vec<u8>> = s.ignores.iter().map(|d| d.to_vec()).collect();
+            v.sort();
+            v
+        };
+        // `a` and `a/deep` hold ignored entries but no `.gitignore`.
+        assert_eq!(set(&old), vec![b"".to_vec(), b"sub".to_vec()]);
+
+        // A `.gitignore` added in `a` is tracked once it ignores something...
+        std::fs::write(root.join("a/.gitignore"), b"*.tmp\n").unwrap();
+        std::fs::write(root.join("a/deep/z.tmp"), b"z").unwrap();
+        let snap = g.update(&r, &old, HashMap::from([(b"a".to_vec(), false), (b"a/deep".to_vec(), false)]), false).unwrap();
+        assert_eq!(snap.status(b"a/deep/z.tmp"), IGNORED);
+        assert_eq!(set(&snap), vec![b"".to_vec(), b"a".to_vec(), b"sub".to_vec()]);
+
+        // ...and deleting it re-evaluates `a` recursively.
+        std::fs::remove_file(root.join("a/.gitignore")).unwrap();
+        let snap = g.update(&r, &snap, HashMap::from([(b"a".to_vec(), false)]), false).unwrap();
+        assert_eq!(snap.status(b"a/deep/z.tmp"), UNTRACKED);
+        assert_eq!(snap.status(b"a/deep/x.log"), IGNORED);
+        assert_eq!(set(&snap), vec![b"".to_vec(), b"sub".to_vec()]);
+    }
+
+    #[test]
+    fn update_reevaluates_on_gitignore_delete() {
+        let tmp = TempDir::new("gitignore-del");
+        let root = &tmp.0;
+        run_git(root, &["init"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        std::fs::write(root.join("init.txt"), b"init").unwrap();
+        run_git(root, &["add", "init.txt"]);
+        run_git(root, &["commit", "-m", "init"]);
+
+        std::fs::create_dir_all(root.join("sub/deep/ign")).unwrap();
+        std::fs::write(root.join("sub/deep/tracked.txt"), b"t").unwrap();
+        run_git(root, &["add", "sub/deep/tracked.txt"]);
+        run_git(root, &["commit", "-m", "track sub/deep"]);
+        std::fs::write(root.join("sub/.gitignore"), b"ign/\n*.log\n").unwrap();
+        std::fs::write(root.join("sub/deep/ign/f.txt"), b"ign").unwrap();
+        std::fs::write(root.join("sub/deep/x.log"), b"log").unwrap();
+
+        let g = Git::new("/nonexistent");
+        let r = g.add(root.as_os_str().as_bytes());
+        let old = g.read_all(&r).unwrap();
+        assert_eq!(old.dirs.get(b"sub/deep/ign".as_slice()), Some(&IGNORED));
+        assert_eq!(old.status(b"sub/deep/ign/f.txt"), IGNORED);
+        assert_eq!(old.status(b"sub/deep/x.log"), IGNORED);
+
+        std::fs::remove_file(root.join("sub/.gitignore")).unwrap();
+        let snap = g.update(&r, &old, HashMap::from([(b"sub".to_vec(), false)]), false).unwrap();
+        assert_eq!(snap.dirs.get(b"sub/deep/ign".as_slice()), Some(&UNTRACKED));
+        assert_eq!(snap.status(b"sub/deep/ign/f.txt"), UNTRACKED);
+        assert_eq!(snap.status(b"sub/deep/x.log"), UNTRACKED);
     }
 }

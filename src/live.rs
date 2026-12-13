@@ -8,7 +8,7 @@
 
 use crate::index::{Index, enc_size};
 use crate::walk::{self, FLAG_MOUNT, KIND_DIR, Listing, NONE, RawEnt};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Copy)]
 pub struct OEnt {
@@ -68,6 +68,9 @@ pub struct Live {
     pub base: Index,
     dead: Vec<u64>,
     pub dead_count: usize,
+    /// Base directories whose hidden flag has changed. Replacing the directory
+    /// with an overlay entry would disconnect its indexed children.
+    hidden_flips: HashSet<u32>,
     pub over: BTreeMap<Vec<u8>, OEnt>,
     /// `over` laid out for searches.
     pub flat: Flat,
@@ -76,6 +79,8 @@ pub struct Live {
     /// Paths of directories added or removed since last drained; the
     /// content index re-syncs these whole subtrees.
     pub trees: Vec<Vec<u8>>,
+    /// Incomplete listings to retry, drained by the apply loop.
+    pub(crate) stale: Vec<(Vec<u8>, bool)>,
     /// The last name search's scored names, reused while you type.
     pub names_cache: crate::query::NameCache,
     /// Wall-clock second up to which every change is known applied.
@@ -85,6 +90,7 @@ pub struct Live {
 }
 
 /// What `Live::fetch` read from disk for one folder update.
+#[derive(Default)]
 pub struct Fetched {
     path: Vec<u8>,
     recursive: bool,
@@ -92,6 +98,22 @@ pub struct Fetched {
     attrs: Option<OEnt>,
     listing: Option<Listing>,
     scans: HashMap<Vec<u8>, Vec<Listing>>,
+    /// Incomplete listings by id in the recursive scan, or 0 for a flat listing.
+    failed: Vec<u32>,
+    /// A flat update can also discover entire new subtrees.
+    stale_children: Vec<Vec<u8>>,
+}
+
+impl Fetched {
+    // A transient stat failure also leaves the old entries in place.
+    fn stat(&mut self) {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match try_lstat(&self.path) {
+            Ok(attrs) => self.attrs = Some(attrs),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {}
+            Err(_) => self.failed.push(0),
+        }
+    }
 }
 
 pub enum Applied {
@@ -116,10 +138,12 @@ impl Live {
             base,
             dead: vec![0; words],
             dead_count: 0,
+            hidden_flips: HashSet::new(),
             over: BTreeMap::new(),
             flat: Flat::default(),
             event_id,
             trees: Vec::new(),
+            stale: Vec::new(),
             names_cache: Default::default(),
             synced_at,
             priors: HashMap::new(),
@@ -158,11 +182,23 @@ impl Live {
         self.dead[i as usize >> 6] & (1 << (i & 63)) != 0
     }
 
+    /// Current kind and flags of a live base entry.
+    #[inline]
+    pub fn kind(&self, i: usize) -> u8 {
+        let kind = self.base.kind(i);
+        if kind & 3 == KIND_DIR && self.hidden_flips.contains(&(i as u32)) { kind ^ walk::FLAG_HIDDEN } else { kind }
+    }
+
+    pub(crate) fn pending(&self) -> usize {
+        self.over.len() + self.dead_count + self.hidden_flips.len()
+    }
+
     fn kill(&mut self, i: u32) {
         let w = &mut self.dead[i as usize >> 6];
         if *w & (1 << (i & 63)) == 0 {
             *w |= 1 << (i & 63);
             self.dead_count += 1;
+            self.hidden_flips.remove(&i);
         }
     }
 
@@ -177,18 +213,18 @@ impl Live {
     }
 
     fn drop_over_subtree(&mut self, path: &[u8]) {
-        self.priors.remove(path);
         if let Some(o) = self.over.remove(path) {
             self.flat.clear(o);
         }
         let (lo, hi) = subtree_bounds(path);
-        let keys: Vec<Vec<u8>> = self.over.range(lo..hi).map(|(k, _)| k.clone()).collect();
+        let keys: Vec<Vec<u8>> = self.over.range::<Vec<u8>, _>(&lo..&hi).map(|(k, _)| k.clone()).collect();
         for k in keys {
-            self.priors.remove(&k);
             if let Some(o) = self.over.remove(&k) {
                 self.flat.clear(o);
             }
         }
+        // Priors are keyed by folder, and a folder need not be in `over`.
+        self.priors.retain(|k, _| k.as_slice() != path && !(lo.as_slice()..hi.as_slice()).contains(&k.as_slice()));
     }
 
     /// Alive base entry for a path, if the base has one.
@@ -215,8 +251,7 @@ impl Live {
     /// any folder that will be new to the index. Needs only `&self`, so the
     /// caller does this under a read lock and searches keep answering.
     pub fn fetch(&self, path: &[u8], recursive: bool) -> Fetched {
-        let p = normalize(path);
-        let mut f = Fetched { path: p, recursive, blocked: false, attrs: None, listing: None, scans: HashMap::new() };
+        let mut f = Fetched { path: normalize(path), recursive, ..Default::default() };
         // Not even an lstat inside folders we may not touch.
         if walk::blocked(&f.path) {
             f.blocked = true;
@@ -224,21 +259,29 @@ impl Live {
         }
         if recursive {
             if f.path != b"/" {
-                f.attrs = lstat(&f.path);
+                f.stat();
                 // Flagged as a scan would, so the mounted volume isn't crawled.
                 if let Some(a) = f.attrs.as_mut().filter(|a| a.kind & 3 == KIND_DIR && walk::is_mount(&f.path)) {
                     a.kind |= FLAG_MOUNT;
                 }
                 if f.attrs.is_some_and(|a| a.kind & 3 == KIND_DIR && a.kind & FLAG_MOUNT == 0) {
-                    f.scans.insert(f.path.clone(), walk::scan(&f.path, 4));
+                    let (ls, failed) = walk::scan_failing(&f.path, 4);
+                    f.scans.insert(f.path.clone(), ls);
+                    f.failed = failed;
                 }
             }
             return f;
         }
-        let Some(listing) = walk::list_one(&f.path) else {
-            f.attrs = lstat(&f.path);
-            return f;
-        };
+        let (listing, complete) = walk::list_partial(&f.path);
+        if !complete {
+            f.stat();
+            if f.attrs.is_some_and(|a| a.kind & 3 == KIND_DIR) {
+                f.failed.push(0);
+            }
+            if listing.ents.is_empty() || f.failed.is_empty() {
+                return f;
+            }
+        }
         // Children that will be added as folders get their subtree scanned now.
         let cur = self.current_children(&f.path);
         for r in &listing.ents {
@@ -253,7 +296,10 @@ impl Live {
             };
             if !was_dir {
                 let child = join(&f.path, name);
-                let ls = walk::scan(&child, 4);
+                let (ls, failed) = walk::scan_failing(&child, 4);
+                if !failed.is_empty() {
+                    f.stale_children.extend(failed_paths(&ls, &failed, &child).into_values());
+                }
                 f.scans.insert(child, ls);
             }
         }
@@ -282,36 +328,95 @@ impl Live {
         cur
     }
 
+    /// Child names under `p` that have descendant overlay entries even though
+    /// `p/<name>` itself is absent from both `base` and `over` (e.g. a child
+    /// directory flushed before its parent).
+    fn orphan_children(&self, p: &[u8], cur: &HashMap<Vec<u8>, Option<u32>>) -> HashSet<Vec<u8>> {
+        let mut orphans = HashSet::new();
+        let (lo, hi) = subtree_bounds(p);
+        let plen = lo.len();
+        let mut last: Option<&[u8]> = None;
+        for k in self.over.range(lo..hi).map(|(k, _)| k) {
+            let rest = &k[plen..];
+            if let Some(slash) = rest.iter().position(|&b| b == b'/') {
+                let comp = &rest[..slash];
+                if last != Some(comp) {
+                    last = Some(comp);
+                    if !cur.contains_key(comp) {
+                        orphans.insert(comp.to_vec());
+                    }
+                }
+            }
+        }
+        orphans
+    }
+
     /// The memory half of `apply_dir`: diff what `fetch` read into the index.
     pub fn apply(&mut self, mut f: Fetched) -> Applied {
         if f.blocked {
             return Applied::Done;
         }
         let p = std::mem::take(&mut f.path);
+        if f.attrs.is_none() && !f.failed.is_empty() && f.listing.is_none() {
+            self.stale.push((p, f.recursive));
+            return Applied::Done;
+        }
         if f.recursive {
             if p == b"/" {
                 return Applied::Rebuild;
             }
-            self.remove_path(&p);
-            if let Some(attrs) = f.attrs {
-                let scan = f.scans.remove(&p);
-                self.add_new(p, attrs, scan);
+            let Some(attrs) = f.attrs else {
+                self.remove_path(&p);
+                return Applied::Done;
+            };
+            // An entirely unreadable root needs no overlay copy of its subtree.
+            if f.failed.contains(&0) && f.scans[&p].iter().any(|l| l.id == 0 && l.ents.is_empty()) && self.indexed_dir(&p) {
+                self.stale.push((p, true));
+                return Applied::Done;
             }
+            let scan = f.scans.remove(&p).map(|ls| self.graft_failed(ls, &f.failed, &p));
+            self.remove_path(&p);
+            self.add_new(p, attrs, scan);
             return Applied::Done;
         }
+        if !f.failed.is_empty() {
+            self.stale.push((p.clone(), false));
+        }
         let Some(listing) = f.listing else {
-            if f.attrs.is_none() {
-                self.remove_path(&p);
+            match f.attrs {
+                None => self.remove_path(&p),
+                Some(attrs) if attrs.kind & 3 != KIND_DIR => {
+                    // Replaced by a non-dir without a parent event: drop the
+                    // stale dir subtree and record the new entry (never wipe on
+                    // KIND_DIR, where list_one can fail on EACCES/EMFILE).
+                    let was_dir = self.base_alive(&p).is_some_and(|e| self.base.kind(e as usize) & 3 == KIND_DIR)
+                        || self.over.get(&p).is_some_and(|o| o.kind & 3 == KIND_DIR)
+                        || {
+                            let (lo, hi) = subtree_bounds(&p);
+                            self.over.range(lo..hi).next().is_some()
+                        };
+                    if was_dir {
+                        self.remove_path(&p);
+                        self.add_new(p, attrs, None);
+                    }
+                }
+                Some(_) => {}
             }
             return Applied::Done;
         };
+        self.stale.extend(f.stale_children.into_iter().map(|path| (path, true)));
         let mut cur = self.current_children(&p);
+        let mut orphans = self.orphan_children(&p, &cur);
         for r in &listing.ents {
             let name = &listing.names[r.name_off as usize..][..r.name_len as usize];
             let child = join(&p, name);
             let now = OEnt::new(name, r.kind, r.size, r.mtime);
             match cur.remove(name) {
                 None => {
+                    if orphans.remove(name) {
+                        self.trees.push(child.clone());
+                        self.drop_over_subtree(&child);
+                    }
                     let scan = f.scans.remove(&child);
                     self.add_new(child, now, scan)
                 }
@@ -327,7 +432,13 @@ impl Live {
                         self.kill_subtree(c as u32);
                         let scan = f.scans.remove(&child);
                         self.add_new(child, now, scan);
-                    } else if now.kind & 3 != KIND_DIR && (self.base.size_raw(c) != enc_size(now.size) || self.base.mtime(c) != now.mtime) {
+                    } else if now.kind & 3 == KIND_DIR {
+                        if (was_kind ^ now.kind) & walk::FLAG_HIDDEN != 0 {
+                            self.hidden_flips.insert(c as u32);
+                        } else {
+                            self.hidden_flips.remove(&(c as u32));
+                        }
+                    } else if was_kind != now.kind || self.base.size_raw(c) != enc_size(now.size) || self.base.mtime(c) != now.mtime {
                         self.kill(c as u32);
                         self.put(child, now);
                     }
@@ -347,6 +458,10 @@ impl Live {
                 }
             }
         }
+        // Missing entries prove deletion only after a complete listing.
+        if !f.failed.is_empty() {
+            return Applied::Done;
+        }
         for (name, c) in cur {
             let child = join(&p, &name);
             match c {
@@ -365,7 +480,66 @@ impl Live {
                 }
             }
         }
+        for name in orphans {
+            let child = join(&p, &name);
+            self.trees.push(child.clone());
+            self.drop_over_subtree(&child);
+        }
         Applied::Done
+    }
+
+    fn indexed_dir(&self, p: &[u8]) -> bool {
+        self.base_alive(p).is_some_and(|e| self.base.kind(e as usize) & 3 == KIND_DIR) || self.over.get(p).is_some_and(|o| o.kind & 3 == KIND_DIR)
+    }
+
+    /// A partial read overrides the index for every entry it saw. Carry
+    /// forward only the missing children, with fresh ids for their subtrees.
+    fn graft_failed(&mut self, mut scan: Vec<Listing>, failed: &[u32], root: &[u8]) -> Vec<Listing> {
+        if failed.is_empty() {
+            return scan;
+        }
+        let mut paths = failed_paths(&scan, failed, root);
+        let mut next = scan.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+        let mut extra = Vec::new();
+        for l in &mut scan {
+            if let Some(path) = paths.remove(&l.id) {
+                self.fill_missing(&path, l, &mut next, &mut extra);
+                self.stale.push((path, true));
+            }
+        }
+        scan.extend(extra);
+        scan
+    }
+
+    fn fill_missing(&self, path: &[u8], l: &mut Listing, next: &mut u32, extra: &mut Vec<Listing>) {
+        let mut unseen = self.current_children(path);
+        for r in &l.ents {
+            unseen.remove(&l.names[r.name_off as usize..][..r.name_len as usize]);
+        }
+        for (name, c) in unseen {
+            let (kind, size, mtime, descend) = match c {
+                Some(c) => {
+                    let c = c as usize;
+                    (self.kind(c), self.base.size_of(c), self.base.mtime(c), self.base.dir_of(c as u32).is_some())
+                }
+                None => {
+                    let o = self.over[&join(path, &name)];
+                    (o.kind, o.size, o.mtime, o.kind & 3 == KIND_DIR && o.kind & FLAG_MOUNT == 0)
+                }
+            };
+            let child = if descend {
+                let id = *next;
+                *next += 1;
+                let mut sub = Listing { id, ..Listing::default() };
+                self.fill_missing(&join(path, &name), &mut sub, next, extra);
+                extra.push(sub);
+                id
+            } else {
+                NONE
+            };
+            l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind, size, mtime, child });
+            l.names.extend_from_slice(&name);
+        }
     }
 
     /// Add an entry and, if it is a directory, its subtree (`scan`, read
@@ -448,7 +622,7 @@ impl Live {
                         continue;
                     }
                     let name = self.base.name(c);
-                    let k = self.base.kind(c);
+                    let k = self.kind(c);
                     let sub = self.base.dir_of(c as u32);
                     let cp = sub.map(|_| join(&path, &name));
                     push(&mut l, &name, k, self.base.size_of(c), self.base.mtime(c), cp, sub);
@@ -469,6 +643,22 @@ impl Live {
 /// Threads for bulk lstat: path lookups scale further than opens do.
 pub fn stat_pool() -> rayon::ThreadPool {
     rayon::ThreadPoolBuilder::new().num_threads(12).start_handler(|_| crate::no_materialize()).build().unwrap()
+}
+
+fn failed_paths(scan: &[Listing], failed: &[u32], root: &[u8]) -> HashMap<u32, Vec<u8>> {
+    let mut failed: std::collections::HashSet<_> = failed.iter().copied().collect();
+    let mut paths = HashMap::new();
+    if failed.remove(&0) {
+        paths.insert(0, root.to_vec());
+    }
+    if !failed.is_empty() {
+        for_each_path(scan, root, |p, r| {
+            if r.child != NONE && failed.contains(&r.child) {
+                paths.insert(r.child, p);
+            }
+        });
+    }
+    paths
 }
 
 /// Visit every entry of a scan with its full path.
@@ -517,23 +707,32 @@ fn subtree_bounds(path: &[u8]) -> (Vec<u8>, Vec<u8>) {
 }
 
 pub fn lstat(path: &[u8]) -> Option<OEnt> {
-    let c = std::ffi::CString::new(path).ok()?;
+    try_lstat(path).ok()
+}
+
+fn try_lstat(path: &[u8]) -> std::io::Result<OEnt> {
+    let c = std::ffi::CString::new(path)?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::lstat(c.as_ptr(), &mut st) } != 0 {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
-    let kind = match st.st_mode & libc::S_IFMT {
+    let mut kind = match st.st_mode & libc::S_IFMT {
         libc::S_IFREG => walk::KIND_FILE,
         libc::S_IFDIR => KIND_DIR,
         libc::S_IFLNK => walk::KIND_LINK,
         _ => walk::KIND_OTHER,
     };
-    Some(OEnt::new(path, kind, st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
+    // As a listing reports it.
+    if st.st_flags & libc::UF_HIDDEN != 0 {
+        kind |= walk::FLAG_HIDDEN;
+    }
+    Ok(OEnt::new(path, kind, st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     /// An index of `root` with real paths: the folders above it as one-entry
     /// listings, then a scan of it.
@@ -593,5 +792,375 @@ mod tests {
         let f = live.fetch(b"/dev", true);
         assert!(f.scans.is_empty() && f.attrs.is_some_and(|a| a.kind & FLAG_MOUNT != 0));
         assert!(!walk::is_mount(b"/usr/bin") && !walk::is_mount(b"/Users") && walk::is_mount(b"/System/Volumes/Data"));
+    }
+    /// A folder under the ignored target/ (not the temp dir, a lazy prefix)
+    /// holding sub/file, and an index of it.
+    fn sub_with_file(name: &str) -> (std::path::PathBuf, Vec<u8>, Live) {
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub/file"), "x").unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let live = Live::new(base_for(&root));
+        (d, root, live)
+    }
+
+    fn alive(live: &Live, p: &[u8]) -> bool {
+        live.base_alive(p).is_some() || live.over.contains_key(p)
+    }
+
+    /// `apply_dir` with sub unreadable (mode 000).
+    fn apply_unreadable(live: &mut Live, d: &std::path::Path, path: &[u8]) {
+        let sub = d.join("sub");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        live.apply_dir(path, true);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A recursive rescan of a folder that is there but cannot be listed
+    /// keeps its indexed children; one that lists empty does not.
+    #[test]
+    fn unreadable_directory_keeps_its_children() {
+        let (d, root, mut live) = sub_with_file("live-unreadable");
+        let (sub, file) = (join(&root, b"sub"), join(&root, b"sub/file"));
+        assert!(alive(&live, &file));
+        apply_unreadable(&mut live, &d, &sub);
+        assert!(alive(&live, &file), "an open failure dropped indexed children");
+        std::fs::remove_file(d.join("sub/file")).unwrap();
+        live.apply_dir(&sub, true);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(!alive(&live, &file), "a folder listed empty kept a deleted child");
+    }
+
+    /// The same for a folder that cannot be listed below the one rescanned.
+    #[test]
+    fn unreadable_nested_directory_keeps_its_children() {
+        let (d, root, mut live) = sub_with_file("live-nested");
+        let file = join(&root, b"sub/file");
+        apply_unreadable(&mut live, &d, &root);
+        assert!(alive(&live, &file), "a nested open failure dropped indexed children");
+        std::fs::remove_file(d.join("sub/file")).unwrap();
+        live.apply_dir(&root, true);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(!alive(&live, &file), "a listed folder kept a deleted child");
+    }
+
+    #[test]
+    fn flat_listing_retries_an_unreadable_new_subtree() {
+        let (d, root, mut live) = sub_with_file("flat-new");
+        let nested = d.join("new/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("file"), b"new").unwrap();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000)).unwrap();
+        live.apply_dir(&root, false);
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = join(&root, b"new/nested");
+        assert!(alive(&live, &path));
+        assert!(!alive(&live, &join(&path, b"file")));
+        assert_eq!(live.stale, [(path.clone(), true)]);
+        live.apply_dir(&path, true);
+        assert!(alive(&live, &join(&path, b"file")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn partial_scan_keeps_new_children() {
+        let (d, root, mut live) = sub_with_file("partial-new");
+        std::fs::create_dir_all(d.join("new")).unwrap();
+        std::fs::write(d.join("new/fresh.txt"), b"fresh").unwrap();
+        let mut f = live.fetch(&root, true);
+        let scan = &f.scans[&root];
+        let child = join(&root, b"new");
+        let fresh = join(&child, b"fresh.txt");
+        let mut child_id = None;
+        let mut observed = false;
+        for_each_path(scan, &root, |p, r| {
+            if p == child {
+                child_id = Some(r.child);
+            }
+            if p == fresh {
+                observed = true;
+            }
+        });
+        assert!(observed);
+        // Simulate listing failure after fresh.txt has been read.
+        f.failed.push(child_id.unwrap());
+        live.apply(f);
+        assert_eq!(live.stale, [(child.clone(), true)]);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(alive(&live, &join(&root, b"sub/file")));
+        assert!(alive(&live, &child));
+        assert!(alive(&live, &fresh), "successfully read entry disappeared on partial listing");
+    }
+
+    #[test]
+    fn partial_root_preserves_unseen_children_until_a_complete_listing() {
+        for recursive in [true, false] {
+            let (d, root, mut live) = sub_with_file("partial-root");
+            let old = join(&root, b"sub/file");
+            std::fs::remove_dir_all(d.join("sub")).unwrap();
+            std::fs::write(d.join("new"), b"new").unwrap();
+            let mut f = live.fetch(&root, recursive);
+            f.failed.push(0);
+            live.apply(f);
+            assert!(alive(&live, &old));
+            assert!(alive(&live, &join(&root, b"new")));
+            assert_eq!(live.stale, [(root.clone(), recursive)]);
+
+            // A positive observation of a replacement wins over a stale directory.
+            std::fs::write(d.join("sub"), b"file").unwrap();
+            let mut f = live.fetch(&root, recursive);
+            f.failed.push(0);
+            live.apply(f);
+            assert!(!alive(&live, &old));
+            assert_eq!(live.over[&join(&root, b"sub")].kind & 3, walk::KIND_FILE);
+            std::fs::remove_file(d.join("new")).unwrap();
+            live.apply_dir(&root, recursive);
+            assert!(!alive(&live, &join(&root, b"new")));
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// Orphaned overlay descendants whose parent dir is in neither `base` nor
+    /// `over` (child flushed before parent) are dropped when the parent
+    /// flushes and the dir has been deleted.
+    #[test]
+    fn orphan_dir_deleted_before_parent_flush() {
+        let d = std::env::temp_dir().join(format!("fsearch-live-orphan-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let mut live = Live::new(base_for(&root));
+
+        std::fs::create_dir_all(d.join("app/sub")).unwrap();
+        std::fs::write(d.join("app/sub/ghost.txt"), "x").unwrap();
+        live.apply_dir(&join(&root, b"app"), false);
+
+        std::fs::remove_dir_all(d.join("app")).unwrap();
+        live.trees.clear();
+        live.apply_dir(&root, false);
+        let _ = std::fs::remove_dir_all(&d);
+
+        let rel = |k: &Vec<u8>| String::from_utf8_lossy(&k[root.len()..]).into_owned();
+        assert_eq!(live.over.keys().filter(|k| k.starts_with(&root)).map(rel).collect::<Vec<_>>(), Vec::<String>::new());
+        assert_eq!(live.trees.iter().map(rel).collect::<Vec<_>>(), ["/app"]);
+    }
+
+    /// Orphaned overlay descendants under an unrecorded dir are dropped and
+    /// `trees` is notified when that dir is replaced by a regular file before
+    /// the parent flushes.
+    #[test]
+    fn orphan_dir_replaced_by_file_before_parent_flush() {
+        let d = std::env::temp_dir().join(format!("fsearch-live-orphan-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let mut live = Live::new(base_for(&root));
+
+        std::fs::create_dir_all(d.join("app/sub")).unwrap();
+        std::fs::write(d.join("app/sub/ghost.txt"), "x").unwrap();
+        live.apply_dir(&join(&root, b"app"), false);
+
+        std::fs::remove_dir_all(d.join("app")).unwrap();
+        std::fs::write(d.join("app"), "x").unwrap();
+        live.trees.clear();
+        live.apply_dir(&root, false);
+        let _ = std::fs::remove_dir_all(&d);
+
+        let rel = |k: &Vec<u8>| String::from_utf8_lossy(&k[root.len()..]).into_owned();
+        assert_eq!(live.over.keys().filter(|k| k.starts_with(&root)).map(rel).collect::<Vec<_>>(), ["/app"]);
+        assert_eq!(live.over[&join(&root, b"app")].kind & 3, walk::KIND_FILE);
+        assert_eq!(live.trees.iter().map(rel).collect::<Vec<_>>(), ["/app"]);
+    }
+
+    /// Orphaned overlay descendants under an unrecorded dir that still exists
+    /// are dropped before the new scan is inserted when the parent flushes.
+    #[test]
+    fn orphan_dir_with_stale_child_before_parent_flush() {
+        let d = std::env::temp_dir().join(format!("fsearch-live-orphan-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let mut live = Live::new(base_for(&root));
+
+        std::fs::create_dir_all(d.join("app/sub")).unwrap();
+        std::fs::write(d.join("app/sub/ghost.txt"), "x").unwrap();
+        live.apply_dir(&join(&root, b"app"), false);
+
+        std::fs::remove_file(d.join("app/sub/ghost.txt")).unwrap();
+        std::fs::write(d.join("app/new.txt"), "x").unwrap();
+        live.trees.clear();
+        live.apply_dir(&root, false);
+        let _ = std::fs::remove_dir_all(&d);
+
+        let rel = |k: &Vec<u8>| String::from_utf8_lossy(&k[root.len()..]).into_owned();
+        assert_eq!(live.over.keys().filter(|k| k.starts_with(&root)).map(rel).collect::<Vec<_>>(), ["/app", "/app/new.txt", "/app/sub"]);
+        live.trees.sort();
+        live.trees.dedup();
+        assert_eq!(live.trees.iter().map(rel).collect::<Vec<_>>(), ["/app"]);
+    }
+
+    /// Replacing a directory (base or overlay) with a regular file without a
+    /// parent event must drop the stale directory and its descendants when
+    /// `apply_dir(p, false)` runs on `p` itself.
+    #[test]
+    fn dir_replaced_by_file_via_apply_dir_on_base_and_overlay() {
+        let d = std::env::temp_dir().join(format!("fsearch-live-dir2file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("base_dir")).unwrap();
+        std::fs::write(d.join("base_dir/old.txt"), "x").unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let base_dir = join(&root, b"base_dir");
+        let over_dir = join(&root, b"over_dir");
+        let orphan_dir = join(&root, b"orphan_dir");
+
+        let mut live = Live::new(base_for(&root));
+        // Add an overlay child under the base dir, a new overlay dir with a
+        // child, and an orphan descendant whose parent dir was never inserted.
+        std::fs::write(d.join("base_dir/added.txt"), "x").unwrap();
+        live.apply_dir(&base_dir, false);
+        std::fs::create_dir_all(d.join("over_dir")).unwrap();
+        std::fs::write(d.join("over_dir/child.txt"), "x").unwrap();
+        live.apply_dir(&root, false);
+        std::fs::create_dir_all(d.join("orphan_dir/sub")).unwrap();
+        std::fs::write(d.join("orphan_dir/sub/leaf.txt"), "x").unwrap();
+        live.apply_dir(&join(&orphan_dir, b"sub"), false);
+        assert!(live.over.contains_key(&join(&base_dir, b"added.txt")));
+        assert!(live.over.get(&over_dir).is_some_and(|o| o.kind & 3 == KIND_DIR));
+        assert!(live.over.contains_key(&join(&over_dir, b"child.txt")));
+        assert!(!live.over.contains_key(&orphan_dir));
+        assert!(live.over.contains_key(&join(&orphan_dir, b"sub/leaf.txt")));
+
+        // Replace all three dirs with regular files on disk, and apply directly on each path.
+        std::fs::remove_dir_all(d.join("base_dir")).unwrap();
+        std::fs::write(d.join("base_dir"), "file").unwrap();
+        std::fs::remove_dir_all(d.join("over_dir")).unwrap();
+        std::fs::write(d.join("over_dir"), "file").unwrap();
+        std::fs::remove_dir_all(d.join("orphan_dir")).unwrap();
+        std::fs::write(d.join("orphan_dir"), "file").unwrap();
+        live.trees.clear();
+        live.apply_dir(&base_dir, false);
+        live.apply_dir(&over_dir, false);
+        live.apply_dir(&orphan_dir, false);
+        let _ = std::fs::remove_dir_all(&d);
+
+        assert!(live.base_alive(&base_dir).is_none(), "base_dir should be killed");
+        assert!(live.base_alive(&join(&base_dir, b"old.txt")).is_none(), "base_dir/old.txt should be killed");
+        assert!(!live.over.contains_key(&join(&base_dir, b"added.txt")), "stale overlay child under base_dir remained");
+        assert!(!live.over.contains_key(&join(&over_dir, b"child.txt")), "stale overlay child under over_dir remained");
+        assert!(!live.over.contains_key(&join(&orphan_dir, b"sub/leaf.txt")), "stale orphan child remained");
+        assert_eq!(live.over.get(&base_dir).map(|o| o.kind & 3), Some(walk::KIND_FILE));
+        assert_eq!(live.over.get(&over_dir).map(|o| o.kind & 3), Some(walk::KIND_FILE));
+        assert_eq!(live.over.get(&orphan_dir).map(|o| o.kind & 3), Some(walk::KIND_FILE));
+        live.trees.sort();
+        let rel = |k: &Vec<u8>| String::from_utf8_lossy(&k[root.len()..]).into_owned();
+        assert_eq!(live.trees.iter().map(rel).collect::<Vec<_>>(), ["/base_dir", "/orphan_dir", "/over_dir"]);
+    }
+
+    /// An unreadable directory (`list_one` fails with EACCES while `lstat`
+    /// still reports `KIND_DIR`) must never be wiped by `apply_dir(p, false)`.
+    #[test]
+    fn unreadable_dir_not_wiped_by_apply_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("fsearch-live-eacces-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let locked = d.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("keep.txt"), "x").unwrap();
+        let d = d.canonicalize().unwrap();
+        let locked = d.join("locked");
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let locked_bytes = locked.as_os_str().as_encoded_bytes().to_vec();
+
+        let mut live = Live::new(base_for(&root));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(walk::list_one(&locked_bytes).is_none());
+        live.trees.clear();
+        live.apply_dir(&locked_bytes, false);
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&d);
+
+        assert!(live.base_alive(&locked_bytes).is_some(), "unreadable dir was wiped");
+        assert!(live.base_alive(&join(&locked_bytes, b"keep.txt")).is_some(), "child of unreadable dir was wiped");
+        assert!(live.trees.is_empty(), "unreadable dir emitted tree resync");
+    }
+
+    /// A file's hidden flag is read by `lstat`, and a change to it alone is applied.
+    #[test]
+    fn hidden_flag_kept_and_applied() {
+        let d = std::env::temp_dir().join(format!("fsearch-live-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        std::fs::write(d.join("a.txt"), "x").unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let a = join(&root, b"a.txt");
+        let mut live = Live::new(base_for(&root));
+        let c = std::ffi::CString::new(a.as_slice()).unwrap();
+        assert_eq!(unsafe { libc::chflags(c.as_ptr(), libc::UF_HIDDEN) }, 0);
+        let st = lstat(&a).unwrap();
+        live.apply_dir(&root, false);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_ne!(st.kind & walk::FLAG_HIDDEN, 0, "lstat dropped the hidden flag");
+        assert!(live.over.get(&a).is_some_and(|o| o.kind & walk::FLAG_HIDDEN != 0), "hidden flag change not applied");
+    }
+
+    /// Removing a folder frees the ranking priors of the folders in it, and only those.
+    #[test]
+    fn priors_pruned_with_their_folder() {
+        let d = std::env::temp_dir().join(format!("fsearch-live-priors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub/nested")).unwrap();
+        std::fs::create_dir_all(d.join("sub2")).unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let mut live = Live::new(base_for(&root));
+        let _ = std::fs::remove_dir_all(&d);
+        for p in [&b"sub/c.txt"[..], b"sub/nested/b.txt", b"sub2/x.txt"] {
+            live.put(join(&root, p), OEnt::new(b"f", walk::KIND_FILE, 1, 1));
+        }
+        live.remove_path(&join(&root, b"sub"));
+        let mut left: Vec<String> = live.priors.keys().map(|k| String::from_utf8_lossy(&k[root.len()..]).into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["/sub2"]);
+    }
+
+    #[test]
+    fn directory_hidden_flag_survives_compaction_with_its_children() {
+        let d = std::env::temp_dir().join(format!("fsearch-hidden-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        std::fs::create_dir_all(d.join("child/sub")).unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let a = join(&root, b"child");
+        let mut live = Live::new(base_for(&root));
+        let i = live.base_alive(&a).unwrap() as usize;
+        let query = crate::Query::parse("child kind:dir", "/").unwrap();
+        let score = |live: &Live| crate::query::Searcher { live }.search(&query).into_iter().find(|h| h.idx as usize == i).unwrap().score;
+        let visible = score(&live);
+        let c = std::ffi::CString::new(a.as_slice()).unwrap();
+        assert_eq!(unsafe { libc::chflags(c.as_ptr(), libc::UF_HIDDEN) }, 0);
+        live.apply_dir(&root, false);
+        live.apply_dir(&root, false);
+        assert_ne!(live.kind(i) & walk::FLAG_HIDDEN, 0);
+        assert!(score(&live) < visible);
+        let saved = Index::build(live.to_listings(), 0, 0, b"");
+        assert_ne!(saved.kind(saved.lookup(&a).unwrap() as usize) & walk::FLAG_HIDDEN, 0);
+        assert!(saved.lookup(&join(&a, b"sub")).is_some());
+
+        assert_eq!(unsafe { libc::chflags(c.as_ptr(), 0) }, 0);
+        live.apply_dir(&root, false);
+        assert_eq!(score(&live), visible);
+        assert!(live.hidden_flips.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

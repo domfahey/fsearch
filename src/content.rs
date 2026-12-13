@@ -18,7 +18,7 @@
 //! knows about with the docs we hold, reindex what changed, tombstone what
 //! went away. The first build is just a sync of $HOME.
 
-use crate::index::{HDR, as_bytes, fields, header, layout, sec};
+use crate::index::{HDR, as_bytes, fields, header, sec};
 use crate::live::{Live, join};
 use crate::query::{GrepMode, Query, fold};
 use crate::walk::{KIND_DIR, KIND_FILE};
@@ -26,7 +26,7 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 use regex::bytes::{Regex, RegexBuilder};
 use regex_syntax::hir::{Class, Hir, HirKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -174,9 +174,29 @@ enum S {
 const NS: usize = 20;
 
 #[rustfmt::skip]
-fn lens(ndocs: usize, ntri: usize, plen: usize, paths_len: usize, nwords: usize, nown: usize, dict_len: usize) -> [usize; NS] {
-    let (d, c) = (ndocs * 4, nown * 4);
-    [ntri.div_ceil(DICT) * 12, dict_len, plen, ndocs.div_ceil(PATHS) * 4, paths_len, d, d, d, ndocs, d, d, d, d, d, c, c, c * 2, c, c + 4, nwords * 8]
+fn checked_lens(ndocs: usize, ntri: usize, plen: usize, paths_len: usize, nwords: usize, nown: usize, dict_len: usize) -> Option<[usize; NS]> {
+    let d = ndocs.checked_mul(4)?;
+    let c = nown.checked_mul(4)?;
+    Some([
+        ntri.div_ceil(DICT).checked_mul(12)?,
+        dict_len,
+        plen,
+        ndocs.div_ceil(PATHS).checked_mul(4)?,
+        paths_len,
+        d, d, d, ndocs, d, d, d, d, d,
+        c, c, c.checked_mul(2)?, c, c.checked_add(4)?,
+        nwords.checked_mul(8)?,
+    ])
+}
+
+fn checked_layout<const N: usize>(lens: &[usize; N]) -> Option<([usize; N], usize)> {
+    let mut off = [0usize; N];
+    let mut at = HDR;
+    for (k, &l) in lens.iter().enumerate() {
+        off[k] = at;
+        at = at.checked_add(l)?.checked_add(63)? & !63;
+    }
+    Some((off, at))
 }
 
 impl Segment {
@@ -408,8 +428,13 @@ impl Segment {
     fn load(dir: &Path, id: u64) -> Option<Segment> {
         let f = std::fs::File::open(seg_path(dir, id)).ok()?;
         let map = std::sync::Arc::new(unsafe { Mmap::map(&f) }.ok()?);
-        let [ndocs, ntri, plen, paths_len, nwords, nown, dict_len] = fields(&map, MAGIC)?.map(|v| v as usize);
-        let (off, total) = layout(&lens(ndocs, ntri, plen, paths_len, nwords, nown, dict_len));
+        let raw: [u64; 7] = fields(&map, MAGIC)?;
+        let mut vals = [0usize; 7];
+        for (dst, &src) in vals.iter_mut().zip(&raw) {
+            *dst = usize::try_from(src).ok()?;
+        }
+        let [ndocs, ntri, plen, paths_len, nwords, nown, dict_len] = vals;
+        let (off, total) = checked_layout(&checked_lens(ndocs, ntri, plen, paths_len, nwords, nown, dict_len)?)?;
         if map.len() < total {
             return None;
         }
@@ -447,7 +472,7 @@ impl Segment {
 
     fn save_dead(&self, dir: &Path) {
         let bytes: Vec<u8> = self.dead.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let tmp = dead_path(dir, self.id).with_extension("tmp");
+        let tmp = dead_path(dir, self.id).with_extension("dead.tmp");
         if std::fs::write(&tmp, bytes).is_ok() {
             let _ = std::fs::rename(tmp, dead_path(dir, self.id));
         }
@@ -1001,9 +1026,16 @@ pub fn build_segment(dir: &Path, id: u64, docs: &Docs, range: std::ops::Range<us
                     ahead.push_back((docs.items[j].2 > 0).then(|| open_ahead(docs.path(j))).flatten());
                 }
                 buf.clear();
-                let text = (ahead.pop_front().flatten())
-                    .and_then(|f| f.take(MAX_REPO_FILE + 1).read_to_end(&mut buf).ok())
-                    .is_some_and(|n| n as u64 <= MAX_REPO_FILE && is_text(&buf));
+                // A file that could not be opened or read is omitted. A buffer that was
+                // read and is not text stays, so the next sync does not retry it.
+                // An empty file (never opened, above) stays a document holding nothing.
+                let opened = ahead.pop_front().flatten();
+                let text = if docs.items[i].2 == 0 {
+                    false
+                } else {
+                    let Some(n) = opened.and_then(|f| f.take(MAX_REPO_FILE + 1).read_to_end(&mut buf).ok()) else { continue };
+                    n as u64 <= MAX_REPO_FILE && is_text(&buf)
+                };
                 let holds = if !text {
                     Holds::Nothing
                 } else {
@@ -1288,7 +1320,7 @@ fn write_segment(dir: &Path, id: u64, docs: &[DocMeta<'_>], own: &[ContentMeta<'
         bloom_off.push(blooms.len() as u32);
     }
 
-    let (off, _) = layout(&lens(ndocs, ntri, post.len(), paths.len(), blooms.len(), nown, dict.len()));
+    let (off, _) = checked_layout(&checked_lens(ndocs, ntri, post.len(), paths.len(), blooms.len(), nown, dict.len())?)?;
     let fields = [ndocs, ntri, post.len(), paths.len(), blooms.len(), nown, dict.len()].map(|v| v as u64);
     let hdr = header(MAGIC, &fields);
     let sections: [&[u8]; NS] = [
@@ -1314,7 +1346,7 @@ fn write_segment(dir: &Path, id: u64, docs: &[DocMeta<'_>], own: &[ContentMeta<'
         as_bytes(&blooms),
     ];
     let p = seg_path(dir, id);
-    let tmp = p.with_extension("tmp");
+    let tmp = p.with_extension("fsc.tmp");
     let write = || -> std::io::Result<()> {
         let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
         f.write_all(&hdr)?;
@@ -1418,6 +1450,8 @@ fn skipped(rel: &[u8], name: &[u8], holds: impl Fn(&[u8]) -> bool) -> bool {
 /// holds that folder (then its ignore files decide, see `Scope`)? Cheap: it
 /// touches the disk only to look for a repo above a skipped folder.
 pub fn in_scope(path: &[u8], home: &[u8]) -> bool {
+    // "/" is the whole disk. An empty prefix keeps the path's own leading slash as the one separator.
+    let home = if home == b"/" { &b""[..] } else { home };
     let Some(rest) = path.strip_prefix(home) else { return false };
     if !rest.is_empty() && rest[0] != b'/' {
         return false;
@@ -1430,7 +1464,9 @@ pub fn in_scope(path: &[u8], home: &[u8]) -> bool {
         }
         if skipped(&rel[..at + c.len()], c, |m| on_disk(&join(&path[..home.len() + 1 + at + c.len()], m)).is_some()) {
             let mut above = (0..at).filter(|&i| rel[i] == b'/');
-            return above.any(|i| on_disk(&join(&path[..home.len() + 1 + i], b".git")).is_some());
+            if !above.any(|i| on_disk(&join(&path[..home.len() + 1 + i], b".git")).is_some()) {
+                return false;
+            }
         }
         at += c.len() + 1;
     }
@@ -1448,7 +1484,7 @@ fn in_index(live: &Live, path: &[u8]) -> Option<(u8, u64, u32)> {
         return Some((o.kind, o.size, o.mtime));
     }
     let i = live.base.lookup(path).filter(|&e| !live.is_dead(e))? as usize;
-    Some((live.base.kind(i), live.base.size_of(i), live.base.mtime(i)))
+    Some((live.kind(i), live.base.size_of(i), live.base.mtime(i)))
 }
 
 /// The user's own folders never to grep inside (their names stay findable,
@@ -1461,6 +1497,11 @@ pub const SKIP_LIST: &str = "content-skip.txt";
 static USER_SKIPS: Mutex<UserSkips> = Mutex::new((None, None));
 type UserSkips = (Option<PathBuf>, Option<Vec<Vec<u8>>>);
 
+/// Expand `~` only when equal to `~` or starting with `~/`.
+fn expand_tilde(p: &[u8], home: &[u8]) -> Option<Vec<u8>> {
+    if p == b"~" { Some(home.to_vec()) } else { p.strip_prefix(b"~/").map(|r| join(home, r)) }
+}
+
 /// The skip list's folders, as absolute paths.
 fn skip_list(home: &[u8]) -> Vec<Vec<u8>> {
     let path = USER_SKIPS.lock().unwrap().0.clone();
@@ -1469,11 +1510,7 @@ fn skip_list(home: &[u8]) -> Vec<Vec<u8>> {
         .filter(|l| !l.is_empty() && !l.starts_with(b"#"))
         .map(|l| {
             let l = l.strip_suffix(b"/").unwrap_or(l);
-            match l.strip_prefix(b"~") {
-                Some(rest) => [home, rest].concat(),
-                None if l.starts_with(b"/") => l.to_vec(),
-                None => join(home, l),
-            }
+            expand_tilde(l, home).unwrap_or_else(|| if l.starts_with(b"/") { l.to_vec() } else { join(home, l) })
         })
         .collect()
 }
@@ -1523,28 +1560,38 @@ struct Rules {
     up: Option<Arc<Rules>>,
 }
 
+/// An ignore file's globs, parsed once per version of it.
+fn globs_entry(path: &[u8], entry: Option<(u8, u64, u32)>) -> Option<Arc<Globs>> {
+    let (kind, size, mtime) = entry?;
+    if kind & 3 != KIND_FILE {
+        return None;
+    }
+    let mut parsed = PARSED.lock().unwrap();
+    if let Some((s, m, g)) = parsed.get(path)
+        && (*s, *m) == (size, mtime)
+    {
+        return g.clone();
+    }
+    let g = std::fs::read(OsStr::from_bytes(path)).ok().and_then(|t| Globs::parse(&t)).map(Arc::new);
+    parsed.insert(path.to_vec(), (size, mtime, g.clone()));
+    g
+}
+
 impl<'a> Scope<'a> {
     fn new(home: &'a [u8], look: Look<'a>) -> Scope<'a> {
         let mut s = Scope { home, look, global: None, skips: skip_list(home), dirs: HashMap::new(), last: None };
-        s.global = s.globs(&excludes_file(home));
+        // Git follows the user's global excludes file, unlike a .gitignore
+        // symlink in the working tree. Cache the target by its own metadata.
+        if let Ok(path) = std::fs::canonicalize(OsStr::from_bytes(&excludes_file(home))) {
+            let ef = path.as_os_str().as_bytes();
+            s.global = globs_entry(ef, on_disk(ef));
+        }
         s
     }
 
     /// An ignore file's globs, parsed once per version of it.
     fn globs(&self, path: &[u8]) -> Option<Arc<Globs>> {
-        let (kind, size, mtime) = (self.look)(path)?;
-        if kind & 3 != KIND_FILE {
-            return None;
-        }
-        let mut parsed = PARSED.lock().unwrap();
-        if let Some((s, m, g)) = parsed.get(path)
-            && (*s, *m) == (size, mtime)
-        {
-            return g.clone();
-        }
-        let g = std::fs::read(OsStr::from_bytes(path)).ok().and_then(|t| Globs::parse(&t)).map(Arc::new);
-        parsed.insert(path.to_vec(), (size, mtime, g.clone()));
-        g
+        globs_entry(path, (self.look)(path))
     }
 
     /// Did this folder's ignore files or repo root change since a sync last
@@ -1555,7 +1602,9 @@ impl<'a> Scope<'a> {
         let mut changed = false;
         for name in [&b".git"[..], b".gitignore", b".ignore"] {
             let p = join(dir, name);
-            let (now, was) = ((self.look)(&p), parsed.get(&p).map(|e| (e.0, e.1)));
+            let now = (self.look)(&p)
+                .filter(|&(kind, ..)| if name == b".git" { kind & 3 != KIND_FILE || !self.linked_worktree(dir) } else { kind & 3 == KIND_FILE });
+            let was = parsed.get(&p).map(|e| (e.0, e.1));
             // (A .git folder's mtime moves with every git command.)
             changed |= if name == b".git" { now.is_some() != was.is_some() } else { now.map(|(_, s, m)| (s, m)) != was };
             if now.is_none() {
@@ -1586,10 +1635,13 @@ impl<'a> Scope<'a> {
         let p = if dir == self.home {
             Some(self.enter(dir, Place { rules: None, repo: false }))
         } else {
-            let cut = dir.iter().rposition(|&b| b == b'/').filter(|&c| dir.starts_with(self.home) && c >= self.home.len())?;
-            let up = self.place(&dir[..cut])?;
+            let rel = dir.strip_prefix(self.home)?;
+            let rel = if self.home == b"/" { rel } else { rel.strip_prefix(b"/")? };
+            let cut = dir.iter().rposition(|&b| b == b'/')?;
+            // The parent of "/Users" is "/", not an empty path.
+            let up = self.place(&dir[..cut.max(self.home.len())])?;
             let name = &dir[cut + 1..];
-            let skip = if up.repo { name == b".git" } else { skipped(&dir[self.home.len() + 1..], name, |m| (self.look)(&join(dir, m)).is_some()) };
+            let skip = if up.repo { name == b".git" } else { skipped(rel, name, |m| (self.look)(&join(dir, m)).is_some()) };
             let skip = skip || self.skips.iter().any(|s| s == dir) || self.linked_worktree(dir);
             (!skip && !ignored(&up.rules, self.global.as_deref(), dir, true)).then(|| self.enter(dir, up))
         };
@@ -1615,8 +1667,8 @@ impl<'a> Scope<'a> {
 
     /// Should the file at `path` be indexed?
     fn file(&mut self, path: &[u8], size: u64) -> bool {
-        let cut = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        let (dir, name) = (&path[..cut], &path[cut + 1..]);
+        let Some(cut) = path.iter().rposition(|&b| b == b'/') else { return false };
+        let (dir, name) = (&path[..cut.max(1)], &path[cut + 1..]);
         let place = match &self.last {
             Some((d, p)) if d == dir => p.clone(),
             _ => {
@@ -1691,7 +1743,7 @@ fn excludes_file(home: &[u8]) -> Vec<u8> {
             {
                 let v = l[eq + 1..].trim_ascii();
                 let v = v.strip_prefix(b"\"").and_then(|v| v.strip_suffix(b"\"")).unwrap_or(v);
-                found = Some(v.strip_prefix(b"~").map_or(v.to_vec(), |r| [home, r].concat()));
+                found = Some(expand_tilde(v, home).unwrap_or_else(|| v.to_vec()));
             }
         }
         if let Some(f) = found {
@@ -1699,6 +1751,32 @@ fn excludes_file(home: &[u8]) -> Vec<u8> {
         }
     }
     [home, b"/.config/git/ignore"].concat()
+}
+
+/// Collapse `.` and `..` components on an absolute path.
+fn normalize_rel_path(path: &[u8]) -> Vec<u8> {
+    if !path.starts_with(b"/") {
+        return path.to_vec();
+    }
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for c in path.split(|&b| b == b'/') {
+        match c {
+            b"" | b"." => {}
+            b".." => {
+                parts.pop();
+            }
+            _ => parts.push(c),
+        }
+    }
+    if parts.is_empty() {
+        return b"/".to_vec();
+    }
+    let mut out = Vec::with_capacity(path.len());
+    for p in parts {
+        out.push(b'/');
+        out.extend_from_slice(p);
+    }
+    out
 }
 
 /// The git dir of the repo rooted at `dir`: its `.git`, or for a worktree
@@ -1710,10 +1788,12 @@ fn git_dir(dir: &[u8], kind: u8) -> Option<Vec<u8>> {
     }
     let text = std::fs::read(OsStr::from_bytes(&dot)).ok()?;
     let to = text.strip_prefix(b"gitdir:")?.trim_ascii();
-    let git = if to.starts_with(b"/") { to.to_vec() } else { join(dir, to) };
+    let git = normalize_rel_path(&if to.starts_with(b"/") { to.to_vec() } else { join(dir, to) });
     Some(match std::fs::read(OsStr::from_bytes(&join(&git, b"commondir"))) {
-        Ok(c) if c.trim_ascii().starts_with(b"/") => c.trim_ascii().to_vec(),
-        Ok(c) => join(&git, c.trim_ascii()),
+        Ok(c) => {
+            let c = c.trim_ascii();
+            normalize_rel_path(&if c.starts_with(b"/") { c.to_vec() } else { join(&git, c) })
+        }
         Err(_) => git,
     })
 }
@@ -1786,6 +1866,7 @@ fn ignore_line(line: &[u8]) -> Option<(String, bool, bool)> {
     if line.starts_with(b"#") {
         return None;
     }
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
     let mut l = if line.ends_with(b"\\ ") { line } else { line.trim_ascii_end() };
     let (mut white, mut anchored, mut dir) = (false, false, false);
     if l.starts_with(b"\\!") || l.starts_with(b"\\#") {
@@ -1861,26 +1942,61 @@ fn glob_regex(g: &[u8]) -> Option<String> {
                 // A class; unclosed, a literal '['.
                 let neg = matches!(g.get(i + 1), Some(b'!' | b'^'));
                 let start = i + 1 + neg as usize;
-                match (start + 1..g.len()).find(|&j| g[j] == b']') {
+                let mut end = None;
+                let mut k = start;
+                while k < g.len() {
+                    if g[k] == b'\\' {
+                        k += 2;
+                    } else if g[k] == b']' && k > start {
+                        end = Some(k);
+                        break;
+                    } else {
+                        k += 1;
+                    }
+                }
+                match end {
                     Some(end) => {
+                        let next_byte =
+                            |j: usize| -> Option<(u8, usize)> { if g[j] == b'\\' { Some((*g.get(j + 1)?, j + 2)) } else { Some((g[j], j + 1)) } };
                         let mut ranges: Vec<(u8, u8)> = Vec::new();
-                        let mut j = start;
+                        let (mut j, mut can_range) = (start, false);
                         while j < end {
-                            if g[j] == b'-' && j > start && j + 1 < end {
+                            if g[j] == b'-' && can_range && j + 1 < end {
+                                let (hi, next_j) = next_byte(j + 1)?;
                                 let last = ranges.last_mut()?;
-                                last.1 = g[j + 1];
-                                if last.1 < last.0 {
+                                if hi < last.0 {
                                     return None;
                                 }
-                                j += 2;
+                                last.1 = hi;
+                                j = next_j;
+                                can_range = false;
                             } else {
-                                ranges.push((g[j], g[j]));
-                                j += 1;
+                                let (b, next_j) = next_byte(j)?;
+                                ranges.push((b, b));
+                                j = next_j;
+                                can_range = true;
                             }
                         }
-                        let mut re = String::from(if neg { "[^" } else { "[" });
+                        let mut re = String::from(if neg { "[^/" } else { "[" });
+                        let mut empty = true;
                         for (a, b) in ranges {
-                            let _ = if a == b { write!(re, "\\x{a:02x}") } else { write!(re, "\\x{a:02x}-\\x{b:02x}") };
+                            if !neg && a <= b'/' && b'/' <= b {
+                                if a < b'/' {
+                                    let _ = if a == b'/' - 1 { write!(re, "\\x{a:02x}") } else { write!(re, "\\x{a:02x}-\\x{:02x}", b'/' - 1) };
+                                    empty = false;
+                                }
+                                if b > b'/' {
+                                    let lo = b'/' + 1;
+                                    let _ = if lo == b { write!(re, "\\x{b:02x}") } else { write!(re, "\\x{lo:02x}-\\x{b:02x}") };
+                                    empty = false;
+                                }
+                            } else {
+                                let _ = if a == b { write!(re, "\\x{a:02x}") } else { write!(re, "\\x{a:02x}-\\x{b:02x}") };
+                                empty = false;
+                            }
+                        }
+                        if !neg && empty {
+                            return None;
                         }
                         re.push(']');
                         top.push(T::Class(re));
@@ -1892,6 +2008,7 @@ fn glob_regex(g: &[u8]) -> Option<String> {
             b'{' if depth > 1 => return None,
             b'{' => stack.push(Vec::new()),
             // (A stray '}' matches nothing.)
+            b'}' if depth == 1 => return None,
             b'}' => {
                 let alts = stack.split_off(1);
                 stack[0].push(T::Alt(alts));
@@ -1926,7 +2043,6 @@ fn glob_regex(g: &[u8]) -> Option<String> {
                             render(p, &mut s);
                             s
                         })
-                        .filter(|s| !s.is_empty())
                         .collect();
                     if parts.is_empty() { Ok(()) } else { write!(re, "(?:{})", parts.join("|")) }
                 }
@@ -1958,6 +2074,7 @@ fn only_exts(q: &Query) -> bool {
 fn nothing_else(q: &Query) -> bool {
     q.tokens.is_empty()
         && q.kind_ok(KIND_FILE)
+        && !q.apps
         && q.size == (0, u64::MAX)
         && q.mtime == (0, u32::MAX)
         && q.name_re.is_none()
@@ -2088,13 +2205,33 @@ fn content_of(gids: &[(u32, u32, u32, u32)], g: u32) -> Option<(usize, u32)> {
     (g - g0 < n).then_some((s as usize, c0 + (g - g0)))
 }
 
+fn read_manifest(dir: &Path) -> Vec<u64> {
+    std::fs::read_to_string(dir.join("manifest")).unwrap_or_default().split_whitespace().filter_map(|s| s.parse().ok()).collect()
+}
+
 impl Content {
     /// Open the segments the manifest lists, without touching anything: the
     /// view of an engine that follows another process's index.
     pub fn open_shared(dir: PathBuf) -> Content {
-        let manifest: Vec<u64> =
-            std::fs::read_to_string(dir.join("manifest")).unwrap_or_default().split_whitespace().filter_map(|s| s.parse().ok()).collect();
-        let segs: Vec<Segment> = manifest.iter().filter_map(|&id| Segment::load(&dir, id)).collect();
+        Self::open_shared_with(dir, || {})
+    }
+
+    fn open_shared_with(dir: PathBuf, mut on_attempt: impl FnMut()) -> Content {
+        let mut manifest = read_manifest(&dir);
+        let mut segs = Vec::new();
+        // Retry if the owner swapped `manifest` and unlinked a merged segment mid-load.
+        for attempt in 0..3 {
+            on_attempt();
+            segs = manifest.iter().filter_map(|&id| Segment::load(&dir, id)).collect();
+            if segs.len() == manifest.len() || attempt == 2 {
+                break;
+            }
+            let next = read_manifest(&dir);
+            if next == manifest {
+                break;
+            }
+            manifest = next;
+        }
         let next_id = segs.iter().map(|s| s.id + 1).max().unwrap_or(1);
         #[rustfmt::skip]
         let mut c = Content { dir, segs, next_id, gids: Vec::new(), base: Vec::new(), blocks: Vec::new(), copies: Vec::new(), users: Vec::new(), sources: Vec::new() };
@@ -2871,13 +3008,13 @@ impl Dirty {
     /// The changed files the query's name filters let through, newest first.
     pub fn files(&self, q: &Query) -> Vec<Vec<u8>> {
         let m = self.0.lock().unwrap();
-        let mut out: Vec<(u32, &Vec<u8>)> = (m.values().flatten())
+        let mut out: Vec<(u32, &[u8])> = (m.values().flatten())
             .filter(|(p, size, mtime)| q.match_path(p, KIND_FILE, *size, *mtime).is_some())
-            .map(|(p, _, mtime)| (*mtime, p))
+            .map(|(p, _, mtime)| (*mtime, p.as_slice()))
             .collect();
         out.sort_unstable_by(|a, b| b.cmp(a));
-        out.dedup_by(|a, b| a.1 == b.1);
-        out.into_iter().map(|(_, p)| p.clone()).collect()
+        let mut seen = HashSet::with_capacity(out.len());
+        out.into_iter().filter(|&(_, p)| seen.insert(p)).map(|(_, p)| p.to_vec()).collect()
     }
 }
 
@@ -3211,16 +3348,31 @@ pub fn wanted(live: &Live, home: &[u8], dir: &[u8], recursive: bool) -> Docs {
     Scope::new(home, &look).wanted(live, dir, recursive)
 }
 
+fn above_home(d: &[u8], r: bool, home: &[u8]) -> bool {
+    r && home.starts_with(d) && d.len() < home.len() && (d.ends_with(b"/") || home[d.len()..].starts_with(b"/"))
+}
+
+/// A recursive change above home is a change to all of home. Use the
+/// same key for the debounce queue and the files marked dirty until sync.
+pub(crate) fn sync_target(dir: Vec<u8>, recursive: bool, home: &[u8]) -> (Vec<u8>, bool) {
+    if above_home(&dir, recursive, home) { (home.to_vec(), true) } else { (dir, recursive) }
+}
+
 /// What should be indexed under these folders (direct children unless
 /// recursive) as the name index has them now, for `Dirty::mark`.
 pub fn wanted_now(live: &Live, home: &[u8], dirs: &[(Vec<u8>, bool)]) -> Vec<(Vec<u8>, bool, Docs)> {
     let look = |p: &[u8]| in_index(live, p);
     let mut scope = Scope::new(home, &look);
-    (dirs.iter())
+    // A subtree containing home (e.g. "/" rescanned): all of home, once.
+    let mut targets: Vec<(Vec<u8>, bool)> = dirs.iter().map(|(d, r)| sync_target(d.clone(), *r, home)).collect();
+    targets.sort();
+    targets.dedup();
+    targets
+        .into_iter()
         .map(|(d, r)| {
-            let mut w = scope.wanted(live, d, *r);
+            let mut w = scope.wanted(live, &d, r);
             w.sort();
-            (d.clone(), *r, w)
+            (d, r, w)
         })
         .collect()
 }
@@ -3242,7 +3394,7 @@ pub fn wants(live: &Live, home: &[u8], dirs: &[Vec<u8>], trees: &[Vec<u8>]) -> V
         if in_scope(d, home) {
             // A folder whose ignore files changed: so may all below it.
             out.push((d.clone(), r || scope.rules_changed(d)));
-        } else if r && home.starts_with(d) && (d.ends_with(b"/") || home[d.len()..].starts_with(b"/")) {
+        } else if above_home(d, r, home) {
             // A subtree containing home (e.g. "/" rescanned): sync all of home.
             out.push((home.to_vec(), true));
         }
@@ -3287,7 +3439,23 @@ struct Probes {
 /// Does the pattern hold a non-ASCII letter with another case (é, É)? A
 /// case-insensitive match may then hold other bytes for it.
 fn cased(pattern: &str) -> bool {
-    pattern.chars().any(|c| !c.is_ascii() && !c.to_lowercase().eq(c.to_uppercase()))
+    pattern.chars().any(is_cased)
+}
+
+fn is_cased(c: char) -> bool {
+    !c.is_ascii() && !c.to_lowercase().eq(c.to_uppercase())
+}
+
+/// `cased` for a parsed regex, so escapes like `\u00e9` count too.
+fn hir_cased(h: &Hir) -> bool {
+    match h.kind() {
+        HirKind::Empty | HirKind::Look(_) | HirKind::Class(Class::Bytes(_)) => false,
+        HirKind::Literal(l) => String::from_utf8_lossy(&l.0).chars().any(is_cased),
+        HirKind::Class(Class::Unicode(u)) => u.ranges().iter().any(|r| (r.start().max('\u{80}')..=r.end()).any(is_cased)),
+        HirKind::Capture(c) => hir_cased(&c.sub),
+        HirKind::Repetition(r) => hir_cased(&r.sub),
+        HirKind::Concat(hs) | HirKind::Alternation(hs) => hs.iter().any(hir_cased),
+    }
 }
 
 /// How a pattern's letter case matters.
@@ -3357,6 +3525,9 @@ pub struct Grep {
     /// Lines of context to give before and after each matched line.
     pub before: usize,
     pub after: usize,
+    /// Shift a long line's preview to include its first match. The column
+    /// stays relative to the full line, the ranges to the preview.
+    pub match_window: bool,
     /// Tell which matched lines define the name they matched (`Hit::def`).
     pub defs: bool,
     /// Candidates to pass over: the `next` of the page before.
@@ -3406,6 +3577,7 @@ impl Grep {
             budget: Some(std::time::Duration::from_millis(250)),
             before: 0,
             after: 0,
+            match_window: false,
             defs: false,
             skip: 0,
             re: std::sync::OnceLock::new(),
@@ -3460,16 +3632,22 @@ impl Grep {
     }
 
     fn plan(&self) -> TQ {
-        let q = match self.mode {
+        let (q, folds_non_ascii) = match self.mode {
             // Exactly the docs that define it (plus rare hash collisions,
             // which reading the file weeds out).
-            GrepMode::Symbol if plain_identifier(self.pattern.as_bytes()) => return TQ::Tri(symbol_key(self.pattern.as_bytes())),
-            GrepMode::Literal | GrepMode::Symbol => literal_plan(self.pattern.as_bytes()),
-            GrepMode::Regex => regex_syntax::Parser::new().parse(&self.pattern).map_or(TQ::All, |h| regex_plan(&h)),
+            // An insensitive symbol search folds through the trigram index. Smart case stays on the exact name.
+            GrepMode::Symbol if plain_identifier(self.pattern.as_bytes()) && !self.case_insensitive => {
+                return TQ::Tri(symbol_key(self.pattern.as_bytes()));
+            }
+            GrepMode::Literal | GrepMode::Symbol => (literal_plan(self.pattern.as_bytes()), cased(&self.pattern)),
+            GrepMode::Regex => match regex_syntax::Parser::new().parse(&self.pattern) {
+                Ok(h) => (regex_plan(&h), hir_cased(&h)),
+                Err(_) => (TQ::All, false),
+            },
         };
         // The index folds ASCII only: a non-ASCII letter's other case is
         // other bytes.
-        if self.case_insensitive && cased(&self.pattern) { ascii_only(q) } else { q }
+        if self.case_insensitive && folds_non_ascii { ascii_only(q) } else { q }
     }
 }
 
@@ -3553,8 +3731,8 @@ fn without_materializing<T>(f: impl FnOnce() -> T) -> T {
 
 pub struct FileMatches {
     pub path: Vec<u8>,
-    /// The lines holding a match: number, and text (the line's first 400
-    /// bytes, trailing space trimmed).
+    /// The lines holding a match: number and text (the first 400 bytes
+    /// unless shifted by `Grep::match_window`, trailing space trimmed).
     pub lines: Vec<(usize, String)>,
     /// Per line, where its matches are and the lines around it.
     pub hits: Vec<Hit>,
@@ -3782,14 +3960,23 @@ fn lines_at(g: &Grep, buf: &[u8], found: impl Iterator<Item = (usize, usize)>) -
             }
             line_no += memchr::memchr_iter(b'\n', &buf[counted..start]).count();
             counted = start;
-            ls = memchr::memrchr(b'\n', &buf[..start]).map_or(0, |p| p + 1);
+            let line_start = memchr::memrchr(b'\n', &buf[..start]).map_or(0, |p| p + 1);
+            ls = line_start;
+            if g.match_window && end > line_start + 400 {
+                // Leave room for the match. Don't begin on a continuation byte.
+                let lead = 400usize.saturating_sub(end - start).min(128);
+                ls = start.saturating_sub(lead).max(line_start);
+                while ls < start && buf[ls] & 0xC0 == 0x80 {
+                    ls += 1;
+                }
+            }
             le = memchr::memchr(b'\n', &buf[start..]).map_or(buf.len(), |p| start + p);
-            raw = &buf[ls..le.min(ls + 400)];
+            raw = cap_line(&buf[ls..le]);
             let text = String::from_utf8_lossy(raw);
             utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
             lines.push((line_no, text.trim_end().to_string()));
-            let (before, after) = (lines_before(buf, ls, g.before), lines_after(buf, le, g.after));
-            hits.push(Hit { col: start - ls, before, after, ..Default::default() });
+            let (before, after) = (lines_before(buf, line_start, g.before), lines_after(buf, le, g.after));
+            hits.push(Hit { col: start - line_start, before, after, ..Default::default() });
         }
         // Offsets in the shown text (past invalid UTF-8, after its replacements).
         let text = &lines.last().unwrap().1;
@@ -3818,7 +4005,8 @@ fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, us
             let m = re.find_at(buf, at.min(buf.len())).filter(|_| at <= buf.len())?;
             // (As find_iter: no empty match where the last one ended.)
             if m.is_empty() && last == Some(m.end()) {
-                at += 1;
+                // Step a whole character, not into the middle of one.
+                at += 1 + buf.get(at + 1..).unwrap_or(&[]).iter().take(3).take_while(|&&b| b & 0xC0 == 0x80).count();
                 continue;
             }
             if memchr::memchr(b'\n', m.as_bytes()).is_none() {
@@ -3840,7 +4028,19 @@ fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, us
 
 /// A line as shown: its first 400 bytes, trailing space trimmed.
 fn shown(line: &[u8]) -> String {
-    String::from_utf8_lossy(&line[..line.len().min(400)]).trim_end().to_string()
+    String::from_utf8_lossy(cap_line(line)).trim_end().to_string()
+}
+
+/// The first 400 bytes of a line, cut before a character that would not fit.
+fn cap_line(line: &[u8]) -> &[u8] {
+    if line.len() <= 400 {
+        return line;
+    }
+    let mut cut = 400;
+    while cut > 397 && line[cut] & 0xC0 == 0x80 {
+        cut -= 1;
+    }
+    &line[..cut]
 }
 
 /// Up to `n` lines before the line starting at `ls`, in order.
@@ -4790,7 +4990,8 @@ mod tests {
         std::fs::write(&p, "needle\n").unwrap();
         let mut docs = Docs::default();
         docs.push(p.as_os_str().as_bytes(), 0, 1);
-        let mut c = Content::open(d.join("idx"));
+        let mut c = Content::open_shared(d.join("idx"));
+        std::fs::create_dir_all(&c.dir).unwrap();
         let id = c.alloc_id();
         c.push(build_segment(&c.dir, id, &docs, 0..1).unwrap());
         let mut g = Grep::new("needle", GrepMode::Literal).unwrap();
@@ -4826,7 +5027,8 @@ mod tests {
             docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
         }
         docs.sort();
-        let mut c = Content::open(d.join("idx"));
+        let mut c = Content::open_shared(d.join("idx"));
+        std::fs::create_dir_all(&c.dir).unwrap();
         let id = c.alloc_id();
         c.push(build_segment(&c.dir, id, &docs, 0..docs.len()).unwrap());
         let found = |pattern: &str, mode: GrepMode| {
@@ -4864,6 +5066,76 @@ mod tests {
         }
     }
 
+    /// `HOME=/` is the whole disk. A path under it is in the content index.
+    #[test]
+    fn root_home_includes_absolute_paths() {
+        assert!(in_scope(b"/", b"/"));
+        assert!(in_scope(b"/Users/me/a.txt", b"/"));
+        assert!(!in_scope(b"relative", b"/"));
+        assert!(in_scope(b"/Users/me/a.txt", b"/Users/me"));
+        assert!(!in_scope(b"/Users/me2/a.txt", b"/Users/me"));
+    }
+
+    /// `case: insensitive` symbol search finds `fn Foo`. Smart case stays exact.
+    #[test]
+    fn symbol_search_folds_when_asked() {
+        let d = std::env::temp_dir().join(format!("fsearch-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let p = d.join("a.rs");
+        let text = "fn Foo() {}\n";
+        std::fs::write(&p, text).unwrap();
+        let mut docs = Docs::default();
+        docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+        let mut c = Content::open(d.join("idx"));
+        let id = c.alloc_id();
+        c.push(build_segment(&c.dir, id, &docs, 0..docs.len()).unwrap());
+        let found = |mut g: Grep| {
+            g.budget = None;
+            !c.search(&g, &Query::parse("", "/h").unwrap()).files.is_empty()
+        };
+        let hit = (
+            found(Grep::with_case("foo", GrepMode::Symbol, Case::Insensitive).unwrap()),
+            found(Grep::new("foo", GrepMode::Symbol).unwrap()),
+            found(Grep::with_case("Foo", GrepMode::Symbol, Case::Sensitive).unwrap()),
+        );
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(hit, (true, false, true));
+    }
+
+    /// A file that could not be read is left out. One that was read and is not text stays.
+    #[test]
+    fn failed_read_is_not_stored() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("fsearch-readfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let good = d.join("good.txt");
+        let bad = d.join("bad.txt");
+        let bin = d.join("bin.dat");
+        std::fs::write(&good, "hello\n").unwrap();
+        std::fs::write(&bad, "secret\n").unwrap();
+        std::fs::write(&bin, b"a\0b\0c").unwrap();
+        let mut perms = std::fs::metadata(&bad).unwrap().permissions();
+        perms.set_mode(0o0);
+        std::fs::set_permissions(&bad, perms.clone()).unwrap();
+        let mut docs = Docs::default();
+        docs.push(good.as_os_str().as_bytes(), 6, 1);
+        docs.push(bad.as_os_str().as_bytes(), 7, 1);
+        docs.push(bin.as_os_str().as_bytes(), 5, 1);
+        docs.sort();
+        let seg = build_segment(&d, 1, &docs, 0..docs.len()).unwrap();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&bad, perms).unwrap();
+        let paths: Vec<Vec<u8>> = seg.all_paths().collect();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(paths.iter().any(|p| p.ends_with(b"good.txt")));
+        assert!(paths.iter().any(|p| p.ends_with(b"bin.dat")), "a read that is not text was dropped");
+        assert!(paths.iter().all(|p| !p.ends_with(b"bad.txt")), "a failed read was stored");
+    }
+
     /// Bits past the last doc in a `.dead` file (it is only ever written
     /// whole, so a corrupt one) are not counted as dead docs.
     #[test]
@@ -4871,6 +5143,9 @@ mod tests {
         let d = std::env::temp_dir().join(format!("fsearch-dead-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
+        // `/var` is a symlink. The indexer opens with O_NOFOLLOW_ANY, so the
+        // path has to be canonical or the file is omitted as unreadable.
+        let d = d.canonicalize().unwrap();
         let p = d.join("a.txt");
         std::fs::write(&p, "text\n").unwrap();
         let mut docs = Docs::default();
@@ -4881,5 +5156,366 @@ mod tests {
         let seg = Segment::load(&d, 1);
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(seg.unwrap().live_docs, 0);
+    }
+
+    /// A skipped folder inside a git repo doesn't mask a nested `.git` below it.
+    #[test]
+    fn in_scope_nested_git_inside_skipped_dir() {
+        let home = std::env::temp_dir().join(format!("fsearch-in-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(home.join("repo/node_modules/.git")).unwrap();
+        let h = home.as_os_str().as_bytes();
+        let ok = in_scope(&join(h, b"repo/node_modules/a.js"), h);
+        let nested_git = in_scope(&join(h, b"repo/node_modules/.git/config"), h);
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(ok);
+        assert!(!nested_git);
+    }
+
+    /// `git_dir` normalizes `.` and `..` in `gitdir:` and `commondir` so
+    /// submodules' `info/exclude` resolves in the name index.
+    #[test]
+    fn git_dir_normalizes_relative_paths_for_submodule() {
+        let d = std::env::temp_dir().join(format!("fsearch-gitdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("repo/.git/modules/sub/info")).unwrap();
+        std::fs::create_dir_all(d.join("repo/sub")).unwrap();
+        std::fs::write(d.join("repo/.git/modules/sub/info/exclude"), b"ignored.txt\n").unwrap();
+        std::fs::write(d.join("repo/sub/.git"), b"gitdir: ../.git/modules/sub\n").unwrap();
+        std::fs::write(d.join("repo/.git/modules/sub/commondir"), b"../..\n").unwrap();
+        let got_common = git_dir(&join(d.as_os_str().as_bytes(), b"repo/sub"), KIND_FILE);
+        let want_common = d.join("repo/.git").as_os_str().as_bytes().to_vec();
+        std::fs::remove_file(d.join("repo/.git/modules/sub/commondir")).unwrap();
+        let got_sub_only = git_dir(&join(d.as_os_str().as_bytes(), b"repo/sub"), KIND_FILE);
+        let want_sub = d.join("repo/.git/modules/sub").as_os_str().as_bytes().to_vec();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(got_common, Some(want_common));
+        assert_eq!(got_sub_only, Some(want_sub));
+    }
+
+    /// `~` expands only for `~` or `~/...`, never `~user`.
+    #[test]
+    fn tilde_expansion_ignores_tilde_user() {
+        let home = std::env::temp_dir().join(format!("fsearch-tilde-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let h = home.as_os_str().as_bytes();
+        std::fs::write(home.join(".gitconfig"), b"[core]\n\texcludesFile = ~alice/ignore\n").unwrap();
+        assert_eq!(excludes_file(h), b"~alice/ignore");
+        std::fs::write(home.join(".gitconfig"), b"[core]\n\texcludesFile = ~/my-ignore\n").unwrap();
+        assert_eq!(excludes_file(h), join(h, b"my-ignore"));
+        let skip_path = home.join(SKIP_LIST);
+        std::fs::write(&skip_path, b"~alice/dir\n~/real\n~\n").unwrap();
+        let prev = USER_SKIPS.lock().unwrap().0.replace(skip_path);
+        let skips = skip_list(h);
+        USER_SKIPS.lock().unwrap().0 = prev;
+        let _ = std::fs::remove_dir_all(&home);
+        let bad = [h, b"alice/dir"].concat();
+        assert!(!skips.contains(&bad), "expanded ~alice into {bad:?}");
+        assert!(skips.contains(&join(h, b"real")));
+        assert!(skips.contains(&h.to_vec()));
+    }
+
+    /// A `core.excludesFile` located outside `$HOME` is honored by `wants()`
+    /// and `wanted()` just as `eligible()` honors it on disk.
+    #[test]
+    fn excludes_file_outside_home_honored_by_wants_and_wanted() {
+        let d = std::env::temp_dir().join(format!("fsearch-excl-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let home = d.join("home");
+        std::fs::create_dir_all(home.join("repo/.git")).unwrap();
+        let d = d.canonicalize().unwrap();
+        let home = d.join("home");
+        let global_ignore = d.join("global_ignore");
+        std::fs::write(&global_ignore, b"skip.txt\n").unwrap();
+        std::fs::write(home.join(".gitconfig"), format!("[core]\n\texcludesFile = {}\n", global_ignore.display())).unwrap();
+        std::fs::write(home.join("repo/keep.txt"), b"hello").unwrap();
+        std::fs::write(home.join("repo/skip.txt"), b"hello").unwrap();
+
+        let h = home.as_os_str().as_bytes();
+        let comps: Vec<&[u8]> = h.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
+        let mut ls: Vec<Listing> = comps
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Listing {
+                id: i as u32,
+                names: c.to_vec(),
+                ents: vec![RawEnt { name_off: 0, name_len: c.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, child: (i + 1) as u32 }],
+            })
+            .collect();
+        let repo_id = comps.len() as u32;
+        let leaf_id = repo_id + 1;
+        let git_id = repo_id + 2;
+        ls.push(Listing {
+            id: repo_id,
+            names: b"repo".to_vec(),
+            ents: vec![RawEnt { name_off: 0, name_len: 4, kind: KIND_DIR, size: 0, mtime: 0, child: leaf_id }],
+        });
+        ls.push(Listing {
+            id: leaf_id,
+            names: b".gitkeep.txtskip.txt".to_vec(),
+            ents: vec![
+                RawEnt { name_off: 0, name_len: 4, kind: KIND_DIR, size: 0, mtime: 0, child: git_id },
+                RawEnt { name_off: 4, name_len: 8, kind: KIND_FILE, size: 5, mtime: 1, child: crate::walk::NONE },
+                RawEnt { name_off: 12, name_len: 8, kind: KIND_FILE, size: 5, mtime: 1, child: crate::walk::NONE },
+            ],
+        });
+        ls.push(Listing { id: git_id, ..Default::default() });
+        let live = Live::new(crate::index::Index::build(ls, 0, 0, h));
+
+        let w_wanted = wanted(&live, h, h, true);
+        let got_wanted: Vec<Vec<u8>> = (0..w_wanted.len()).map(|i| w_wanted.path(i).to_vec()).collect();
+        let w_wants = wants(&live, h, &[join(h, b"repo")], &[]);
+        let got_wants: Vec<Vec<u8>> = (0..w_wants[0].2.len()).map(|i| w_wants[0].2.path(i).to_vec()).collect();
+        let ok_keep = eligible(&join(h, b"repo/keep.txt"), 5, h);
+        let ok_skip = eligible(&join(h, b"repo/skip.txt"), 5, h);
+        let _ = std::fs::remove_dir_all(&d);
+
+        assert!(ok_keep);
+        assert!(!ok_skip);
+        assert_eq!(got_wanted, vec![join(h, b"repo/keep.txt")]);
+        assert_eq!(got_wants, vec![join(h, b"repo/keep.txt")]);
+    }
+
+    /// Ignore-file parsing and glob-to-regex edge cases: CRLF `\ `, negated
+    /// and spanning classes excluding `/`, escaped `]`, stray `}`, `{,.bak}`.
+    #[test]
+    fn gitignore_glob_edge_cases() {
+        let parse = |pat: &[u8]| Globs::parse(pat).unwrap();
+        assert_eq!(parse(b"foo\\ \r\n").decide(b"foo ", false), Some(true));
+        let neg = parse(b"[!a]b\n");
+        assert_eq!(neg.decide(b"/b", false), None);
+        assert_eq!(neg.decide(b"cb", false), Some(true));
+        let span = parse(b"[.-0]b\n");
+        assert_eq!(span.decide(b"/b", false), None);
+        assert_eq!(span.decide(b".b", false), Some(true));
+        assert_eq!(span.decide(b"0b", false), Some(true));
+        let esc = parse(b"[\\]]\n");
+        assert_eq!(esc.decide(b"]", false), Some(true));
+        assert_eq!(esc.decide(b"a", false), None);
+        assert!(glob_regex(b"foo}bar").is_none());
+        let alt = parse(b"foo{,.bak}\n");
+        assert_eq!(alt.decide(b"foo", false), Some(true));
+        assert_eq!(alt.decide(b"foo.bak", false), Some(true));
+    }
+
+    #[test]
+    fn only_global_excludes_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-excludes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let repo = home.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(root.join("excludes.txt"), b"skip.txt\n").unwrap();
+        symlink("../excludes.txt", home.join("global")).unwrap();
+        std::fs::write(home.join(".gitconfig"), b"[core]\n\texcludesFile = ~/global\n").unwrap();
+        std::fs::write(root.join("local.txt"), b"keep.txt\n").unwrap();
+        symlink(root.join("local.txt"), repo.join(".gitignore")).unwrap();
+        let included = |name: &str| eligible(repo.join(name).as_os_str().as_bytes(), 6, home.as_os_str().as_bytes());
+        assert!(!included("skip.txt"));
+        assert!(included("keep.txt"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Smart case: a regex escape like `\u00e9` stands for a lowercase
+    /// non-ASCII letter, so the search folds case through the index too.
+    #[test]
+    fn non_ascii_regex_escape_folds_through_index() {
+        let d = std::env::temp_dir().join(format!("fsearch-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let p = d.join("a.txt");
+        let text = "AB\u{c9}\n";
+        std::fs::write(&p, text).unwrap();
+        let mut docs = Docs::default();
+        docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+        let mut c = Content::open(d.join("idx"));
+        let id = c.alloc_id();
+        c.push(build_segment(&c.dir, id, &docs, 0..docs.len()).unwrap());
+        let found = |pat: &str| {
+            let mut g = Grep::new(pat, GrepMode::Regex).unwrap();
+            g.budget = None;
+            !c.search(&g, &Query::parse("", "/h").unwrap()).files.is_empty()
+        };
+        let hit = (found("ab\u{e9}"), found(r"ab\u00e9"), found(r"ab[\u00e0-\u00ef]"));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(hit, (true, true, true));
+    }
+
+    /// An empty match never lands inside a multi-byte character.
+    #[test]
+    fn empty_match_steps_whole_chars() {
+        let g = Grep::new("a*", GrepMode::Regex).unwrap();
+        let fm = matches_in(&g, b"/f", "\u{e9}\u{20ac}".as_bytes(), false).unwrap();
+        for &(a, b) in &fm.hits[0].ranges {
+            assert!("\u{e9}\u{20ac}".is_char_boundary(a) && "\u{e9}\u{20ac}".is_char_boundary(b), "bad range ({a}, {b})");
+        }
+    }
+
+    /// Lines cut at 400 bytes, matched or context, never split a character.
+    #[test]
+    fn long_lines_cut_on_char_boundary() {
+        for (prefix, ch) in [(399, "\u{e9}"), (398, "\u{20ac}"), (399, "\u{20ac}"), (397, "\u{1f980}"), (399, "\u{1f980}")] {
+            let long = format!("{}{ch}tail", "a".repeat(prefix));
+            let hit = matches_in(&Grep::new("a", GrepMode::Literal).unwrap(), b"/f", long.as_bytes(), false).unwrap();
+            assert_eq!(hit.lines[0].1.len(), prefix, "{ch:?} after {prefix}");
+            let mut g = Grep::new("needle", GrepMode::Literal).unwrap();
+            (g.before, g.after) = (1, 1);
+            let ctx = matches_in(&g, b"/f", format!("{long}\nneedle\n{long}").as_bytes(), false).unwrap();
+            assert_eq!((ctx.hits[0].before[0].len(), ctx.hits[0].after[0].len()), (prefix, prefix), "{ch:?} after {prefix}");
+        }
+        let fits = format!("{}\u{20ac}tail", "a".repeat(397));
+        let hit = matches_in(&Grep::new("a", GrepMode::Literal).unwrap(), b"/f", fits.as_bytes(), false).unwrap();
+        assert_eq!(hit.lines[0].1.len(), 400);
+    }
+
+    #[test]
+    fn root_home_indexes_direct_and_nested_files() {
+        let dir = |off, len, child| RawEnt { name_off: off, name_len: len, kind: KIND_DIR, size: 0, mtime: 0, child };
+        let file = |off, len| RawEnt { name_off: off, name_len: len, kind: KIND_FILE, size: 5, mtime: 1, child: crate::walk::NONE };
+        let ls = vec![
+            Listing { id: 0, names: b"Usersroot.txt".to_vec(), ents: vec![dir(0, 5, 1), file(5, 8)] },
+            Listing { id: 1, names: b"me".to_vec(), ents: vec![dir(0, 2, 2)] },
+            Listing { id: 2, names: b"a.txt".to_vec(), ents: vec![file(0, 5)] },
+        ];
+        let live = Live::new(crate::index::Index::build(ls, 0, 0, b"/"));
+        assert_eq!(wanted(&live, b"/Users/me", b"/Users/me", true).len(), 1);
+        let direct = wanted(&live, b"/", b"/", false);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct.path(0), b"/root.txt");
+        assert_eq!(wanted(&live, b"/", b"/", true).len(), 2);
+        let mut scope = Scope::new(b"/", &|_| None);
+        assert!(!scope.file(b"relative.txt", 5));
+        assert!(!scope.file(b"/go/pkg/omit.txt", 5));
+    }
+
+    /// Corrupt `.fsc` headers with overflowing section sizes return `None`.
+    #[test]
+    fn segment_load_rejects_overflowing_header() {
+        let d = std::env::temp_dir().join(format!("fsearch-overflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let hdr = header(MAGIC, &[(usize::MAX / 4 + 1) as u64, 0, 0, 0, 0, 0, 0]);
+        std::fs::write(seg_path(&d, 1), hdr).unwrap();
+        let loaded = Segment::load(&d, 1);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(loaded.is_none());
+    }
+
+    /// `Scope::rules_changed` ignores non-regular `.gitignore`/`.ignore` and
+    /// linked worktrees' `.git` files.
+    #[test]
+    fn rules_changed_ignores_dir_gitignore_and_linked_worktree() {
+        let d = std::env::temp_dir().join(format!("fsearch-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".gitignore")).unwrap();
+        std::fs::create_dir_all(d.join("wt")).unwrap();
+        std::fs::write(d.join("wt/.git"), b"gitdir: /tmp/main/.git/worktrees/wt\n").unwrap();
+        let h = d.as_os_str().as_bytes();
+        let look = |p: &[u8]| on_disk(p);
+        let scope = Scope::new(h, &look);
+        let c_root = scope.rules_changed(h);
+        let c_wt = scope.rules_changed(&join(h, b"wt"));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(!c_root);
+        assert!(!c_wt);
+    }
+
+    /// `Dirty::files` deduplicates paths across entries with different mtimes,
+    /// keeping the newest entry's ordering.
+    #[test]
+    fn dirty_files_dedup_multiple_mtimes() {
+        let dirty = Dirty::default();
+        {
+            let mut m = dirty.0.lock().unwrap();
+            m.insert((b"/a".to_vec(), false), vec![(b"/a/x".to_vec(), 10, 10), (b"/a/y".to_vec(), 10, 15)]);
+            m.insert((b"/".to_vec(), true), vec![(b"/a/x".to_vec(), 10, 20)]);
+        }
+        let files = dirty.files(&Query::parse("", "/").unwrap());
+        assert_eq!(files, vec![b"/a/x".to_vec(), b"/a/y".to_vec()]);
+    }
+
+    /// `wanted_now` maps recursive ancestors above home to `(home, true)`, once.
+    #[test]
+    fn wanted_now_ancestor_above_home() {
+        let dir = |off, len, child| RawEnt { name_off: off, name_len: len, kind: KIND_DIR, size: 0, mtime: 0, child };
+        let file = |off, len| RawEnt { name_off: off, name_len: len, kind: KIND_FILE, size: 5, mtime: 1, child: crate::walk::NONE };
+        let ls = vec![
+            Listing { id: 0, names: b"Users".to_vec(), ents: vec![dir(0, 5, 1)] },
+            Listing { id: 1, names: b"me".to_vec(), ents: vec![dir(0, 2, 2)] },
+            Listing { id: 2, names: b"a.txt".to_vec(), ents: vec![file(0, 5)] },
+        ];
+        let live = Live::new(crate::index::Index::build(ls, 0, 0, b"/Users/me"));
+        let changes = [(b"/Users".to_vec(), true), (b"/".to_vec(), true)];
+        let now = wanted_now(&live, b"/Users/me", &changes);
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].0, b"/Users/me");
+        assert!(now[0].1);
+        assert_eq!(now[0].2.len(), 1);
+        assert_eq!(now[0].2.path(0), b"/Users/me/a.txt");
+
+        let content = Content::open_shared(std::env::temp_dir().join(format!("fsearch-dirty-{}", std::process::id())));
+        let dirty = Dirty::default();
+        dirty.mark(&content, now);
+        let q = Query::parse("", "/Users/me").unwrap();
+        assert_eq!(dirty.files(&q), [b"/Users/me/a.txt".to_vec()]);
+        let pending = changes.map(|(d, r)| sync_target(d, r, b"/Users/me"));
+        assert_eq!(pending[0], pending[1]);
+        dirty.clear(&pending[..1]);
+        assert!(dirty.files(&q).is_empty());
+        assert_eq!(sync_target(b"/Users".to_vec(), false, b"/Users/me"), (b"/Users".to_vec(), false));
+    }
+
+    /// `Content::open_shared` retries when the manifest swaps and unlinks a
+    /// segment concurrently, stops immediately when unchanged, and caps retries at 3.
+    #[test]
+    fn open_shared_retries_on_concurrent_manifest_swap_and_stops_on_missing() {
+        let d = std::env::temp_dir().join(format!("fsearch-open-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("idx")).unwrap();
+        // Segment reads refuse symlinks, including macOS's /var alias.
+        let d = d.canonicalize().unwrap();
+        let idx = d.join("idx");
+        for (id, name, text) in [(1u64, "a.txt", "alpha\n"), (2u64, "b.txt", "beta\n")] {
+            let p = d.join(name);
+            std::fs::write(&p, text).unwrap();
+            let mut docs = Docs::default();
+            docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+            build_segment(&idx, id, &docs, 0..1).unwrap();
+        }
+
+        // 1. Concurrent swap: manifest points to seg 1, then swaps to seg 2 and unlinks seg 1.
+        std::fs::write(idx.join("manifest"), "1\n").unwrap();
+        let mut calls = 0usize;
+        let c = Content::open_shared_with(idx.clone(), || {
+            calls += 1;
+            if calls == 1 {
+                std::fs::write(idx.join("manifest"), "2\n").unwrap();
+                let _ = std::fs::remove_file(seg_path(&idx, 1));
+            }
+        });
+        assert_eq!(c.segs.iter().map(|s| s.id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(calls, 2);
+
+        // 2. Genuinely missing segment with unchanged manifest breaks on first attempt.
+        std::fs::write(idx.join("manifest"), "2 999\n").unwrap();
+        let mut missing_calls = 0usize;
+        let c_missing = Content::open_shared_with(idx.clone(), || missing_calls += 1);
+        assert_eq!(c_missing.segs.iter().map(|s| s.id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(missing_calls, 1);
+
+        // 3. Persistent concurrent manifest swaps never loop past 3 attempts.
+        std::fs::write(idx.join("manifest"), "900\n").unwrap();
+        let mut capped_calls = 0usize;
+        let c_capped = Content::open_shared_with(idx.clone(), || {
+            capped_calls += 1;
+            std::fs::write(idx.join("manifest"), format!("{}\n", 900 + capped_calls)).unwrap();
+        });
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(c_capped.segs.is_empty());
+        assert_eq!(capped_calls, 3);
     }
 }
