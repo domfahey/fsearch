@@ -668,8 +668,6 @@ mod tests {
     /// are indexed (nothing is skipped), and the tagged folder is learned.
     #[test]
     fn lazy_dirs_index_their_children() {
-        // Under the ignored target/, not the temp dir: /var is a symlink
-        // (O_NOFOLLOW_ANY refuses it) and /private/var a lazy prefix.
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-walk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("cache/deep")).unwrap();
@@ -682,16 +680,20 @@ mod tests {
         // the engine tests' prefix so whichever set wins keeps theirs.
         let _ = SKIP.set(vec![b"/nonexistent-fsearch-skip".to_vec()]);
         let _ = LAZY.set(LazyDirs::build(b"/h", false));
-        let r = root.to_str().unwrap().as_bytes();
+        // O_NOFOLLOW_ANY refuses a checkout reached through /tmp or /var.
+        let real = root.canonicalize().unwrap();
+        let r = real.as_os_str().as_encoded_bytes();
         let ls = scan(r, 2);
         let mut paths = Vec::new();
         crate::live::for_each_path(&ls, r, |p, _| paths.push(p));
         let has = |suffix: &[u8]| paths.iter().any(|p| p.ends_with(suffix));
         assert!(has(b"/CACHEDIR.TAG") && has(b"/deep") && has(b"/index.js") && has(b"/app.rs"));
-        // The tagged folder was learned: paths beneath it are lazy.
+        // The tag is learned even when the checkout already belongs to
+        // a lazy unit (e.g. /private/tmp). The outermost unit wins.
         let tagged = [r, b"/cache"].concat();
-        assert!(LAZY.get().unwrap().cachedir.read().unwrap().contains(&tagged.to_vec()));
-        assert_eq!(LAZY.get().unwrap().unit(&[tagged.as_slice(), b"/x"].concat()), Some(tagged.len()));
+        let lazy = LAZY.get().unwrap();
+        assert!(lazy.cachedir.read().unwrap().contains(&tagged));
+        assert_eq!(lazy.unit(&[tagged.as_slice(), b"/x"].concat()), Some(lazy.unit(r).unwrap_or(tagged.len())));
         let _ = std::fs::remove_dir_all(&root);
     }
 
