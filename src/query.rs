@@ -6,6 +6,9 @@ use crate::walk::{FLAG_HIDDEN, KIND_DIR, KIND_FILE, KIND_LINK};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
+// App builds can retain the documented search rules of the pinned daemon.
+const APP_COMPAT: bool = cfg!(feature = "app-compat");
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
     Fuzzy,
@@ -523,9 +526,12 @@ impl Query {
         if t.is_empty() {
             return false;
         }
-        // Positive tokens are tracked in a u8 bitset: past 8, the first goes
-        // (a long path's top folders tell the least).
+        // Positive tokens fit in a u8 bitset. The app keeps the first eight.
+        // Otherwise prefer the last eight: a long path's top folders tell the least.
         if !negate && self.tokens.iter().filter(|t| !t.negate).count() >= 8 {
+            if APP_COMPAT {
+                return false;
+            }
             let first = self.tokens.iter().position(|t| !t.negate).unwrap();
             self.tokens.remove(first);
             if let Some(t) = self.tokens[first..].iter_mut().find(|t| !t.negate) {
@@ -1280,6 +1286,23 @@ fn bonus(prev: Class, cur: Class) -> i32 {
 /// much as a visible name: its placement undoes the hidden-file tweak and
 /// puts it above a stem match ("keep" for keep.icon).
 const DOT_WHOLE: i32 = 16;
+
+/// Placement bonus and length to penalize for a contiguous prefix.
+/// A complete stem normally scores like a complete name. The app gives
+/// the stem a smaller bonus and charges for the extension as well.
+#[inline]
+fn prefix_placement(off: usize, end: usize, len: usize, stem: impl FnOnce() -> bool) -> (i32, usize) {
+    if end == len {
+        (100 + DOT_WHOLE * off as i32, end)
+    } else if !stem() {
+        (30, len)
+    } else if APP_COMPAT {
+        (80, len)
+    } else {
+        (100, end)
+    }
+}
+
 /// The placement bonus uncapped (see `fuzzy_score_capped`).
 const FULL: i32 = 100 + DOT_WHOLE;
 
@@ -1477,21 +1500,11 @@ fn fuzzy_from(
         score += SCORE_MATCH + if k == 0 { b * 2 } else { b };
     }
     // Whole-name and stem matches are what people mean most of the time. A
-    // leading dot doesn't count: "zshrc" means ~/.zshrc. A stem match is
-    // as good as a whole one, its length the stem's: "powercap" means
-    // powercap.rst as much as a folder powercap (files go first on ties,
-    // see `entry_key`).
+    // leading dot doesn't count: "zshrc" means ~/.zshrc.
     let off = (name.len() > 1 && name[0] == b'.' && q[0] != b'.') as usize;
     let at_stem = || end + 1 == name.iter().rposition(|&b| b == b'.').filter(|&p| p > off).unwrap_or(name.len());
-    let (placed, len) = if start != off || end + 1 - start != q.len() {
-        (0, name.len())
-    } else if end + 1 == name.len() {
-        (100 + DOT_WHOLE * off as i32, end + 1)
-    } else if at_stem() {
-        (100, end + 1)
-    } else {
-        (30, name.len())
-    };
+    let (placed, len) =
+        if start != off || end + 1 - start != q.len() { (0, name.len()) } else { prefix_placement(off, end + 1, name.len(), at_stem) };
     Some(score + placed.min(cap) - (len as i32).min(80) / 3)
 }
 
@@ -1516,13 +1529,7 @@ fn prefix_score(name: &[u8], q: &[u8], cap: i32) -> Option<i32> {
         }
         score += SCORE_MATCH + b.max(first).max(BONUS_CONSEC);
     }
-    let (placed, len) = if end == name.len() {
-        (100 + DOT_WHOLE * off as i32, end)
-    } else if name[end] == b'.' && !name[end + 1..].contains(&b'.') {
-        (100, end)
-    } else {
-        (30, name.len())
-    };
+    let (placed, len) = prefix_placement(off, end, name.len(), || name[end] == b'.' && !name[end + 1..].contains(&b'.'));
     Some(score + placed.min(cap) - (len as i32).min(80) / 3)
 }
 
@@ -1547,18 +1554,9 @@ fn single_score(name: &[u8], i: usize, cap: i32) -> i32 {
     let off = (name.len() > 1 && name[0] == b'.' && name[i] != b'.') as usize;
     let mut len = name.len();
     if i == off {
-        let stem = name.iter().rposition(|&b| b == b'.').filter(|&p| p > off).unwrap_or(name.len());
-        let whole = i + 1 == name.len() || i + 1 == stem;
-        score += cap.min(if i + 1 == name.len() {
-            100 + DOT_WHOLE * off as i32
-        } else if whole {
-            100
-        } else {
-            30
-        });
-        if whole {
-            len = i + 1;
-        }
+        let (placed, penalty_len) = prefix_placement(off, i + 1, name.len(), || name.iter().rposition(|&b| b == b'.') == Some(i + 1));
+        score += cap.min(placed);
+        len = penalty_len;
     }
     score - (len as i32).min(80) / 3
 }
@@ -2187,7 +2185,9 @@ impl Searcher<'_> {
 
     fn search_form(&self, q: &Query) -> Vec<Hit> {
         let hits = self.search_once(q);
-        if q.tokens.iter().any(|t| !t.negate && t.edits > 0 && !t.deep) && !self.well_found(q, &hits) {
+        // The app allows one edit after the first character. The second
+        // pass also accepts a typo in the first letter or two in long words.
+        if !APP_COMPAT && q.tokens.iter().any(|t| !t.negate && t.edits > 0 && !t.deep) && !self.well_found(q, &hits) {
             return self.search_once(&q.deepen());
         }
         hits
@@ -2373,7 +2373,7 @@ impl Searcher<'_> {
         // the token's first byte, plus its key.
         let (m, t0) = (t.text.len() as i32, t.text[0]);
         let base = 24 * m + 8 - if class(t0) == Class::Delim { 16 } else { 0 };
-        // A stem match's length penalty is the stem's, not the name's.
+        // The default stem bonus is also an upper bound for app builds.
         let cheap = |x: crate::index::NameInfo| {
             base + x.key as i32
                 + match x.head == t0 {
@@ -2720,14 +2720,8 @@ impl Searcher<'_> {
                         // One letter: the name's length says it all.
                         if n == 1 {
                             let off = (dot[w] >> (k % 64) & 1) as usize;
-                            let placed = if y.len == 1 {
-                                100 + DOT_WHOLE * off as i32
-                            } else if y.stem == 1 {
-                                100
-                            } else {
-                                30
-                            };
-                            own[i].push((base[i] + placed - pen(if placed >= 100 { off + 1 } else { off + y.len as usize }), k));
+                            let (placed, len) = prefix_placement(off, off + 1, off + y.len as usize, || y.stem == 1);
+                            own[i].push((base[i] + placed - pen(len), k));
                             continue;
                         }
                         let nm = idx.uname(k);
@@ -2735,14 +2729,8 @@ impl Searcher<'_> {
                         let off = (name.len() > 1 && name[0] == b'.') as usize;
                         let e = off + n;
                         if name.len() >= e && name[off + 1..e].iter().zip(&t.text[1..]).all(|(&a, &b)| fold(a) == b) {
-                            let placed = if e == name.len() {
-                                100 + DOT_WHOLE * off as i32
-                            } else if name[e] == b'.' && !name[e + 1..].contains(&b'.') {
-                                100
-                            } else {
-                                30
-                            };
-                            own[i].push((base[i] + placed - pen(if placed >= 100 { e } else { name.len() }), k));
+                            let (placed, len) = prefix_placement(off, e, name.len(), || name[e] == b'.' && !name[e + 1..].contains(&b'.'));
+                            own[i].push((base[i] + placed - pen(len), k));
                         }
                     }
                 }
@@ -4340,7 +4328,7 @@ mod tests {
 
         let q2 = Query::parse("t1 t2 t3 t4 t5 t6 t7 t8 dir/file", "/h").unwrap();
         assert_eq!(q2.tokens.len(), 8);
-        assert!(q2.tokens.last().unwrap().under);
+        assert_eq!(q2.tokens.last().unwrap().under, !APP_COMPAT);
     }
 
     #[test]
@@ -4473,7 +4461,9 @@ mod tests {
         let exact = fuzzy_score(b".zshrc", b".zshrc").unwrap();
         let unplaced = fuzzy_score(b"a.zshrc", b".zshrc").unwrap();
         assert_eq!(exact - unplaced, 100);
-        assert_eq!(fuzzy_score(b".zshrc.bak", b".zshrc"), Some(exact));
+        // In app builds a stem loses 20 points plus one for the longer name.
+        let stem = if APP_COMPAT { exact - 21 } else { exact };
+        assert_eq!(fuzzy_score(b".zshrc.bak", b".zshrc"), Some(stem));
         assert!(exact > fuzzy_score(b".zshrc_bak", b".zshrc").unwrap());
         assert_eq!(fuzzy_score(b".zshrc", b"zshrc"), Some(128 + 100 + DOT_WHOLE - 2));
 
@@ -4498,5 +4488,50 @@ mod tests {
         let q = Query::parse(".zshrc limit:1", "/h").unwrap();
         let hits = Searcher { live: &live }.search(&q);
         assert_eq!(&*live.base.name(hits[0].idx as usize), b".zshrc");
+    }
+
+    #[test]
+    fn app_query_typo_limits() {
+        let mut listing = Listing::default();
+        for name in ["alpha.txt", "abcdefgh.txt"] {
+            listing.ents.push(RawEnt {
+                name_off: listing.names.len() as u32,
+                name_len: name.len() as u16,
+                kind: KIND_FILE,
+                size: 1,
+                mtime: 1,
+                child: NONE,
+            });
+            listing.names.extend_from_slice(name.as_bytes());
+        }
+        let live = Live::new(Index::build(vec![listing], 0, 0, b"/h"));
+        let matches = |text| !Searcher { live: &live }.search(&Query::parse(text, "/h").unwrap()).is_empty();
+        assert!(matches("alpxa"));
+        assert!(matches("alhpa"));
+        assert_eq!(matches("xlpha"), !cfg!(feature = "app-compat"));
+        assert_eq!(matches("abxdxfgh"), !cfg!(feature = "app-compat"));
+    }
+
+    #[test]
+    fn app_query_word_limit_preserves_negations_and_filters() {
+        let q = Query::parse("a b !skip c d e f g h i ext:txt", "/h").unwrap();
+        let words: Vec<_> = q.tokens.iter().filter(|t| !t.negate).map(|t| t.text[0]).collect();
+        let expected = if cfg!(feature = "app-compat") { b"abcdefgh" } else { b"bcdefghi" };
+        assert_eq!(&words, expected);
+        assert!(q.tokens.iter().any(|t| t.negate && t.text == b"skip"));
+        assert_eq!(q.exts, [b"txt".to_vec()]);
+    }
+
+    #[test]
+    fn app_query_stem_ranking() {
+        for word in ["a", "foo"] {
+            let full = fuzzy_score(word.as_bytes(), word.as_bytes()).unwrap();
+            let name = format!("{word}.txt");
+            let stem = fuzzy_score(name.as_bytes(), word.as_bytes()).unwrap();
+            let expected = if cfg!(feature = "app-compat") { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal };
+            assert_eq!(full.cmp(&stem), expected);
+            assert!(stem > fuzzy_score(format!("{word}_bar.txt").as_bytes(), word.as_bytes()).unwrap());
+            assert_eq!(prefix_score(name.as_bytes(), word.as_bytes(), FULL), Some(stem));
+        }
     }
 }

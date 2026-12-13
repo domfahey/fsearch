@@ -125,6 +125,24 @@ The setting controls indexing scope and does not restrict file permissions.
 Run `cargo test --locked --test scoped_daemon` to exercise the socket,
 live changes and restarts with temporary fixtures.
 
+### Mac app query compatibility
+
+Build the daemon with `app-compat` to use the query rules expected by the
+Mac app's integration tests.
+
+```sh
+cargo build --release --locked --features app-compat
+cargo test --locked --features app-compat
+```
+
+| Query rule | Default (v0.2.2) | With `app-compat` |
+| --- | --- | --- |
+| Name ranking | A full name and its stem get the same bonus | A full name ranks above a matching stem |
+| Typo correction | Can retry with a first-letter typo or two edits in a word of 8+ letters | At most one edit after the first letter |
+| More than eight positive words | Keep the last eight | Keep the first eight |
+
+Both builds support `FSEARCH_ROOT` independently of these query rules.
+
 ## How it works
 
 - Crawls the disk once with `getattrlistbulk`, then follows FSEvents:

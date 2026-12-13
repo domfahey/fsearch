@@ -4,6 +4,10 @@ version = "0.2.2"
 edition = "2024"
 license = "MIT"
 
+[features]
+# Retain the query rules used by the Mac app's pinned daemon.
+app-compat = []
+
 [dependencies]
 libc = "0.2"
 rayon = "1.12"
