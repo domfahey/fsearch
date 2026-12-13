@@ -4,15 +4,22 @@ Whole-disk file search for macOS: names in about 0.1 ms, typo-tolerant,
 plus indexed search inside files. A CLI with a small daemon, a Rust crate,
 or an MCP server for coding agents.
 
-```
-cargo build --release && ./target/release/fsearch install   # -> ~/.local/bin/fsearch
+Build this fork from the `dev/fsearch-0.2.2` checkout to get its fixes.
+For Mac app development, see [isolated daemon tests](#testing-the-daemon-in-isolation)
+and [query compatibility](#mac-app-query-compatibility). Neither requires
+installing the daemon.
+
+```sh
+cargo build --release --locked
+./target/release/fsearch install   # -> ~/.local/bin/fsearch
 fsearch fsearch main              # find files by name
 fsearch 'ext:rs grep:apply_dir'   # search inside files
 ```
 
-Or skip the Rust toolchain with a release build for Apple Silicon:
+The prebuilt Apple Silicon download below is the upstream release.
+It omits this branch's changes.
 
-```
+```sh
 curl -L https://github.com/noahdunnagan/fsearch/releases/latest/download/fsearch-aarch64-apple-darwin.tar.gz | tar xz && ./fsearch install
 ```
 
