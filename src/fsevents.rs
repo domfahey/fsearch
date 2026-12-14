@@ -1,6 +1,6 @@
-//! Whole-disk FSEvents stream, directory granularity, replayable by event id.
+//! Directory-level FSEvents stream, replayable by event id.
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, CString, c_void};
 use std::sync::mpsc::Sender;
 
 pub const MUST_SCAN_SUBDIRS: u32 = 0x1;
@@ -107,6 +107,7 @@ pub fn current_id() -> u64 {
 unsafe extern "C" {
     fn dispatch_queue_create(label: *const i8, attr: *const c_void) -> *mut c_void;
     fn dispatch_queue_attr_make_with_qos_class(attr: *const c_void, qos: u32, relative_priority: i32) -> *const c_void;
+    fn dispatch_release(obj: *mut c_void);
 }
 
 extern "C" fn on_events(_s: *mut c_void, info: *mut c_void, n: usize, paths: *mut c_void, flags: *const u32, ids: *const u64) {
@@ -134,8 +135,11 @@ extern "C" fn release_info(info: *const c_void) {
     }
 }
 
-/// A running stream; dropping it stops it.
-pub struct Stream(*mut c_void);
+/// A running stream and its queue; dropping it stops it and frees both.
+pub struct Stream {
+    s: *mut c_void,
+    q: *mut c_void,
+}
 
 // The stream is only started and stopped, never shared mid-call.
 unsafe impl Send for Stream {}
@@ -145,21 +149,36 @@ impl Drop for Stream {
     fn drop(&mut self) {
         unsafe {
             let a = api();
-            (a.stop)(self.0);
-            (a.invalidate)(self.0);
-            (a.release)(self.0);
+            (a.stop)(self.s);
+            (a.invalidate)(self.s);
+            (a.release)(self.s);
+            // Ours from dispatch_queue_create: invalidated, the stream no
+            // longer uses it (followers re-watch on every owner save).
+            dispatch_release(self.q);
         }
     }
 }
 
-/// Watch `/` from `since` (an event id). Batches of directory-level events,
+/// Watch `root` from `since` (an event id). Batches of directory-level events,
 /// stamped with `stream`, arrive on `tx` until the returned stream is
-/// dropped. `ours` (the data dir) always passes the skip filter.
-pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> Stream {
+/// dropped. A follower also watches its data directory for owner saves.
+pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, root: &[u8], ours: &[u8]) -> Result<Stream, &'static str> {
     let a = api();
+    let paths: &[&[u8]] = if crate::engine::under(ours, root) { &[root] } else { &[root, ours] };
+    let paths = paths.iter().map(|&p| CString::new(p)).collect::<Result<Vec<_>, _>>().map_err(|_| "invalid watch path")?;
     unsafe {
-        let root = (a.string)(std::ptr::null(), c"/".as_ptr(), 0x0800_0100);
-        let arr = (a.array)(std::ptr::null(), &root, 1, a.array_callbacks);
+        let strings: Vec<_> = paths.iter().map(|p| (a.string)(std::ptr::null(), p.as_ptr(), 0x0800_0100)).collect();
+        let arr = if strings.iter().any(|p| p.is_null()) {
+            std::ptr::null()
+        } else {
+            (a.array)(std::ptr::null(), strings.as_ptr(), strings.len() as isize, a.array_callbacks)
+        };
+        for p in strings.into_iter().filter(|p| !p.is_null()) {
+            (a.cf_release)(p);
+        }
+        if arr.is_null() {
+            return Err("cannot create watch path list");
+        }
         let ctx = Context {
             version: 0,
             info: Box::into_raw(Box::new(Info { tx, stream, ours: ours.to_vec() })) as *mut c_void,
@@ -171,7 +190,10 @@ pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> St
         // are exactly what its search must see.
         let s = (a.create)(std::ptr::null(), on_events, &ctx, arr, since, LATENCY, CREATE_FLAG_NO_DEFER);
         (a.cf_release)(arr);
-        (a.cf_release)(root);
+        if s.is_null() {
+            release_info(ctx.info);
+            return Err("FSEventStreamCreate failed");
+        }
         // The callback only copies paths out, but it must not queue behind
         // busy threads (a first build runs on every core at user-initiated
         // QoS): fseventsd drops what a client falls behind on, and the drop
@@ -179,7 +201,12 @@ pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> St
         let qos = libc::qos_class_t::QOS_CLASS_USER_INITIATED as u32;
         let q = dispatch_queue_create(c"fsearch.fsevents".as_ptr(), dispatch_queue_attr_make_with_qos_class(std::ptr::null(), qos, 0));
         (a.set_queue)(s, q);
-        (a.start)(s);
-        Stream(s)
+        if (a.start)(s) == 0 {
+            (a.invalidate)(s);
+            (a.release)(s);
+            dispatch_release(q);
+            return Err("FSEventStreamStart failed");
+        }
+        Ok(Stream { s, q })
     }
 }

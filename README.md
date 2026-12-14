@@ -4,15 +4,22 @@ Whole-disk file search for macOS: names in about 0.1 ms, typo-tolerant,
 plus indexed search inside files. A CLI with a small daemon, a Rust crate,
 or an MCP server for coding agents.
 
-```
-cargo build --release && ./target/release/fsearch install   # -> ~/.local/bin/fsearch
+Build this fork from the `dev/fsearch-0.2.2` checkout to get its fixes.
+For Mac app development, see [isolated daemon tests](#testing-the-daemon-in-isolation)
+and [query compatibility](#mac-app-query-compatibility). Neither requires
+installing the daemon.
+
+```sh
+cargo build --release --locked
+./target/release/fsearch install   # -> ~/.local/bin/fsearch
 fsearch fsearch main              # find files by name
 fsearch 'ext:rs grep:apply_dir'   # search inside files
 ```
 
-Or skip the Rust toolchain with a release build for Apple Silicon:
+The prebuilt Apple Silicon download below is the upstream release.
+It omits this branch's changes.
 
-```
+```sh
 curl -L https://github.com/noahdunnagan/fsearch/releases/latest/download/fsearch-aarch64-apple-darwin.tar.gz | tar xz && ./fsearch install
 ```
 
@@ -99,6 +106,15 @@ JSON lines over `~/Library/Application Support/FSearch/fsearch.sock`, or
 while, `near` favors files close to the one you're in, and `recent` lists
 what you worked on lately. `"git": true` adds each hit's git status.
 
+Relative paths in `open`, `near`, `git` and single-file grep requests use
+the client's `cwd`. A relative `cwd` starts at the daemon's home directory.
+Without `cwd`, single-file grep uses `in` if present. The other paths
+default to the home directory.
+
+`git:modified` and `git:staged` can list deleted files. Ask for `"git": true`
+to see the status. Deleted paths have zero size and modification time in
+the response and are omitted from metadata filters and content searches.
+
 For coding agents, `fsearch mcp` is an MCP server on stdio with
 `find_files`, `grep` and `multi_grep`.
 
@@ -111,6 +127,37 @@ let hits = engine.search(&fsearch::Query::parse("fsearch main", &home)?)?;
 
 An app and the CLI share one index: the first process owns it, the rest
 follow.
+
+## Testing the daemon in isolation
+
+This fork supports the Mac app’s test fixtures. Start `fsearch serve` with
+a fresh, short `HOME` under `/private/tmp` and set `FSEARCH_ROOT` to an
+existing folder inside it. Use the same `HOME` for clients so they connect
+to the test socket. Each canonical root gets its own name index, content
+index and recent-file history. An invalid root fails at startup.
+
+With `FSEARCH_ROOT` unset, the engine indexes the whole disk as usual.
+The setting controls indexing scope and does not restrict file permissions.
+Run `cargo test --locked --test scoped_daemon` to exercise the socket,
+live changes and restarts with temporary fixtures.
+
+### Mac app query compatibility
+
+Build the daemon with `app-compat` to use the query rules expected by the
+Mac app's integration tests.
+
+```sh
+cargo build --release --locked --features app-compat
+cargo test --locked --features app-compat
+```
+
+| Query rule | Default (v0.2.2) | With `app-compat` |
+| --- | --- | --- |
+| Name ranking | A full name and its stem get the same bonus | A full name ranks above a matching stem |
+| Typo correction | Can retry with a first-letter typo or two edits in a word of 8+ letters | At most one edit after the first letter |
+| More than eight positive words | Keep the last eight | Keep the first eight |
+
+Both builds support `FSEARCH_ROOT` independently of these query rules.
 
 ## How it works
 

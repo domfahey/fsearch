@@ -8,7 +8,9 @@ use crate::index::Index;
 use crate::live::{Applied, Live};
 use crate::query::{Query, Searcher};
 use crate::walk::{self, KIND_DIR, Listing, NONE, RawEnt};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -46,7 +48,8 @@ const REPLAY_MAX: Duration = Duration::from_secs(60);
 const RELIST_COOLDOWN: Duration = Duration::from_secs(300);
 
 pub struct Options {
-    /// Where the index lives (`index.bin`, `content/`).
+    /// Where the index lives (`index.bin`, `content/`). A scoped engine
+    /// keeps these in a separate subdirectory for each `FSEARCH_ROOT`.
     pub dir: PathBuf,
     pub home: String,
     /// Folders never to open. `None` decides from Full Disk Access: without
@@ -104,6 +107,8 @@ struct Shared {
     loading: (Mutex<bool>, Condvar),
     content: RwLock<Content>,
     home: String,
+    /// Canonical path of the folder to index and watch, normally "/".
+    root: Vec<u8>,
     dir: PathBuf,
     /// Wakes the apply loop; an empty batch is a no-op wake-up.
     wake: Sender<Vec<fsevents::Event>>,
@@ -238,11 +243,40 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
         .expect("spawn");
 }
 
+fn resolve_root(path: Option<std::ffi::OsString>) -> Result<Vec<u8>, String> {
+    let Some(path) = path else { return Ok(b"/".to_vec()) };
+    let root = std::fs::canonicalize(&path).map_err(|e| format!("FSEARCH_ROOT {}: {e}", path.to_string_lossy()))?;
+    if !root.is_dir() {
+        return Err(format!("FSEARCH_ROOT {} is not a directory", root.display()));
+    }
+    // FSEvents takes UTF-8 paths. Never fall back to watching "/" on error.
+    let path = root.to_str().ok_or("FSEARCH_ROOT must be a UTF-8 path")?;
+    Ok(path.as_bytes().to_vec())
+}
+
+/// Keep the socket where clients expect it, but never load an unrelated
+/// name index or content segments when a test reuses its HOME.
+fn scoped_dir(dir: &Path, root: &[u8]) -> PathBuf {
+    if root == b"/" {
+        return dir.to_owned();
+    }
+    let mut h = DefaultHasher::new();
+    root.hash(&mut h);
+    dir.join(format!("root-{:016x}", h.finish()))
+}
+
+/// Directory of the saved name and content indexes for this process.
+pub fn index_dir(dir: &Path) -> Result<PathBuf, String> {
+    Ok(scoped_dir(dir, &resolve_root(std::env::var_os("FSEARCH_ROOT"))?))
+}
+
 impl Engine {
     /// Start indexing in the background and return at once. Searches wait
     /// while a saved index loads, and answer `Err` while the very first run
     /// builds one.
     pub fn start(mut opts: Options) -> Result<Engine, String> {
+        let root = resolve_root(std::env::var_os("FSEARCH_ROOT"))?;
+        opts.dir = scoped_dir(&opts.dir, &root);
         std::fs::create_dir_all(&opts.dir).map_err(|e| e.to_string())?;
         // Home as paths are compared to it: "/h/" put nothing in content scope.
         if opts.home.len() > 1 && opts.home.ends_with('/') {
@@ -284,6 +318,7 @@ impl Engine {
             loading: (Mutex::new(loading.is_some()), Condvar::new()),
             content: RwLock::new(content),
             home: opts.home,
+            root,
             dir,
             wake: tx,
             save_requested: AtomicBool::new(false),
@@ -349,27 +384,16 @@ impl Engine {
                 // (A save from before event ids were stamped: from now.)
                 let from = if owner && from == 0 { fsevents::current_id() } else { from };
                 let head = fsevents::current_id();
-                if from > head {
-                    // fseventsd re-based its journal below the saved id (the
-                    // saved id then sits in the future): replaying from it
-                    // delivers nothing. Treat it as lost history: relist the
-                    // folders that changed since the save, and re-stamp the
-                    // id so the next save is replayable again.
-                    log(format!("saved event id {from} is ahead of the journal head {head}: relisting folders changed since the save"));
-                    s.watch(head);
-                    s.live.write().unwrap().as_mut().unwrap().event_id = head;
-                    relist_changed(&s, "event ids re-based below our save", 0);
-                } else {
-                    s.watch(from);
-                }
+                start_replay(&s, owner, from, head, |id| s.watch(id));
+            } else if let Some(z) = walk::LAZY.get()
+                && let Some(l) = s.live.read().unwrap().as_ref()
+            {
+                z.seed(&l.base);
             }
             if let Some(l) = s.live.read().unwrap().as_ref() {
                 l.base.prefault();
-                if let Some(z) = walk::LAZY.get() {
-                    z.seed(&l.base);
-                }
             }
-            if owner {
+            if owner && replay.is_some() {
                 rescan_unskipped(&s);
             }
             apply_loop(&s, rx);
@@ -379,6 +403,18 @@ impl Engine {
 
     pub fn home(&self) -> &str {
         &self.s.home
+    }
+
+    /// The cache directory selected at startup, including any root scope.
+    pub fn data_dir(&self) -> &Path {
+        &self.s.dir
+    }
+
+    /// Also applies to daemon hits supplied by git or recent opens, which
+    /// do not go through the name index.
+    pub fn in_root(&self, path: &[u8]) -> bool {
+        // A missing path can still contain unresolved parent components.
+        self.s.root == b"/" || (under(path, &self.s.root) && !path.split(|&b| b == b'/').any(|p| p == b".."))
     }
 
     /// Keep the cores clocked up for `d` from now. After ~20 ms idle macOS
@@ -400,10 +436,11 @@ impl Engine {
     /// Name search.
     pub fn search(&self, q: &Query) -> Result<Vec<Found>, String> {
         WARM_UNTIL.store(0, Ordering::Relaxed);
+        let q = self.s.scoped_query(q);
         let (found, early) = self.s.with_names(q.scope.as_deref(), |live| {
             let mut p = Vec::new();
             search_pool()
-                .install(|| Searcher { live }.search(q))
+                .install(|| Searcher { live }.search(&q))
                 .into_iter()
                 .map(|h| {
                     let (kind, size, mtime) = match &h.over {
@@ -415,7 +452,7 @@ impl Engine {
                         None => {
                             let i = h.idx as usize;
                             live.base.path(i, &mut p);
-                            (live.base.kind(i), live.base.size_of(i), live.base.mtime(i))
+                            (live.kind(i), live.base.size_of(i), live.base.mtime(i))
                         }
                     };
                     Found { path: PathBuf::from(std::ffi::OsStr::from_bytes(&p)), kind, size, mtime, score: h.score }
@@ -431,6 +468,8 @@ impl Engine {
     /// picked from the name index and read, for folders it doesn't cover).
     pub fn grep(&self, q: &Query, g: &Grep) -> Result<(GrepResult, bool), String> {
         WARM_UNTIL.store(0, Ordering::Relaxed);
+        let query = self.s.scoped_query(q);
+        let q = query.as_ref();
         let home = self.s.home.as_bytes();
         let indexed = q.scope.as_ref().is_none_or(|s| content::in_scope(s, home));
         let built = indexed && self.s.content_holds(q.scope.as_deref());
@@ -451,16 +490,23 @@ impl Engine {
         if indexed && !built {
             // The content index's first build is running: read the files it
             // will hold instead, so the answer is complete (and the same).
-            // None there: read the folder directly, below, as once built.
-            let (docs, early) = self.s.with_names(scope, |live| content::wanted(live, home, scope.unwrap_or(home), true))?;
-            if !docs.is_empty() {
-                let hold = walk::Hold::new();
-                let r = content::grep_unindexed(g, docs, q);
-                drop(hold);
-                self.s.index_first(early);
-                return Ok((r, false));
+            // None there: read the folder directly, as once built.
+            enum Work {
+                Docs(content::Docs),
+                Paths(Vec<Vec<u8>>),
             }
+            let (work, early) = self.s.with_names(scope, |live| {
+                let docs = content::wanted(live, home, scope.unwrap_or(home), true);
+                if !docs.is_empty() { Work::Docs(docs) } else { Work::Paths(search_pool().install(|| content::scan_paths(live, q.clone_for_scan()))) }
+            })?;
+            let hold = walk::Hold::new();
+            let r = match work {
+                Work::Docs(docs) => content::grep_unindexed(g, docs, q),
+                Work::Paths(paths) => content::verify(g, &paths, q.limit),
+            };
+            drop(hold);
             self.s.index_first(early);
+            return Ok((r, false));
         }
         let (paths, _) = self.s.with_names(scope, |live| search_pool().install(|| content::scan_paths(live, q.clone_for_scan())))?;
         let _hold = walk::Hold::new();
@@ -489,7 +535,7 @@ impl Engine {
 
     /// The answer while the first index builds, with its progress.
     pub fn indexing(&self) -> String {
-        indexing()
+        self.s.indexing()
     }
 
     /// Compact and save the name index soon (on the background thread).
@@ -509,13 +555,24 @@ impl Engine {
 /// (dirs, trees) for the content worker to re-sync.
 type Resync = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 
-/// The answer while the first index builds, with its progress.
-fn indexing() -> String {
-    let n = walk::LISTED.load(Ordering::Relaxed);
-    format!("indexing: {:.1}M entries so far (the first run lists the whole disk, ~25s)", n as f64 / 1e6)
-}
-
 impl Shared {
+    fn indexing(&self) -> String {
+        if self.root != b"/" {
+            return "indexing: listing FSEARCH_ROOT".into();
+        }
+        let n = walk::LISTED.load(Ordering::Relaxed);
+        format!("indexing: {:.1}M entries so far (the first run lists the whole disk, ~25s)", n as f64 / 1e6)
+    }
+
+    /// The synthetic parent directories exist only to reconstruct absolute paths.
+    fn scoped_query<'a>(&self, q: &'a Query) -> Cow<'a, Query> {
+        if self.root != b"/" && q.scope.as_deref().is_none_or(|p| p != self.root && under(&self.root, p)) {
+            Cow::Owned(Query { scope: Some(self.root.clone()), ..q.clone() })
+        } else {
+            Cow::Borrowed(q)
+        }
+    }
+
     fn live(&self) -> RwLockReadGuard<'_, Option<Live>> {
         let (loading, cv) = &self.loading;
         drop(cv.wait_while(loading.lock().unwrap(), |l| *l).unwrap());
@@ -536,7 +593,9 @@ impl Shared {
             if let Some(live) = self.live().as_ref() {
                 return Ok((f(live), None));
             }
-            let Some(dir) = scope.filter(|s| s.len() > 1) else { return Err(indexing()) };
+            // A scoped run waits for its first scan. An early listing would
+            // open all the parents of the requested folder, even outside it.
+            let Some(dir) = scope.filter(|s| self.root == b"/" && s.len() > 1) else { return Err(self.indexing()) };
             if let Some(early) = self.early(dir) {
                 return Ok((f(&early.live), Some(early)));
             }
@@ -586,14 +645,21 @@ impl Shared {
 
     /// (Re)start the FSEvents stream from `since`, replacing any old one.
     fn watch(&self, since: u64) {
-        self.replaying.store(true, Ordering::Relaxed);
-        self.since.store(since, Ordering::Relaxed);
-        let n = self.streams.fetch_add(1, Ordering::Relaxed) + 1;
+        let n = self.streams.load(Ordering::Relaxed).wrapping_add(1);
         // 0.5 s of latency lets fseventsd batch a burst of churn into one
         // wakeup instead of one per write (an isolated change still arrives
         // at once: the stream keeps NO_DEFER). `Pace` keeps a busy folder
         // from being listed that often anyway.
-        let new = fsevents::watch(since, self.wake.clone(), n, &self.ours);
+        let new = match fsevents::watch(since, self.wake.clone(), n, &self.root, &self.ours) {
+            Ok(new) => new,
+            Err(e) => {
+                log(format!("cannot watch for changes: {e}"));
+                return;
+            }
+        };
+        self.replaying.store(true, Ordering::Relaxed);
+        self.since.store(since, Ordering::Relaxed);
+        self.streams.store(n, Ordering::Relaxed);
         *self.stream.lock().unwrap() = Some(new);
     }
 
@@ -601,11 +667,10 @@ impl Shared {
     /// (replaying FSEvents from it) and content segment changes.
     fn follow(&self) {
         let path = self.dir.join("index.bin");
-        let saved = Index::saved_event_id(&path).unwrap_or(0);
-        let ours = self.live.read().unwrap().as_ref().map_or(0, |l| l.base.event_id);
-        if saved > ours
-            && let Some(base) = Index::load(&path)
-        {
+        // A restoration can keep the event id unchanged, and a rebase can
+        // lower it. Only restart replay when the file itself was replaced.
+        let ours = self.live.read().unwrap().as_ref().and_then(|l| l.base.file_id);
+        if let Some(base) = Index::load_if_changed(&path, ours) {
             log(format!("following the owner's save: {} entries, replaying since {}", base.n, base.event_id));
             if let Some(z) = walk::LAZY.get() {
                 z.seed(&base);
@@ -620,6 +685,33 @@ impl Shared {
             *seen = changed;
             *self.content.write().unwrap() = Content::open_shared(cdir);
         }
+    }
+}
+
+fn start_replay(s: &Shared, owner: bool, from: u64, head: u64, watch: impl FnOnce(u64)) {
+    // Seed cachedir tags before `relist_changed` so folders whose tag was
+    // removed while away stay forgotten rather than being re-seeded from base.
+    if let Some(z) = walk::LAZY.get()
+        && let Some(l) = s.live.read().unwrap().as_ref()
+    {
+        z.seed(&l.base);
+    }
+    if from > head {
+        // fseventsd re-based its journal below the saved id (the
+        // saved id then sits in the future): replaying from it
+        // delivers nothing. Treat it as lost history: relist the
+        // folders that changed since the save, and re-stamp the
+        // id so the next save is replayable again.
+        log(format!("saved event id {from} is ahead of the journal head {head}: relisting folders changed since the save"));
+        watch(head);
+        s.live.write().unwrap().as_mut().unwrap().event_id = head;
+        relist_changed(s, "event ids re-based below our save", 0);
+        if owner {
+            s.save_requested.store(true, Ordering::Relaxed);
+            let _ = s.wake.send(Vec::new());
+        }
+    } else {
+        watch(from);
     }
 }
 
@@ -639,8 +731,23 @@ fn try_upgrade(s: &Arc<Shared>) -> bool {
     }
     s.owner.store(true, Ordering::Relaxed);
     log("took over the index from a previous owner");
-    *s.content.write().unwrap() = Content::open(s.dir.join("content"));
-    rescan_unskipped(s);
+    // Load the previous owner's last save before compacting this process's
+    // older base and overlay over it. (Before `live` exists, from
+    // `wait_for_index`, the caller loads index.bin itself.)
+    if s.live.read().unwrap().is_some() {
+        s.follow();
+    }
+    let content = Content::open(s.dir.join("content"));
+    if content.segs.is_empty() {
+        s.content_ready.store(false, Ordering::Release);
+    }
+    *s.content.write().unwrap() = content;
+    // Only restore previously skipped folders when taking over an already
+    // loaded index; when upgrading inside `wait_for_index` before `full_build`,
+    // `full_build` will crawl the disk itself.
+    if s.live.read().unwrap().is_some() {
+        rescan_unskipped(s);
+    }
     start_content(s);
     true
 }
@@ -650,6 +757,7 @@ fn try_upgrade(s: &Arc<Shared>) -> bool {
 const SKIPPED: &str = "skipped";
 
 fn note_skipped(dir: &Path) {
+    walk::prune_denied();
     let denied = walk::DENIED.lock().unwrap();
     // (A folder listed early is listed again by the whole-disk crawl.)
     let mut all: Vec<&Vec<u8>> = walk::SKIP.get().into_iter().flatten().chain(denied.iter()).collect();
@@ -660,7 +768,7 @@ fn note_skipped(dir: &Path) {
         out.extend_from_slice(p);
         out.push(b'\n');
     }
-    if let Err(e) = std::fs::write(dir.join(SKIPPED), out) {
+    if let Err(e) = crate::index::write_atomic(&dir.join(SKIPPED), &[&out]) {
         log(format!("save failed: {e}"));
     }
 }
@@ -676,14 +784,14 @@ fn rescan_unskipped(shared: &Shared) {
     };
     let mut now = Vec::new();
     for path in was {
-        if walk::blocked(&path) {
+        if !under(&path, &shared.root) || walk::blocked(&path) {
             continue;
         }
         let readable = std::fs::read_dir(std::ffi::OsStr::from_bytes(&path)).map_or_else(|e| e.raw_os_error() != Some(libc::EPERM), |_| true);
         if readable {
             now.push(fsevents::Event { path, flags: MUST_SCAN_SUBDIRS, id: 0, stream: 0 });
         } else {
-            walk::DENIED.lock().unwrap().push(path);
+            walk::DENIED.lock().unwrap().insert(path);
         }
     }
     if now.is_empty() {
@@ -697,7 +805,7 @@ fn rescan_unskipped(shared: &Shared) {
 
 /// Is `path` `dir` or inside it?
 pub(crate) fn under(path: &[u8], dir: &[u8]) -> bool {
-    path.starts_with(dir) && (path.len() == dir.len() || path[dir.len()] == b'/')
+    path.starts_with(dir) && (dir == b"/" || path.len() == dir.len() || path[dir.len()] == b'/')
 }
 
 /// Threads for listing one folder a search waits on (the whole-disk crawl
@@ -714,18 +822,34 @@ fn folder_listings(dir: &[u8]) -> Vec<Listing> {
     let comps: Vec<&[u8]> = dir.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
     let (mut out, mut path) = (Vec::new(), b"/".to_vec());
     for (i, &c) in comps.iter().enumerate() {
-        let found = walk::list_one(&path).and_then(|l| l.ents.iter().copied().find(|e| &l.names[e.name_off as usize..][..e.name_len as usize] == c));
+        let Some(l) = walk::list_one(&path) else { return out };
+        let found = l.ents.iter().copied().find(|e| &l.names[e.name_off as usize..][..e.name_len as usize] == c);
         let Some(e) = found else { return out };
         path = crate::live::join(&path, c);
         let descend = e.kind & 3 == KIND_DIR && e.kind & walk::FLAG_MOUNT == 0 && !walk::blocked(&path);
         let child = if descend { i as u32 + 1 } else { NONE };
-        out.push(Listing { id: i as u32, names: c.to_vec(), ents: vec![RawEnt { name_off: 0, child, ..e }] });
+        let mut names = c.to_vec();
+        let mut ents = vec![RawEnt { name_off: 0, child, ..e }];
+        // Keep ancestor repo/ignore markers so early content indexing sees
+        // the same git repo root and ignore rules as the full index.
+        for s in &l.ents {
+            let nm = &l.names[s.name_off as usize..][..s.name_len as usize];
+            if nm != c && matches!(nm, b".git" | b".gitignore" | b".ignore") {
+                ents.push(RawEnt { name_off: names.len() as u32, child: NONE, ..*s });
+                names.extend_from_slice(nm);
+            }
+        }
+        out.push(Listing { id: i as u32, names, ents });
         if !descend {
             return out;
         }
     }
-    let k = comps.len() as u32;
-    for mut l in walk::scan(dir, EARLY_THREADS) {
+    append_scan(out, walk::scan(dir, EARLY_THREADS))
+}
+
+fn append_scan(mut out: Vec<Listing>, scan: Vec<Listing>) -> Vec<Listing> {
+    let k = out.len() as u32;
+    for mut l in scan {
         l.id += k;
         for e in l.ents.iter_mut().filter(|e| e.child != NONE) {
             e.child += k;
@@ -733,6 +857,19 @@ fn folder_listings(dir: &[u8]) -> Vec<Listing> {
         out.push(l);
     }
     out
+}
+
+/// A one-child listing per parent makes paths absolute without ever
+/// opening those parents or indexing the siblings of the selected folder.
+fn ancestors(root: &[u8]) -> Vec<Listing> {
+    root.split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .enumerate()
+        .map(|(i, name)| {
+            let e = RawEnt { name_off: 0, name_len: name.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, child: i as u32 + 1 };
+            Listing { id: i as u32, names: name.to_vec(), ents: vec![e] }
+        })
+        .collect()
 }
 
 /// The index the owner saves, or None once we took over from an owner that
@@ -783,16 +920,18 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
     // the user's way (lower CPU priority and IO tier).
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
     let pool = content_pool(4, libc::qos_class_t::QOS_CLASS_UTILITY);
+    // Lazily created once for the initial build and dropped when steady-state begins.
+    let mut fast: Option<rayon::ThreadPool> = None;
     let home = shared.home.as_bytes().to_vec();
     // First run, while the whole disk is listed: index the folders searches
-    // ask about from their early indexes. (A request that comes as the
-    // whole index lands is dropped: the sync of all of home covers it.)
+    // ask about from their early indexes (any request still queued when the
+    // whole index lands is handled after the initial sync of all of home).
     while shared.live.read().unwrap().is_none() {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok((_, dirs)) => {
                 for dir in dirs {
                     let Some(e) = shared.early.lock().unwrap().iter().find(|e| e.dir == dir).cloned() else { continue };
-                    sync_wants(shared, &pool, content::wants(&e.live, &home, &[], std::slice::from_ref(&dir)));
+                    sync_wants(shared, &pool, Some(&mut fast), content::wants(&e.live, &home, &[], std::slice::from_ref(&dir)));
                     shared.content_early.lock().unwrap().push(dir);
                 }
             }
@@ -802,25 +941,38 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
     }
     // Reconcile all of home once, right away (cheap when nothing changed),
     // then follow along with the name index's changes.
-    sync(shared, &pool, &home, &[], std::slice::from_ref(&home));
+    sync(shared, &pool, Some(&mut fast), &home, &[], std::slice::from_ref(&home));
     shared.content_ready.store(true, Ordering::Release);
+    drop(fast);
     // Per-folder debounce: a folder is processed 2s after its last change,
     // or 5 min after its first pending one if it never goes quiet. A file you
     // save lands in ~2s; files apps rewrite every second (state, logs) cost
     // one reindex per 5 min instead of one per event batch.
     let mut pending: HashMap<(Vec<u8>, bool), (Instant, Instant)> = HashMap::new();
     loop {
-        let wait = if pending.is_empty() { Duration::from_secs(3600) } else { Duration::from_millis(250) };
+        let wait = if pending.is_empty() {
+            Duration::from_secs(3600)
+        } else {
+            let now = Instant::now();
+            pending
+                .values()
+                .map(|&(first, last)| {
+                    CONTENT_QUIET
+                        .saturating_sub(now.saturating_duration_since(last))
+                        .min(CONTENT_MAX_WAIT.saturating_sub(now.saturating_duration_since(first)))
+                })
+                .min()
+                .unwrap_or(Duration::ZERO)
+        };
         match rx.recv_timeout(wait) {
             Ok(first) => {
                 let now = Instant::now();
                 let mut changed = Vec::new();
                 for (d, t) in std::iter::once(first).chain(rx.try_iter()) {
-                    for key in d.into_iter().map(|p| (p, false)).chain(t.into_iter().map(|p| (p, true))) {
+                    for (dir, recursive) in d.into_iter().map(|p| (p, false)).chain(t.into_iter().map(|p| (p, true))) {
+                        let key = content::sync_target(dir, recursive, &home);
                         // Most of the disk's churn (Library, caches) is outside the indexed area.
-                        if content::in_scope(&key.0, &home)
-                            || (key.1 && home.starts_with(&key.0) && (key.0.ends_with(b"/") || home[key.0.len()..].starts_with(b"/")))
-                        {
+                        if content::in_scope(&key.0, &home) {
                             pending.entry(key.clone()).and_modify(|e| e.1 = now).or_insert((now, now));
                             changed.push(key);
                         }
@@ -850,24 +1002,36 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
             pending.remove(k);
             if k.1 { trees.push(k.0.clone()) } else { dirs.push(k.0.clone()) }
         }
-        sync(shared, &pool, &home, &dirs, &trees);
+        sync(shared, &pool, None, &home, &dirs, &trees);
         shared.dirty.clear(&ripe);
     }
 }
 
 /// Bring the content index in line with the name index for these folders
 /// (direct children) and trees.
-fn sync(shared: &Shared, pool: &rayon::ThreadPool, home: &[u8], dirs: &[Vec<u8>], trees: &[Vec<u8>]) {
+fn sync(
+    shared: &Shared,
+    pool: &rayon::ThreadPool,
+    fast_pool: Option<&mut Option<rayon::ThreadPool>>,
+    home: &[u8],
+    dirs: &[Vec<u8>],
+    trees: &[Vec<u8>],
+) {
     let wants = {
         let g = shared.live.read().unwrap();
         let Some(live) = g.as_ref() else { return };
         content::wants(live, home, dirs, trees)
     };
-    sync_wants(shared, pool, wants);
+    sync_wants(shared, pool, fast_pool, wants);
 }
 
 /// `sync`, given what the name index wants.
-fn sync_wants(shared: &Shared, pool: &rayon::ThreadPool, wants: Vec<(Vec<u8>, bool, content::Docs)>) {
+fn sync_wants(
+    shared: &Shared,
+    pool: &rayon::ThreadPool,
+    fast_pool: Option<&mut Option<rayon::ThreadPool>>,
+    wants: Vec<(Vec<u8>, bool, content::Docs)>,
+) {
     let t = Instant::now();
     // (A folder built early leaves segments behind; the build is still the first.)
     let first = !shared.content_ready.load(Ordering::Acquire);
@@ -884,13 +1048,12 @@ fn sync_wants(shared: &Shared, pool: &rayon::ThreadPool, wants: Vec<(Vec<u8>, bo
     // speed-content's open-ahead build): 99-155 s on the 4 utility threads;
     // 8 threads 17.2-17.5 s (61 s system CPU), 12 threads 22.0-24.3 s, 16
     // threads 27.2-30.1 s (250-300 s system CPU).
-    let fast;
-    let pool = if first {
-        let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(8);
-        fast = content_pool(threads, libc::qos_class_t::QOS_CLASS_USER_INITIATED);
-        &fast
-    } else {
-        pool
+    let pool = match fast_pool {
+        Some(slot) if first => slot.get_or_insert_with(|| {
+            let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(8);
+            content_pool(threads, libc::qos_class_t::QOS_CLASS_USER_INITIATED)
+        }),
+        _ => pool,
     };
     build_batches(shared, pool, &todo);
     drop(todo);
@@ -933,22 +1096,37 @@ fn build_batches(shared: &Shared, pool: &rayon::ThreadPool, todo: &content::Docs
     }
 }
 
+/// Save `idx` and record the folders it could not list. A failed save leaves
+/// `skipped` alone: that file describes the index on disk, and the next
+/// start trusts it.
+fn saved_index(idx: Index, dir: &Path) -> Index {
+    let path = dir.join("index.bin");
+    match idx.save(&path) {
+        Ok(()) => {
+            note_skipped(dir);
+            // Re-map from the file so the index is clean, evictable page
+            // cache rather than anonymous memory.
+            Index::load(&path).unwrap_or(idx)
+        }
+        Err(e) => {
+            log(format!("save failed: {e}"));
+            idx
+        }
+    }
+}
+
 fn full_build(shared: &Shared, event_id: u64) -> Index {
     let t = Instant::now();
     let started = crate::query::now_secs();
-    let ls = walk::scan_disk(SCAN_THREADS);
-    let idx = Index::build(ls, event_id, started, shared.home.as_bytes());
-    let path = shared.dir.join("index.bin");
-    let saved = idx.save(&path);
-    if let Err(e) = &saved {
-        log(format!("save failed: {e}"));
-    }
-    note_skipped(&shared.dir);
+    let ls = if shared.root == b"/" {
+        walk::scan_disk(SCAN_THREADS)
+    } else {
+        append_scan(ancestors(&shared.root), walk::scan(&shared.root, SCAN_THREADS))
+    };
+    let idx = saved_index(Index::build(ls, event_id, started, shared.home.as_bytes()), &shared.dir);
     log(format!("indexed {} entries in {:.2?}", idx.n, t.elapsed()));
     release_memory();
-    // Re-map from the file so the index is clean, evictable page cache
-    // rather than anonymous memory. (After a failed save the file is older.)
-    if saved.is_ok() { Index::load(&path).unwrap_or(idx) } else { idx }
+    idx
 }
 
 unsafe extern "C" {
@@ -968,15 +1146,7 @@ fn compact(shared: &Shared) {
         let live = g.as_ref().unwrap();
         (live.to_listings(), live.event_id, live.synced_at)
     };
-    let idx = Index::build(ls, eid, synced, shared.home.as_bytes());
-    let path = shared.dir.join("index.bin");
-    let saved = idx.save(&path);
-    if let Err(e) = &saved {
-        log(format!("save failed: {e}"));
-    }
-    note_skipped(&shared.dir);
-    // (After a failed save the file is older: keep the one just built.)
-    let idx = if saved.is_ok() { Index::load(&path).unwrap_or(idx) } else { idx };
+    let idx = saved_index(Index::build(ls, eid, synced, shared.home.as_bytes()), &shared.dir);
     let n = idx.n;
     *shared.live.write().unwrap() = Some(Live::new(idx));
     // Rare enough to afford the lstats: forget cache dirs whose tag is gone.
@@ -1002,6 +1172,10 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32) {
         (from, live.changed_dirs(from))
     };
     dirs.extend(shared.content.read().unwrap().changed_dirs(from));
+    // Relisting a synthetic parent would pull in all its other children.
+    if shared.root != b"/" {
+        dirs.retain(|d| under(d, &shared.root));
+    }
     dirs.sort();
     dirs.dedup();
     let stat_time = t.elapsed();
@@ -1018,10 +1192,13 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32) {
         std::mem::take(&mut live.trees)
     };
     let n = dirs.len();
-    let _ = shared.content_tx.send((dirs, trees));
-    shared.on_change.read().unwrap().iter().for_each(|f| f(&[(&b"/"[..], true)]));
+    if shared.owner() {
+        let _ = shared.content_tx.send((dirs, trees));
+    }
+    shared.on_change.read().unwrap().iter().for_each(|f| f(&[(&shared.root, true)]));
     log(format!(
-        "FSEvents lost track of / ({why}, flags {flags:#x}): relisted {n} folders changed since {from} in {:.2?} ({stat_time:.2?} checking)",
+        "FSEvents lost track of {} ({why}, flags {flags:#x}): relisted {n} folders changed since {from} in {:.2?} ({stat_time:.2?} checking)",
+        String::from_utf8_lossy(&shared.root),
         t.elapsed()
     ));
 }
@@ -1055,8 +1232,10 @@ impl Pace {
     /// Hold back the folders of `dirs` that ran too far ahead; add the held
     /// ones now free.
     fn sort(&mut self, dirs: &mut HashMap<Vec<u8>, (bool, u64)>, now: Instant) {
-        // (A restoration's id 0 is never held: its record goes with the save it asks for.)
-        let early: Vec<Vec<u8>> = dirs.iter().filter(|&(d, &(_, id))| id != 0 && !self.free(d, now)).map(|(d, _)| d.clone()).collect();
+        // (A restoration's id 0 and root rebuilds are never held: their
+        // record/recovery cannot wait on pace.)
+        let early: Vec<Vec<u8>> =
+            dirs.iter().filter(|&(d, &(rec, id))| id != 0 && !(rec && d == b"/") && !self.free(d, now)).map(|(d, _)| d.clone()).collect();
         for d in early {
             let (r, id) = dirs.remove(&d).unwrap();
             let h = self.held.entry(d).or_insert((r, id));
@@ -1179,8 +1358,58 @@ impl Lazy {
     }
 }
 
+/// Give an incomplete listing one delayed retry. Further failures wait
+/// for a real event, so a denied folder cannot keep the updater busy.
+#[derive(Default)]
+struct Retries(HashMap<Vec<u8>, (bool, Instant)>);
+
+impl Retries {
+    // Journal recovery can relist folders before the loop starts or after a stream gap.
+    fn after_relist(&mut self, shared: &Shared) {
+        let mut g = shared.live.write().unwrap();
+        self.schedule(g.as_mut().unwrap(), &HashSet::new(), Instant::now());
+    }
+
+    fn schedule(&mut self, live: &mut Live, retried: &HashSet<Vec<u8>>, now: Instant) {
+        for (path, recursive) in live.stale.drain(..) {
+            if !retried.contains(&path) {
+                self.0.entry(path).or_insert((false, now + Duration::from_secs(5))).0 |= recursive;
+            }
+        }
+    }
+
+    fn due(&mut self, dirs: &mut HashMap<Vec<u8>, (bool, u64)>, now: Instant) -> HashSet<Vec<u8>> {
+        let mut retried = HashSet::new();
+        self.0.retain(|path, &mut (recursive, at)| {
+            if let Some((r, _)) = dirs.get_mut(path) {
+                *r |= recursive;
+            } else if at <= now {
+                dirs.insert(path.clone(), (recursive, 0));
+                retried.insert(path.clone());
+            } else {
+                return true;
+            }
+            false
+        });
+        retried
+    }
+}
+
+/// Lost history is reported at the watched root. Dropped events can also
+/// be reported at an ancestor, where an ordinary change is unrelated.
+fn lost_track(e: &fsevents::Event, root: &[u8]) -> bool {
+    if e.flags & MUST_SCAN_SUBDIRS == 0 {
+        return false;
+    }
+    let at = crate::live::normalize(&e.path);
+    at == root || (e.flags & (USER_DROPPED | KERNEL_DROPPED) != 0 && under(root, &at))
+}
+
 fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
-    let mut last_save = Instant::now();
+    apply_loop_from(shared, rx, Instant::now(), Instant::now());
+}
+
+fn apply_loop_from(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>, mut last_events: Instant, mut last_save: Instant) {
     let mut last_follow = Instant::now();
     let ours = shared.ours.as_slice();
     // Events fseventsd dropped before we read them: (replay from, last drop).
@@ -1192,14 +1421,14 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
     let mut last_relist: Option<Instant> = None;
     // The last batch's pending count and base size, for the wait below.
     let (mut pending, mut n_base) = (0usize, 0usize);
-    // When the apply loop last received a non-empty event batch.
-    let mut last_events = Instant::now();
     // The highest event id ever seen: the watermark may rise to it once
     // nothing is pending, even on wakes that applied nothing new.
     let mut seen_max = 0u64;
     // The stream the events above came from.
     let mut stream = shared.streams.load(Ordering::Relaxed);
     let mut pace = Pace::default();
+    let mut retries = Retries::default();
+    retries.after_relist(shared);
     // Churn folders' pending changes, batched by lazy unit.
     let mut lazy = Lazy::default();
     loop {
@@ -1219,6 +1448,9 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         if let Some(w) = lazy.wait(Instant::now()) {
             wait = wait.min(w);
         }
+        if let Some(next) = retries.0.values().map(|&(_, t)| t).min() {
+            wait = wait.min(next.saturating_duration_since(Instant::now()));
+        }
         let mut events = match rx.recv_timeout(wait) {
             Ok(b) => b,
             Err(RecvTimeoutError::Timeout) => Vec::new(),
@@ -1227,35 +1459,45 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         events.extend(rx.try_iter().flatten());
         // A stream replaced from outside (a follower reloading its owner's
         // save) replays from its own start into a snapshot that holds none
-        // of what was seen before: seen_max and a gap restart from there.
+        // of what was seen before: seen_max and any old-stream gap restart
+        // from there (unless a deferred relist is still waiting out cooldown).
         let current = shared.streams.load(Ordering::Relaxed);
         if current != stream {
             let since = shared.since.load(Ordering::Relaxed);
-            (stream, seen_max, gap) = (current, since, gap.map(|(_, at)| (since, at)));
+            (stream, seen_max) = (current, since);
+            if relist_due.is_some() {
+                gap = gap.map(|(_, at)| (since, at));
+            } else {
+                (gap, replays) = (None, 0);
+            }
         }
         // The owner wrote the index files: a follower picks that up now
         // rather than at its next periodic check.
         let owner_wrote = events.iter().any(|e| under(&e.path, ours));
-        let (mut rebuild, mut root_flags, had_events) = (false, 0, !events.is_empty());
-        if had_events {
-            last_events = Instant::now();
-        }
+        let (mut rebuild, mut root_flags, had_events, mut had_prompt) = (false, 0, !events.is_empty(), false);
         let mut dirs: HashMap<Vec<u8>, (bool, u64)> = HashMap::new();
         if had_events {
             let (evt, wall) = (Instant::now(), crate::query::now_secs());
             let (mut last_good, synced) = shared.live.read().unwrap().as_ref().map_or((0, 0), |l| (l.event_id, l.synced_at));
             for e in events {
-                if e.path == b"/" && e.flags & MUST_SCAN_SUBDIRS != 0 {
+                let lost = lost_track(&e, &shared.root);
+                // Events under a separate data directory wake the follower
+                // above. Those folders do not belong in its search index.
+                if shared.root != b"/" && !lost && e.flags & HISTORY_DONE == 0 && !under(&e.path, &shared.root) {
+                    continue;
+                }
+                if lost {
+                    // A replaced stream's drop is covered by the stream that replaced it.
+                    if e.stream != current {
+                        continue;
+                    }
                     // fseventsd still logged what it dropped for us (a kernel
                     // drop never reached it): replay from the last event we
                     // did get, once the drops stop; a drop during a replay
-                    // starts that replay over. A replaced stream's drop is
-                    // covered by the stream that replaced it.
+                    // starts that replay over.
                     if e.flags & (USER_DROPPED | KERNEL_DROPPED) == USER_DROPPED {
-                        if e.stream == current {
-                            let from = if shared.replaying.load(Ordering::Relaxed) { shared.since.load(Ordering::Relaxed) } else { last_good };
-                            gap = Some((gap.map_or(from, |(g, _)| g.min(from)), Instant::now()));
-                        }
+                        let from = if shared.replaying.load(Ordering::Relaxed) { shared.since.load(Ordering::Relaxed) } else { last_good };
+                        gap = Some((gap.map_or(from, |(g, _)| g.min(from)), Instant::now()));
                         continue;
                     }
                     root_flags |= e.flags;
@@ -1282,12 +1524,19 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                     }
                     continue;
                 }
+                if lost && shared.root != b"/" {
+                    rebuild = true;
+                    continue;
+                }
                 let d = crate::live::normalize(&e.path);
                 // A lazy folder's changes batch under its unit instead of
                 // listing now; Pace is for prompt paths only. (Not a
                 // restoration's id 0: its record goes with the save it asks for.)
                 if e.id != 0
                     && let Some(u) = walk::LAZY.get().and_then(|l| l.unit(&d))
+                    // A collapsed unit under /private/tmp can otherwise
+                    // request a recursive scan above the selected root.
+                    && u >= shared.root.len()
                 {
                     let unit = d[..u].to_vec();
                     // A replayed event happened any time since the save: it
@@ -1296,12 +1545,17 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                     lazy.add(&unit, d, e.flags & MUST_SCAN_SUBDIRS != 0, e.id, evt, wall);
                     continue;
                 }
+                had_prompt = true;
                 let d = dirs.entry(d).or_insert((false, e.id));
                 *d = (d.0 | (e.flags & MUST_SCAN_SUBDIRS != 0), d.1.min(e.id));
             }
         }
+        if had_prompt {
+            last_events = Instant::now();
+        }
         let now = Instant::now();
         pace.sort(&mut dirs, now);
+        let retried = retries.due(&mut dirs, now);
         let had_dirs = !dirs.is_empty();
         if had_dirs {
             // The folders listed now (a held one is told when it is due).
@@ -1338,17 +1592,21 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                 // with folders held back or lazy changes pending, only up
                 // to their first event.
                 live.event_id = advance(live.event_id, seen_max, pace.floor().min(lazy.floor()), gap.map(|(from, _)| from));
+                retries.schedule(live, &retried, Instant::now());
                 trees.append(&mut live.trees);
             }
-            let (rec, flat): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|(_, (r, _))| *r);
-            trees.extend(rec.into_iter().map(|(p, _)| p));
-            let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
+            if shared.owner() {
+                let (rec, flat): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|(_, (r, _))| *r);
+                trees.extend(rec.into_iter().map(|(p, _)| p));
+                let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
+            }
         }
         // A lazy unit flushes once quiet (or once too old): its folders go
         // through the same fetch-under-read-lock, apply-under-write-lock
         // path prompt ones do — minus Pace.
         let due = lazy.due(now);
-        if !due.is_empty() {
+        let had_due = !due.is_empty();
+        if had_due {
             let hooks = shared.on_change.read().unwrap();
             if !hooks.is_empty() {
                 let changed: Vec<(&[u8], bool)> = due.iter().map(|(p, r)| (p.as_slice(), *r)).collect();
@@ -1370,11 +1628,14 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                     }
                 }
                 live.event_id = advance(live.event_id, seen_max, pace.floor().min(lazy.floor()), gap.map(|(from, _)| from));
+                retries.schedule(live, &retried, Instant::now());
                 trees.append(&mut live.trees);
             }
-            let (rec, flat): (Vec<_>, Vec<_>) = due.into_iter().partition(|(_, r)| *r);
-            trees.extend(rec.into_iter().map(|(p, _)| p));
-            let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
+            if shared.owner() {
+                let (rec, flat): (Vec<_>, Vec<_>) = due.into_iter().partition(|(_, r)| *r);
+                trees.extend(rec.into_iter().map(|(p, _)| p));
+                let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
+            }
         } else if !had_dirs {
             // A wake that applied nothing — the floor may still have
             // risen: the watermark catches up to what arrived.
@@ -1383,7 +1644,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
             live.event_id = advance(live.event_id, seen_max, pace.floor().min(lazy.floor()), gap.map(|(from, _)| from));
         }
         let replay = gap.filter(|(_, at)| at.elapsed() >= replay_delay(replays)).map(|(from, _)| from);
-        if rebuild || (replay.is_some() && replays >= 3) && relist_due.is_none() {
+        if (rebuild || (replay.is_some() && replays >= 3)) && relist_due.is_none() {
             let why = match root_flags {
                 f if f & KERNEL_DROPPED != 0 => "kernel dropped events",
                 0 => "events dropped again while replaying",
@@ -1397,16 +1658,18 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         if let Some((why, flags)) = relist_due {
             if relist_in(last_relist, Instant::now()).is_none() {
                 relist_changed(shared, why, flags);
+                retries.after_relist(shared);
                 (gap, replays, relist_due, last_relist) = (None, 0, None, Some(Instant::now()));
             }
         } else if let Some(from) = replay {
             log(format!("FSEvents dropped events before we read them: replaying from {from}"));
             shared.watch(from);
+            stream = shared.streams.load(Ordering::Relaxed);
             // Ids past `from` arrive again from the replay: the watermark
             // mustn't run ahead of them on what was seen before the drop.
             seen_max = from;
             (gap, replays) = (None, replays + 1);
-        } else if had_events && gap.is_none() && pace.held.is_empty() && !shared.replaying.load(Ordering::Relaxed) {
+        } else if (had_events || had_dirs || had_due) && gap.is_none() && pace.held.is_empty() && !shared.replaying.load(Ordering::Relaxed) {
             // Everything up to this batch is applied (a change's event can
             // trail it by the stream latency; relisting keeps a margin) —
             // except pending lazy changes, so cap at the oldest one's
@@ -1436,12 +1699,13 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         {
             let g = shared.live.read().unwrap();
             let live = g.as_ref().unwrap();
-            (pending, n_base) = (live.over.len() + live.dead_count, live.base.n);
+            (pending, n_base) = (live.pending(), live.base.n);
             stale = live.event_id != live.base.event_id;
         };
         let asked = shared.save_requested.swap(false, Ordering::Relaxed);
         if should_compact(pending, n_base, last_events.elapsed(), stale.then(|| last_save.elapsed()), asked) {
             compact(shared);
+            pending = 0;
             last_save = Instant::now();
         }
     }
@@ -1461,14 +1725,14 @@ fn compact_soft(n_base: usize) -> usize {
 
 /// Whether to fold the overlay into the base now: always when asked; past
 /// the hard bound even mid-churn; past the soft one once the disk has been
-/// quiet for COMPACT_QUIET; or with unsaved changes twice a day, again once
-/// quiet. (`stale_for`: how long the last save is, when changes are
-/// unsaved.)
+/// quiet for COMPACT_QUIET; or with unsaved changes twice a day once quiet
+/// (and once a day even without quiet). (`stale_for`: how long the last
+/// save is, when changes are unsaved.)
 fn should_compact(pending: usize, n_base: usize, quiet_for: Duration, stale_for: Option<Duration>, asked: bool) -> bool {
     asked
         || pending > COMPACT_HARD
         || (pending > compact_soft(n_base) && quiet_for >= COMPACT_QUIET)
-        || (stale_for.is_some_and(|s| s >= COMPACT_EVERY) && quiet_for >= COMPACT_QUIET)
+        || stale_for.is_some_and(|s| s >= 2 * COMPACT_EVERY || (s >= COMPACT_EVERY && quiet_for >= COMPACT_QUIET))
 }
 
 /// How long a replay after `replays` failed ones waits for quiet first,
@@ -1506,6 +1770,53 @@ mod tests {
         let e = Engine::start(Options { dir: d.clone(), home: home.into(), skip }).unwrap();
         let _ = std::fs::remove_dir_all(&d);
         e
+    }
+
+    /// `skipped` forgets refused folders that are gone or no longer
+    /// folders. One that merely reads now stays: the next start rescans it.
+    #[test]
+    fn skipped_forgets_gone_folders() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-skipped-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("open")).unwrap();
+        std::fs::write(d.join("file"), b"x").unwrap();
+        let path = |n: &str| d.join(n).as_os_str().as_bytes().to_vec();
+        let (open, gone, file, child) = (path("open"), path("gone"), path("file"), path("file/child"));
+        walk::DENIED.lock().unwrap().extend([open.clone(), gone.clone(), file.clone(), child.clone()]);
+        note_skipped(&d);
+        let saved = std::fs::read(d.join(SKIPPED)).unwrap();
+        let lines: Vec<&[u8]> = saved.split(|&b| b == b'\n').collect();
+        let kept = {
+            let mut denied = walk::DENIED.lock().unwrap();
+            let kept = [&open, &gone, &file, &child].map(|p| denied.contains(p));
+            denied.retain(|p| !p.starts_with(d.as_os_str().as_bytes()));
+            kept
+        };
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(kept, [true, false, false, false]);
+        assert!(lines.contains(&open.as_slice()));
+        assert!(!lines.contains(&gone.as_slice()) && !lines.contains(&file.as_slice()) && !lines.contains(&child.as_slice()));
+    }
+
+    /// `skipped` is replaced whole: a write that fails midway leaves the
+    /// old list, not a truncated one.
+    #[test]
+    fn skipped_is_replaced_whole() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-skipped-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // The temp file can't be created: a folder holds its name.
+        std::fs::create_dir_all(d.join("skipped.tmp")).unwrap();
+        std::fs::write(d.join(SKIPPED), b"/old\n").unwrap();
+        note_skipped(&d);
+        let failed = std::fs::read(d.join(SKIPPED)).unwrap();
+        std::fs::remove_dir(d.join("skipped.tmp")).unwrap();
+        note_skipped(&d);
+        let written = std::fs::read(d.join(SKIPPED)).unwrap();
+        let tmp_left = d.join("skipped.tmp").exists();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(failed, b"/old\n");
+        assert_ne!(written, b"/old\n");
+        assert!(!tmp_left);
     }
 
     /// Home written with a trailing slash is home: content scope and the
@@ -1569,6 +1880,24 @@ mod tests {
         // A smaller base still tolerates a smaller overlay: 1M entries, 125k.
         assert!(!should_compact(125_000, 1_000_000, COMPACT_QUIET, None, false));
         assert!(should_compact(125_001, 1_000_000, COMPACT_QUIET, None, false));
+    }
+
+    /// `skipped` is rewritten only after the index file is replaced.
+    #[test]
+    fn skipped_only_after_a_successful_save() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-skipped-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let _ = saved_index(Index::build(vec![Listing::default()], 1, 0, b"/h"), &d);
+        assert!(d.join(SKIPPED).is_file());
+        std::fs::remove_file(d.join(SKIPPED)).unwrap();
+        // The save fails: a folder holds index.bin's name.
+        std::fs::remove_file(d.join("index.bin")).unwrap();
+        std::fs::create_dir(d.join("index.bin")).unwrap();
+        let _ = saved_index(Index::build(vec![Listing::default()], 1, 0, b"/h"), &d);
+        let wrote = d.join(SKIPPED).exists();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(!wrote, "a failed save rewrote skipped");
     }
 
     /// Replay backoff doubles and caps; a relist inside its cooldown tells
@@ -1645,6 +1974,7 @@ mod tests {
             loading: (Mutex::new(false), Condvar::new()),
             content: RwLock::new(Content::open_shared(d.join("content"))),
             home: "/h".into(),
+            root: b"/".to_vec(),
             dir: d.to_path_buf(),
             wake: tx,
             save_requested: AtomicBool::new(false),
@@ -1715,14 +2045,81 @@ mod tests {
     /// The folders above `path`, as listings of an index that holds nothing
     /// else.
     fn above(path: &Path) -> Vec<Listing> {
-        let comps: Vec<&[u8]> = path.as_os_str().as_bytes().split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
-        let dir = |i: usize, c: &[u8]| {
-            let e = RawEnt { name_off: 0, name_len: c.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, child: i as u32 + 1 };
-            Listing { id: i as u32, names: c.to_vec(), ents: vec![e] }
-        };
-        let mut ls: Vec<Listing> = comps.iter().enumerate().map(|(i, c)| dir(i, c)).collect();
-        ls.push(Listing { id: comps.len() as u32, ..Default::default() });
+        let mut ls = ancestors(path.as_os_str().as_bytes());
+        ls.push(Listing { id: ls.len() as u32, ..Default::default() });
         ls
+    }
+
+    #[test]
+    fn scoped_root_must_resolve_to_a_directory_and_keeps_its_own_cache() {
+        let d = std::env::temp_dir().join(format!("fsearch-scope-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("one")).unwrap();
+        std::fs::create_dir_all(d.join("two")).unwrap();
+        std::fs::write(d.join("file"), b"x").unwrap();
+        let root = |name: &str| resolve_root(Some(d.join(name).into_os_string()));
+        let a = root("one/").unwrap();
+        assert_eq!(a, root("two/../one").unwrap());
+        assert_eq!(resolve_root(None).unwrap(), b"/");
+        assert!(resolve_root(Some("".into())).is_err());
+        assert!(root("missing").unwrap_err().contains("FSEARCH_ROOT"));
+        assert!(root("file").unwrap_err().contains("FSEARCH_ROOT"));
+        assert_eq!(scoped_dir(&d, b"/"), d);
+        assert_ne!(scoped_dir(&d, &a), d);
+        assert_ne!(scoped_dir(&d, &a), scoped_dir(&d, &root("two").unwrap()));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn scoped_drops_cover_the_root_but_ignore_ordinary_changes_above_it() {
+        let root = b"/tmp/fixture";
+        let lost = |path: &[u8], flags| lost_track(&fsevents::Event { path: path.to_vec(), flags, id: 4, stream: 1 }, root);
+        assert!(lost(b"/tmp/fixture/", MUST_SCAN_SUBDIRS));
+        assert!(lost(b"/", MUST_SCAN_SUBDIRS | KERNEL_DROPPED));
+        assert!(lost(b"/tmp", MUST_SCAN_SUBDIRS | USER_DROPPED));
+        assert!(!lost(b"/tmp", MUST_SCAN_SUBDIRS));
+        assert!(!lost(b"/tmp/fix", MUST_SCAN_SUBDIRS | KERNEL_DROPPED));
+        assert!(!lost(b"/tmp/fixture/child", MUST_SCAN_SUBDIRS));
+        assert!(!lost(root, HISTORY_DONE));
+    }
+
+    #[test]
+    fn scoped_first_scan_and_recovery_never_list_a_sibling() {
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-scope-recovery-{}", std::process::id()));
+        let (root, data) = (home.join("root"), home.join("data"));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let inside = root.join("sub/probe-inside.txt");
+        let outside = home.join("probe-outside.txt");
+        std::fs::write(&inside, b"hello").unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+        let (mut shared, rx) = owner(&data, Index::build(above(&root), 0, 0, b"/h"));
+        let s = Arc::get_mut(&mut shared).unwrap();
+        s.root = root.as_os_str().as_bytes().to_vec();
+        s.home = home.to_str().unwrap().into();
+        *s.live.write().unwrap() = None;
+        let engine = Engine { s: shared.clone() };
+        assert!(engine.in_root(inside.as_os_str().as_bytes()));
+        assert!(!engine.in_root(root.join("../missing.txt").as_os_str().as_bytes()));
+        let q = Query { scope: Some(home.as_os_str().as_bytes().to_vec()), ..Query::parse("probe", engine.home()).unwrap() };
+        assert!(matches!(engine.search(&q), Err(e) if e.starts_with("indexing")));
+        assert!(shared.early.lock().unwrap().is_empty());
+        let mut idx = full_build(&shared, 10);
+        assert!(idx.lookup(inside.as_os_str().as_bytes()).is_some());
+        assert!(idx.lookup(outside.as_os_str().as_bytes()).is_none());
+        idx.synced_at = 0;
+        *shared.live.write().unwrap() = Some(Live::new(idx));
+        let new = root.join("probe-new.txt");
+        std::fs::write(&new, b"another").unwrap();
+        std::fs::write(data.join(SKIPPED), home.as_os_str().as_bytes()).unwrap();
+        rescan_unskipped(&shared);
+        assert!(rx.try_recv().is_err());
+        relist_changed(&shared, "test", KERNEL_DROPPED);
+        let hits: HashSet<_> = engine.search(&q).unwrap().into_iter().map(|h| h.path).collect();
+        assert_eq!(hits, HashSet::from([inside, new]));
+        let guard = shared.live.read().unwrap();
+        let live = guard.as_ref().unwrap();
+        assert!(!live.over.contains_key(outside.as_os_str().as_bytes()));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     /// A folder the saved index lacked is restored when access is granted:
@@ -1879,6 +2276,33 @@ mod tests {
         assert!(dirs.contains_key(b"/g".as_slice()) && pace.held.len() == 1, "a restoration is listed");
     }
 
+    #[test]
+    fn listing_failures_retry_once_and_coalesce() {
+        let now = Instant::now();
+        let mut live = Live::new(Index::build(vec![Listing::default()], 0, 0, b""));
+        let path = b"/tmp/stale".to_vec();
+        let mut retries = Retries::default();
+        let mut dirs = HashMap::new();
+        live.stale.extend([(path.clone(), false), (path.clone(), true)]);
+        retries.schedule(&mut live, &HashSet::new(), now);
+        assert!(retries.due(&mut dirs, now).is_empty());
+        assert!(dirs.is_empty());
+        let later = now + Duration::from_secs(5);
+        let retried = retries.due(&mut dirs, later);
+        assert_eq!(dirs.remove(&path), Some((true, 0)));
+        live.stale.push((path.clone(), true));
+        retries.schedule(&mut live, &retried, later);
+        assert!(retries.0.is_empty());
+
+        // A new change takes precedence and keeps its event id.
+        live.stale.push((path.clone(), true));
+        retries.schedule(&mut live, &HashSet::new(), later);
+        dirs.insert(path.clone(), (false, 42));
+        assert!(retries.due(&mut dirs, later).is_empty());
+        assert_eq!(dirs[&path], (true, 42));
+        assert!(retries.0.is_empty());
+    }
+
     /// A follower that takes over restores the folders the saved index
     /// lacked: queued events, so the save it asks for must wait until they
     /// are applied, or its record (the skipped file) goes without them.
@@ -1906,5 +2330,408 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         assert!(s.owner.load(Ordering::Relaxed));
         assert!(saved.lookup(folder.join("f.txt").as_os_str().as_bytes()).is_some(), "saved before the restoration was applied");
+    }
+
+    /// Rebase recovery (`from > head`) must schedule a save for the owner and
+    /// seed `LAZY` before `relist_changed`, so a removed `CACHEDIR.TAG` stays
+    /// forgotten rather than being re-seeded from the old base index.
+    #[test]
+    fn rebase_requests_save_and_forgets_removed_cachedir() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-rebase-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let cached = d.join("cached");
+        std::fs::create_dir_all(&cached).unwrap();
+        let mut ls = above(&cached);
+        ls.last_mut().unwrap().names = b"CACHEDIR.TAG".to_vec();
+        ls.last_mut().unwrap().ents.push(RawEnt { name_off: 0, name_len: 12, kind: walk::KIND_FILE, size: 0, mtime: 0, child: NONE });
+        let _ = walk::LAZY.set(walk::LazyDirs::build(b"/h", false));
+        let synced = crate::query::now_secs() + SYNC_MARGIN - 10;
+        let (s, _rx) = owner(&d, Index::build(ls, 500, synced, b"/h"));
+        let mut watched = None;
+        start_replay(&s, true, 500, 100, |id| watched = Some(id));
+        let cached_bytes = cached.as_os_str().as_bytes().to_vec();
+        let still_cached = walk::LAZY.get().unwrap().cachedir.read().unwrap().contains(&cached_bytes);
+        walk::LAZY.get().unwrap().cachedir.write().unwrap().remove(&cached_bytes);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(watched, Some(100));
+        assert_eq!(s.live.read().unwrap().as_ref().unwrap().event_id, 100);
+        assert!(s.save_requested.load(Ordering::Relaxed), "owner rebase recovery must schedule a save");
+        assert!(!still_cached, "removed CACHEDIR.TAG was re-seeded after relist_changed");
+    }
+
+    /// A follower whose pre-rebase index holds a higher `event_id` than the
+    /// owner's post-rebase save must still reload the new snapshot.
+    #[test]
+    fn follower_reloads_after_downward_rebase() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-follow-rebase-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let rebased_id = fsevents::current_id();
+        let pre_rebase_id = rebased_id + 1000;
+        let (s, _rx) = owner(&d, Index::build(above(&d), pre_rebase_id, 0, b"/h"));
+        s.owner.store(false, Ordering::Relaxed);
+        Index::build(above(&d), rebased_id, 0, b"/h").save(&d.join("index.bin")).unwrap();
+        s.follow();
+        let loaded_id = s.live.read().unwrap().as_ref().unwrap().base.event_id;
+        *s.stream.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(loaded_id, rebased_id, "follower failed to reload owner save after downward rebase");
+    }
+
+    /// A follower does not own the content index and must not buffer resync
+    /// tuples into `content_tx` (whose receiver is never started).
+    #[test]
+    fn follower_does_not_queue_content_resyncs() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-follower-content-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (s, rx) = owner(&d, Index::build(above(&d), 100, u32::MAX, b"/h"));
+        // Hold a second lock on daemon.lock so `try_upgrade` cannot flip owner.
+        let held = std::fs::File::open(d.join("daemon.lock")).unwrap();
+        assert!(try_lock(&held));
+        s.owner.store(false, Ordering::Relaxed);
+        let crx = s.content_rx.lock().unwrap().take().unwrap();
+
+        relist_changed(&s, "test", 0);
+        let (seen, loop_has_it) = std::sync::mpsc::channel();
+        s.on_change.write().unwrap().push(Box::new(move |_| {
+            let _ = seen.send(());
+        }));
+        let looping = s.clone();
+        std::thread::spawn(move || apply_loop(&looping, rx));
+        let event = |path: &[u8], id| fsevents::Event { path: path.to_vec(), flags: 0, id, stream: 0 };
+        s.wake.send(vec![event(b"/nonexistent-fsearch-fc/a", 101)]).unwrap();
+        loop_has_it.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Send a second batch so the first iteration's post-apply `content_tx`
+        // send (if any) has definitely completed.
+        s.wake.send(vec![event(b"/nonexistent-fsearch-fc/b", 102)]).unwrap();
+        loop_has_it.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let queued = crx.try_recv();
+        drop(held);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(queued.is_err(), "follower buffered resync into content_tx: {queued:?}");
+    }
+
+    /// `folder_listings` on a subfolder inside a git repo includes ancestor
+    /// `.git` and `.gitignore` entries so early content indexing honors them.
+    #[test]
+    fn folder_listings_keeps_ancestor_git_and_ignore() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-early-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("repo/.git")).unwrap();
+        std::fs::write(d.join("repo/.gitignore"), "ignored.rs\n").unwrap();
+        std::fs::create_dir_all(d.join("repo/src")).unwrap();
+        std::fs::write(d.join("repo/src/kept.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(d.join("repo/src/ignored.rs"), "fn skip() {}\n").unwrap();
+        let src = d.join("repo/src");
+        let ls = folder_listings(src.as_os_str().as_bytes());
+        let live = Live::new(Index::build(ls, 0, 0, d.as_os_str().as_bytes()));
+        let docs = content::wanted(&live, d.as_os_str().as_bytes(), src.as_os_str().as_bytes(), true);
+        let paths: Vec<Vec<u8>> = (0..docs.len()).map(|i| docs.path(i).to_vec()).collect();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(paths.iter().any(|p| p.ends_with(b"/kept.rs")), "missing kept.rs");
+        assert!(!paths.iter().any(|p| p.ends_with(b"/ignored.rs")), "early index ignored ancestor .gitignore");
+    }
+
+    /// Taking over before any `live` index exists (from `wait_for_index`) must
+    /// not queue `rescan_unskipped` ahead of `full_build`, and must reset
+    /// `content_ready` when no content segments exist yet.
+    #[test]
+    fn try_upgrade_before_live_skips_rescan_and_resets_content_ready() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-upgrade-nolive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let folder = d.join("restored");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(d.join(SKIPPED), [folder.as_os_str().as_bytes(), b"\n"].concat()).unwrap();
+        let (s, rx) = owner(&d, Index::build(above(&d), 100, 0, b"/h"));
+        *s.live.write().unwrap() = None;
+        s.owner.store(false, Ordering::Relaxed);
+        // Take content_rx so start_content doesn't spawn a thread in this test.
+        let _crx = s.content_rx.lock().unwrap().take();
+        assert!(try_upgrade(&s));
+        let queued = rx.try_recv();
+        let ready = s.content_ready.load(Ordering::Acquire);
+        let save_req = s.save_requested.load(Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(queued.is_err(), "try_upgrade before live queued spurious rescan_unskipped events");
+        assert!(!save_req, "try_upgrade before live requested spurious save");
+        assert!(!ready, "try_upgrade left content_ready=true with 0 segments");
+    }
+
+    /// The owner saves and exits within one maintain pass: the follower
+    /// upgrades before `follow()` runs, so `try_upgrade` must load that save
+    /// first rather than compact its older memory over it.
+    #[test]
+    fn try_upgrade_follows_the_owners_last_save() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-upgrade-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (s, _rx) = owner(&d, Index::build(above(&d), 100, 0, b"/h"));
+        s.owner.store(false, Ordering::Relaxed);
+        let _crx = s.content_rx.lock().unwrap().take();
+        let mut ls = above(&d);
+        ls.last_mut().unwrap().names = b"owner-only.txt".to_vec();
+        ls.last_mut().unwrap().ents.push(RawEnt { name_off: 0, name_len: 14, kind: walk::KIND_FILE, size: 0, mtime: 0, child: NONE });
+        let saved_id = fsevents::current_id();
+        Index::build(ls, saved_id, 0, b"/h").save(&d.join("index.bin")).unwrap();
+        assert!(try_upgrade(&s));
+        let (id, found) = {
+            let g = s.live.read().unwrap();
+            let l = g.as_ref().unwrap();
+            (l.base.event_id, l.base.lookup(d.join("owner-only.txt").as_os_str().as_bytes()).is_some())
+        };
+        *s.stream.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(id, saved_id, "upgraded without loading the owner's last save");
+        assert!(found, "the owner's last save is missing after the upgrade");
+    }
+
+    /// Restoring previously inaccessible files can produce a new snapshot
+    /// without advancing the journal. The next compaction must retain it.
+    #[test]
+    fn takeover_keeps_a_replacement_with_the_same_event_id() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-same-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("index.bin");
+        let id = fsevents::current_id().max(1);
+        Index::build(above(&d), id, 0, b"/h").save(&path).unwrap();
+        let (s, _rx) = owner(&d, Index::load(&path).unwrap());
+        s.owner.store(false, Ordering::Relaxed);
+        let _crx = s.content_rx.lock().unwrap().take();
+        std::fs::write(d.join(SKIPPED), b"").unwrap();
+
+        // Polling the same file should leave the stream and overlay alone.
+        s.follow();
+        assert_eq!(s.streams.load(Ordering::Relaxed), 0);
+        let file = d.join("restored.txt");
+        std::fs::write(&file, b"").unwrap();
+        let mut ls = above(&d);
+        let last = ls.last_mut().unwrap();
+        last.names = b"restored.txt".to_vec();
+        last.ents.push(RawEnt { name_off: 0, name_len: last.names.len() as u16, kind: walk::KIND_FILE, size: 0, mtime: 0, child: NONE });
+        Index::build(ls, id, 0, b"/h").save(&path).unwrap();
+        assert!(try_upgrade(&s));
+        compact(&s);
+        let saved = Index::load(&path).unwrap();
+        *s.stream.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(saved.lookup(file.as_os_str().as_bytes()).is_some(), "compaction lost the restored file");
+    }
+
+    /// Replacing the stream externally (`follow()`) clears any pending
+    /// `USER_DROPPED` gap from the old stream so the new stream's watermark
+    /// advances normally.
+    #[test]
+    fn replaced_stream_clears_stale_user_drop_gap() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-user-drop-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (s, rx) = owner(&d, Index::build(above(&d), 100, 0, b"/h"));
+        let looping = s.clone();
+        std::thread::spawn(move || apply_loop(&looping, rx));
+        let (seen, loop_has_it) = std::sync::mpsc::channel();
+        s.on_change.write().unwrap().push(Box::new(move |_| {
+            let _ = seen.send(());
+        }));
+        let event = |path: &[u8], flags, id, stream| fsevents::Event { path: path.to_vec(), flags, id, stream };
+        // Old stream (0) drops events (setting `gap`), plus a prompt event so we
+        // can synchronize on its iteration completing.
+        s.wake.send(vec![event(b"/", MUST_SCAN_SUBDIRS | USER_DROPPED, 105, 0), event(b"/nonexistent-fsearch-gap/a", 0, 106, 0)]).unwrap();
+        loop_has_it.recv_timeout(Duration::from_secs(10)).unwrap();
+        // External stream replacement (simulating `follow()`).
+        *s.live.write().unwrap() = Some(Live::new(Index::build(above(&d), 500, 0, b"/h")));
+        s.since.store(500, Ordering::Relaxed);
+        s.streams.fetch_add(1, Ordering::Relaxed);
+        s.wake.send(vec![event(b"/nonexistent-fsearch-gap/b", 0, 505, 1)]).unwrap();
+        loop_has_it.recv_timeout(Duration::from_secs(10)).unwrap();
+        s.save_requested.store(true, Ordering::Relaxed);
+        s.wake.send(Vec::new()).unwrap();
+        let path = d.join("index.bin");
+        let until = Instant::now() + Duration::from_secs(10);
+        while Index::saved_event_id(&path).is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let saved = Index::saved_event_id(&path).expect("saved");
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(saved, 505, "stale USER_DROPPED gap from old stream held back new stream's watermark");
+    }
+
+    /// A `KERNEL_DROPPED` (or history-unavailable) root event from a replaced
+    /// stream must be ignored so it does not trigger a rebuild/relist or pin
+    /// the new stream's watermark.
+    #[test]
+    fn stale_stream_kernel_drop_is_ignored() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-stale-kdrop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (s, rx) = owner(&d, Index::build(vec![Listing::default()], 500, u32::MAX, b"/h"));
+        s.streams.store(1, Ordering::Relaxed);
+        s.since.store(500, Ordering::Relaxed);
+        s.replaying.store(true, Ordering::Relaxed);
+        s.save_requested.store(true, Ordering::Relaxed);
+        let saw_root = Arc::new(AtomicBool::new(false));
+        let saw_root_hook = saw_root.clone();
+        s.on_change.write().unwrap().push(Box::new(move |dirs| {
+            if dirs.iter().any(|(p, _)| *p == b"/") {
+                saw_root_hook.store(true, Ordering::Relaxed);
+            }
+        }));
+        let event = |path: &[u8], flags, id, stream| fsevents::Event { path: path.to_vec(), flags, id, stream };
+        s.wake.send(vec![event(b"/", MUST_SCAN_SUBDIRS | KERNEL_DROPPED, 900, 0), event(b"/nonexistent-fsearch-kdrop/a", 0, 501, 1)]).unwrap();
+        let looping = s.clone();
+        std::thread::spawn(move || apply_loop(&looping, rx));
+        let path = d.join("index.bin");
+        let until = Instant::now() + Duration::from_secs(10);
+        while Index::saved_event_id(&path).is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let saved = Index::load(&path).expect("saved");
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(!saw_root.load(Ordering::Relaxed), "stale KERNEL_DROPPED triggered a root rebuild");
+        assert_eq!(saved.synced_at, u32::MAX, "stale KERNEL_DROPPED triggered a bogus relist");
+        assert_eq!(saved.event_id, 501, "stale KERNEL_DROPPED held back the watermark");
+    }
+
+    /// A recursive root event (`b"/"`, `MUST_SCAN_SUBDIRS`) must never be held
+    /// back by `Pace::sort`.
+    #[test]
+    fn root_rebuild_is_never_paced() {
+        let now = Instant::now();
+        let mut pace = Pace::default();
+        pace.listed(b"/", Duration::from_secs(1), now);
+        let mut dirs = HashMap::from([(b"/".to_vec(), (true, 7))]);
+        pace.sort(&mut dirs, now);
+        assert!(dirs.contains_key(b"/".as_slice()) && pace.held.is_empty(), "a root rebuild must never be paced");
+        let mut flat_root = HashMap::from([(b"/".to_vec(), (false, 8))]);
+        pace.sort(&mut flat_root, now);
+        assert!(flat_root.is_empty() && pace.held.len() == 1, "non-recursive root event is still paced");
+    }
+
+    /// Periodic compaction still fires at `2 * COMPACT_EVERY` without quiet,
+    /// and lazy-only events in `apply_loop` do not reset the prompt-quiet
+    /// clock.
+    #[test]
+    fn compact_hard_age_bound_and_lazy_does_not_starve() {
+        assert!(!should_compact(1, 0, Duration::ZERO, Some(2 * COMPACT_EVERY - Duration::from_secs(1)), false));
+        assert!(should_compact(1, 0, Duration::ZERO, Some(2 * COMPACT_EVERY), false));
+
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-lazy-starve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let _ = walk::LAZY.set(walk::LazyDirs::build(b"/h", false));
+        let lazy_event = d.join("node_modules/pkg");
+        assert!(walk::LAZY.get().is_some_and(|l| l.unit(lazy_event.as_os_str().as_bytes()).is_some()));
+        let (s, rx) = owner(&d, Index::build(above(&d), 100, 0, b"/h"));
+        // Exceed the soft compaction bound so quiet_for >= COMPACT_QUIET
+        // triggers compaction without needing a 12-hour Instant subtraction.
+        s.live.write().unwrap().as_mut().unwrap().dead_count = COMPACT_PENDING + 1;
+        let old_events = Instant::now().checked_sub(COMPACT_QUIET + Duration::from_secs(1)).unwrap();
+        let looping = s.clone();
+        std::thread::spawn(move || apply_loop_from(&looping, rx, old_events, Instant::now()));
+        s.wake.send(vec![fsevents::Event { path: lazy_event.as_os_str().as_bytes().to_vec(), flags: 0, id: 102, stream: 0 }]).unwrap();
+        let path = d.join("index.bin");
+        let until = Instant::now() + Duration::from_millis(500);
+        while Index::saved_event_id(&path).is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let saved = Index::saved_event_id(&path);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(saved.is_some(), "lazy-only event batch starved periodic compaction");
+    }
+
+    /// `Engine::grep` during the initial content build, when `content::wanted`
+    /// returns empty (e.g. only `.gitignore`d files exist in the scoped
+    /// folder), falls back to `scan_paths` cleanly and triggers `index_first`.
+    #[test]
+    fn grep_during_initial_build_with_empty_wanted_falls_back_and_triggers_index_first() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-grep-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let data = d.join("data");
+        let home = d.join("home");
+        let src = home.join("repo/src");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(home.join("repo/.git")).unwrap();
+        std::fs::write(home.join("repo/.gitignore"), "*.secret\n").unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("hidden.secret"), "needle_in_haystack\n").unwrap();
+
+        let home_str = home.to_string_lossy().into_owned();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (ctx, crx) = std::sync::mpsc::channel();
+        let s = Arc::new(Shared {
+            live: RwLock::new(None),
+            loading: (Mutex::new(false), Condvar::new()),
+            content: RwLock::new(Content::open_shared(data.join("content"))),
+            home: home_str.clone(),
+            root: b"/".to_vec(),
+            dir: data.clone(),
+            wake: tx,
+            save_requested: AtomicBool::new(false),
+            content_tx: ctx,
+            content_rx: Mutex::new(None),
+            content_pending: AtomicUsize::new(0),
+            dirty: Default::default(),
+            owner: AtomicBool::new(true),
+            lock: std::fs::File::create(data.join("daemon.lock")).unwrap(),
+            stream: Mutex::new(None),
+            streams: Default::default(),
+            since: AtomicU64::new(0),
+            ours: data.as_os_str().as_bytes().to_vec(),
+            replaying: AtomicBool::new(false),
+            content_seen: Mutex::new(None),
+            early: Mutex::new(Vec::new()),
+            content_ready: AtomicBool::new(false),
+            content_early: Mutex::new(Vec::new()),
+            on_change: RwLock::new(Vec::new()),
+        });
+        let engine = Engine { s };
+        let q = Query::parse(&format!("in:{}", src.display()), &home_str).unwrap();
+        let g = Grep::new("needle_in_haystack", crate::query::GrepMode::Literal).unwrap();
+
+        let (res, from_index) = engine.grep(&q, &g).unwrap();
+        let queued = crx.try_recv().expect("expected index_first to queue early folder");
+        let _ = std::fs::remove_dir_all(&d);
+
+        assert!(!from_index);
+        assert_eq!(res.files.len(), 1);
+        assert!(res.files[0].path.ends_with(b"hidden.secret"));
+        assert!(queued.0.is_empty());
+        assert_eq!(queued.1, vec![src.as_os_str().as_bytes().to_vec()]);
+    }
+
+    #[test]
+    fn combined_retries_a_listing_during_idle_without_moving_the_event_id() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("combined-retry-{}", std::process::id()));
+        let cache = d.join("cache");
+        let data = d.join("data");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let (s, _) = owner(&cache, Index::build(above(&data), 100, 0, b"/h"));
+        let file = data.join("test.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let path = data.as_os_str().as_bytes().to_vec();
+        let name = file.as_os_str().as_bytes();
+        let observed = s.content_rx.lock().unwrap().take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = s.clone();
+        let worker = std::thread::spawn(move || apply_loop(&shared, rx));
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o000)).unwrap();
+        tx.send(vec![fsevents::Event { path: path.clone(), flags: MUST_SCAN_SUBDIRS, id: 101, stream: 0 }]).unwrap();
+        let first = observed.recv_timeout(Duration::from_secs(6));
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(first.unwrap().1.contains(&path));
+        assert!(!s.live.read().unwrap().as_ref().unwrap().over.contains_key(name));
+        assert!(observed.recv_timeout(Duration::from_secs(10)).unwrap().1.contains(&path));
+        drop(tx);
+        worker.join().unwrap();
+        let guard = s.live.read().unwrap();
+        let live = guard.as_ref().unwrap();
+        assert!(live.over.contains_key(name) || live.base.lookup(name).is_some_and(|i| !live.is_dead(i)));
+        assert_eq!(live.event_id, 101);
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

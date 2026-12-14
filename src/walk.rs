@@ -7,7 +7,7 @@
 
 use rayon::Scope;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -64,7 +64,8 @@ const PRUNE_MIN: usize = 1024;
 /// `p` as an absolute normalized path: `~` and bare names are home-relative.
 pub(crate) fn expand(p: &[u8], home: &[u8]) -> Vec<u8> {
     let p = match p.strip_prefix(b"~") {
-        Some(rest) => [home, rest].concat(),
+        // Joined, so `HOME=/` or `HOME=/Users/me/` gives no `//`.
+        Some(rest) => crate::live::join(&crate::live::normalize(home), rest.strip_prefix(b"/").unwrap_or(rest)),
         None if p.starts_with(b"/") => p.to_vec(),
         None => crate::live::join(home, p),
     };
@@ -160,7 +161,28 @@ impl LazyDirs {
 /// Folders a scan was refused (EPERM): without Full Disk Access macOS also
 /// silently denies some, like ~/Library/Mail. Recorded only while paths are
 /// tracked, i.e. while SKIP is set.
-pub static DENIED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+pub static DENIED: Mutex<BTreeSet<Vec<u8>>> = Mutex::new(BTreeSet::new());
+
+/// Forget refused folders that are gone (or no longer folders). One that
+/// reads now stays: the next start rescans it. The disk is checked with the
+/// lock released, then again under it, since a scan may have refused a
+/// recreated folder in between.
+pub fn prune_denied() {
+    use std::io::ErrorKind;
+    let gone = |p: &[u8]| {
+        std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(p))
+            .map_or_else(|e| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory), |m| !m.is_dir())
+    };
+    let listed: Vec<Vec<u8>> = DENIED.lock().unwrap().iter().cloned().collect();
+    let gone_now: Vec<Vec<u8>> = listed.into_iter().filter(|p| gone(p)).collect();
+    if gone_now.is_empty() {
+        return;
+    }
+    let mut denied = DENIED.lock().unwrap();
+    for p in gone_now.iter().filter(|p| gone(p)) {
+        denied.remove(p);
+    }
+}
 
 /// Entries the first run's whole-disk crawl has listed so far.
 pub static LISTED: AtomicUsize = AtomicUsize::new(0);
@@ -259,6 +281,8 @@ pub struct Listing {
 struct Ctx {
     next_id: AtomicU32,
     out: Vec<Mutex<Vec<Listing>>>,
+    /// Ids of the listings that failed (see `scan_failing`).
+    failed: Mutex<Vec<u32>>,
     /// The whole-disk crawl: counts LISTED, yields to searches.
     disk: bool,
 }
@@ -269,27 +293,39 @@ thread_local! {
 
 /// Scan `root` recursively. Listing id 0 is `root` itself.
 pub fn scan(root: &[u8], threads: usize) -> Vec<Listing> {
+    scan_with(root, threads, false).0
+}
+
+/// `scan`, and the ids of the folders that could not be opened or listed to
+/// the end: their listings are empty, or partial, for that reason.
+pub fn scan_failing(root: &[u8], threads: usize) -> (Vec<Listing>, Vec<u32>) {
     scan_with(root, threads, false)
 }
 
 /// The first run's crawl of the whole disk (see `LISTED`, `HOLD`).
 pub fn scan_disk(threads: usize) -> Vec<Listing> {
-    scan_with(b"/", threads, true)
+    scan_with(b"/", threads, true).0
 }
 
-fn scan_with(root: &[u8], threads: usize, disk: bool) -> Vec<Listing> {
+fn scan_with(root: &[u8], threads: usize, disk: bool) -> (Vec<Listing>, Vec<u32>) {
     raise_fd_limit();
     let fd = if blocked(root) { -1 } else { CString::new(root).map_or(-1, |c| unsafe { libc::open(c.as_ptr(), OPEN_DIR) }) };
     // Paths are only tracked when there is something to skip or to learn
     // (a CACHEDIR.TAG needs its folder's path).
     let path = (SKIP.get().is_some() || LAZY.get().is_some()).then(|| root.to_vec());
     let mut l = Listing { id: 0, names: Vec::new(), ents: Vec::new() };
+    let mut failed = Vec::new();
     if fd >= 0 {
         if disk {
             yield_to_searches();
         }
-        list_fd(fd, &mut l);
-        learn_cachedir(path.as_deref(), &l);
+        if list_fd(fd, &mut l) {
+            learn_cachedir(path.as_deref(), &l);
+        } else {
+            failed.push(0);
+        }
+    } else if !blocked(root) {
+        failed.push(0);
     }
     // A folder holding no folder (most new ones) needs no pool: its threads
     // cost ~120 us of CPU a scan, most of what a burst of new folders costs.
@@ -303,17 +339,17 @@ fn scan_with(root: &[u8], threads: usize, disk: bool) -> Vec<Listing> {
         if disk {
             LISTED.fetch_add(l.ents.len(), Ordering::Relaxed);
         }
-        return vec![l];
+        return (vec![l], failed);
     }
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).start_handler(|_| crate::no_materialize()).build().unwrap();
-    let ctx = Ctx { next_id: AtomicU32::new(1), out: (0..threads + 1).map(|_| Mutex::new(Vec::new())).collect(), disk };
+    let ctx = Ctx { next_id: AtomicU32::new(1), out: (0..threads + 1).map(|_| Mutex::new(Vec::new())).collect(), failed: Mutex::new(failed), disk };
     pool.scope(|s| descend(s, fd, path, l, &ctx));
     let parts: Vec<Vec<Listing>> = ctx.out.into_iter().map(|m| m.into_inner().unwrap()).collect();
     let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
     for p in parts {
         out.extend(p);
     }
-    out
+    (out, ctx.failed.into_inner().unwrap())
 }
 
 fn raise_fd_limit() {
@@ -326,20 +362,27 @@ fn raise_fd_limit() {
 /// List a single directory (no recursion). Subdirectories come back with
 /// `child == NONE`. Used by the live updater.
 pub fn list_one(path: &[u8]) -> Option<Listing> {
+    let (l, complete) = list_partial(path);
+    complete.then_some(l)
+}
+
+/// The live updater can keep entries seen before an error, but must not
+/// infer deletions from an incomplete listing.
+pub(crate) fn list_partial(path: &[u8]) -> (Listing, bool) {
+    let mut l = Listing::default();
     if blocked(path) {
-        return None;
+        return (l, false);
     }
-    let mut l = Listing { id: 0, names: Vec::new(), ents: Vec::new() };
-    if !list_into(path, &mut l) {
-        // Gone, or no longer a folder: it holds no tag now.
+    let complete = list_into(path, &mut l);
+    if complete {
+        learn_cachedir(Some(path), &l);
+    } else if l.ents.is_empty() {
         learn_cachedir(Some(path), &Listing::default());
-        return None;
     }
-    learn_cachedir(Some(path), &l);
     for e in &mut l.ents {
         e.kind &= !MAYBE_EMPTY;
     }
-    Some(l)
+    (l, complete)
 }
 
 // O_NOFOLLOW only checks the last component of a full path; O_NOFOLLOW_ANY
@@ -368,14 +411,18 @@ impl Drop for Fd {
 fn finish_dir<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, id: u32, ctx: &'s Ctx) {
     let mut l = Listing { id, names: Vec::new(), ents: Vec::new() };
     if fd < 0 {
+        ctx.failed.lock().unwrap().push(id);
         push(l, ctx);
         return;
     }
     if ctx.disk {
         yield_to_searches();
     }
-    list_fd(fd, &mut l);
-    learn_cachedir(path.as_deref(), &l);
+    if list_fd(fd, &mut l) {
+        learn_cachedir(path.as_deref(), &l);
+    } else {
+        ctx.failed.lock().unwrap().push(id);
+    }
     descend(s, fd, path, l, ctx);
 }
 
@@ -411,12 +458,11 @@ fn descend<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, mut l: Listing, ct
         let parent = me.clone();
         s.spawn(move |s| {
             let fd = unsafe { libc::openat(parent.0, name.as_ptr(), OPEN_DIR) };
+            // Read errno before the drop: closing the parent may change it.
+            let refused = fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
             drop(parent);
-            if fd < 0
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-                && let Some(p) = &child_path
-            {
-                DENIED.lock().unwrap().push(p.clone());
+            if refused && let Some(p) = &child_path {
+                DENIED.lock().unwrap().insert(p.clone());
             }
             finish_dir(s, fd, child_path, cid, ctx);
         });
@@ -461,19 +507,21 @@ fn rd64(b: &[u8], at: usize) -> u64 {
     u64::from_ne_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// Returns false if the directory could not be opened.
+/// Returns false if the directory could not be opened or listed.
 fn list_into(path: &[u8], l: &mut Listing) -> bool {
     let Ok(cpath) = CString::new(path) else { return false };
     let fd = unsafe { libc::open(cpath.as_ptr(), OPEN_DIR) };
     if fd < 0 {
         return false;
     }
-    list_fd(fd, l);
+    let ok = list_fd(fd, l);
     unsafe { libc::close(fd) };
-    true
+    ok
 }
 
-fn list_fd(fd: i32, l: &mut Listing) {
+/// False when `getattrlistbulk` fails: only 0 is the end of the folder.
+/// What was read before the failure stays in `l`.
+fn list_fd(fd: i32, l: &mut Listing) -> bool {
     let mut al: libc::attrlist = unsafe { std::mem::zeroed() };
     al.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
     al.commonattr =
@@ -484,7 +532,7 @@ fn list_fd(fd: i32, l: &mut Listing) {
         loop {
             let n = unsafe { libc::getattrlistbulk(fd, &mut al as *mut _ as *mut libc::c_void, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
             if n <= 0 {
-                break;
+                return n == 0;
             }
             // Size the listing exactly: 8M entries' worth of growth slack
             // would be ~150 MB at the scan's peak.
@@ -506,7 +554,7 @@ fn list_fd(fd: i32, l: &mut Listing) {
                 p += len;
             }
         }
-    });
+    })
 }
 
 fn parse_entry(b: &[u8], l: &mut Listing) {
@@ -609,12 +657,17 @@ mod tests {
         assert!(!s.used() && s.unit(b"/home/u/.cache/x").is_none() && s.unit(b"/a/node_modules/x").is_none());
     }
 
+    /// `getattrlistbulk` failing is not the end of an empty folder.
+    #[test]
+    fn list_error_is_not_eof() {
+        let mut l = Listing::default();
+        assert!(!list_fd(-1, &mut l) && l.ents.is_empty());
+    }
+
     /// A scan over a temp tree: CACHEDIR.TAG and node_modules children
     /// are indexed (nothing is skipped), and the tagged folder is learned.
     #[test]
     fn lazy_dirs_index_their_children() {
-        // Under the ignored target/, not the temp dir: /var is a symlink
-        // (O_NOFOLLOW_ANY refuses it) and /private/var a lazy prefix.
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-walk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("cache/deep")).unwrap();
@@ -627,16 +680,20 @@ mod tests {
         // the engine tests' prefix so whichever set wins keeps theirs.
         let _ = SKIP.set(vec![b"/nonexistent-fsearch-skip".to_vec()]);
         let _ = LAZY.set(LazyDirs::build(b"/h", false));
-        let r = root.to_str().unwrap().as_bytes();
+        // O_NOFOLLOW_ANY refuses a checkout reached through /tmp or /var.
+        let real = root.canonicalize().unwrap();
+        let r = real.as_os_str().as_encoded_bytes();
         let ls = scan(r, 2);
         let mut paths = Vec::new();
         crate::live::for_each_path(&ls, r, |p, _| paths.push(p));
         let has = |suffix: &[u8]| paths.iter().any(|p| p.ends_with(suffix));
         assert!(has(b"/CACHEDIR.TAG") && has(b"/deep") && has(b"/index.js") && has(b"/app.rs"));
-        // The tagged folder was learned: paths beneath it are lazy.
+        // The tag is learned even when the checkout already belongs to
+        // a lazy unit (e.g. /private/tmp). The outermost unit wins.
         let tagged = [r, b"/cache"].concat();
-        assert!(LAZY.get().unwrap().cachedir.read().unwrap().contains(&tagged.to_vec()));
-        assert_eq!(LAZY.get().unwrap().unit(&[tagged.as_slice(), b"/x"].concat()), Some(tagged.len()));
+        let lazy = LAZY.get().unwrap();
+        assert!(lazy.cachedir.read().unwrap().contains(&tagged));
+        assert_eq!(lazy.unit(&[tagged.as_slice(), b"/x"].concat()), Some(lazy.unit(r).unwrap_or(tagged.len())));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -736,5 +793,28 @@ mod tests {
         s.prune();
         assert!(s.cachedir.read().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A rescan refused the same folder again: it is recorded once.
+    #[test]
+    fn denied_holds_a_folder_once() {
+        let p = format!("/nonexistent-fsearch-denied-{}", std::process::id()).into_bytes();
+        let mut d = DENIED.lock().unwrap();
+        d.extend([p.clone(), p.clone()]);
+        let n = d.iter().filter(|x| **x == p).count();
+        d.retain(|x| *x != p);
+        drop(d);
+        assert_eq!(n, 1);
+    }
+
+    /// `~/` folders are found with `HOME=/` or a trailing slash on `HOME`.
+    #[test]
+    fn expand_root_or_slashed_home() {
+        assert_eq!(expand(b"~/.cache", b"/"), b"/.cache");
+        assert_eq!(expand(b"~", b"/"), b"/");
+        assert_eq!(expand(b"~/.cache", b"/Users/me/"), b"/Users/me/.cache");
+        assert_eq!(expand(b"~/.cache", b"/Users/me"), b"/Users/me/.cache");
+        assert_eq!(expand(b"~", b"/Users/me"), b"/Users/me");
+        assert_eq!(LazyDirs::build(b"/", false).unit(b"/.cache/foo/bar"), Some(b"/.cache/foo".len()));
     }
 }

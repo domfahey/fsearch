@@ -18,30 +18,40 @@ pub fn socket_path(dir: &Path) -> PathBuf {
     dir.join("fsearch.sock")
 }
 
+/// The socket lock, or None if another daemon holds it. The login agent's
+/// daemon stops a stray one (say, started on first use mid-install) and
+/// takes over: if it gave way, launchd (KeepAlive) would respawn it forever.
+fn take_socket_lock(dir: &Path, as_agent: bool) -> Option<std::fs::File> {
+    // Opened without truncating: a loser must not wipe the owner's pid.
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("socket.lock")).ok()?;
+    if as_agent {
+        // Keep the acquired lock through handoff, without a gap for another client.
+        stop_and_lock(dir, &lock, Duration::from_secs(30)).ok()?;
+    } else if !try_lock(&lock) {
+        return None;
+    }
+    Some(lock)
+}
+
 pub fn serve(dir: PathBuf, home: String) {
     // One daemon per socket. (The engine's own lock decides who writes the
     // index: an app embedding fsearch may own it while the daemon follows.)
     std::fs::create_dir_all(&dir).ok();
-    // Opened without truncating: a loser must not wipe the owner's pid.
-    let Ok(mut lock) = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("socket.lock")) else { return };
-    if !try_lock(&lock) {
+    // launchd names the job it started in XPC_SERVICE_NAME: the login agent's.
+    let as_agent = std::env::var("XPC_SERVICE_NAME").is_ok_and(|n| n == super::LABEL);
+    let Some(mut lock) = take_socket_lock(&dir, as_agent) else {
         eprintln!("{} another fsearch daemon is running", fsearch::query::now_secs());
         return;
-    }
+    };
     // The pid lets `stop` find us.
     let _ = lock.set_len(0).and_then(|_| write!(lock, "{}", std::process::id()));
     let git = Git::new(&home);
     git::kill_on_term();
-    let engine = match Engine::start(Options { dir: dir.clone(), home, skip: None }) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("{} {e}", fsearch::query::now_secs());
-            return;
-        }
-    };
+    let engine = Engine::start(Options { dir: dir.clone(), home, skip: None }).unwrap_or_else(|e| super::die(&e));
     let g = git.clone();
     engine.on_change(move |dirs| g.changed(dirs));
-    let cx = Arc::new(Ctx { engine, git, frecency: Frecency::load(dir.join("frecency")) });
+    let frecency = Frecency::load(engine.data_dir().join("frecency"));
+    let cx = Arc::new(Ctx { engine, git, frecency });
     let sock = socket_path(&dir);
     let _ = std::fs::remove_file(&sock);
     let listener = match UnixListener::bind(&sock) {
@@ -73,25 +83,82 @@ fn try_lock(f: &std::fs::File) -> bool {
 /// let go of the socket lock. One already on its way out (say, after a
 /// launchd bootout) is just waited for.
 pub fn stop(dir: &Path) -> Result<(), String> {
+    stop_within(dir, Duration::from_secs(30))
+}
+
+fn stop_within(dir: &Path, timeout: Duration) -> Result<(), String> {
+    let Ok(lock) = std::fs::File::open(dir.join("socket.lock")) else { return Ok(()) };
+    stop_and_lock(dir, &lock, timeout)
+}
+
+fn stop_and_lock(dir: &Path, lock: &std::fs::File, timeout: Duration) -> Result<(), String> {
     let path = dir.join("socket.lock");
-    let Ok(lock) = std::fs::File::open(&path) else { return Ok(()) };
-    let mut killed = None;
-    for _ in 0..300 {
-        if try_lock(&lock) {
+    let me = std::process::id() as i32;
+    let (mut killed, mut named) = (None, None);
+    for _ in 0..timeout.as_millis().div_ceil(100) {
+        if try_lock(lock) {
             return Ok(());
         }
-        if killed.is_none() {
-            killed = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<i32>().ok()).filter(|&p| p > 1);
-            if let Some(pid) = killed {
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-            }
+        // Read every pass: a client may have started a new daemon once the
+        // old one let go (mid-install), and a pid that isn't a daemon's (a
+        // crashed one's, reused) is never signalled.
+        let pid = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<i32>().ok()).filter(|&p| p > 1);
+        named = pid.or(named);
+        if let Some(p) = pid.filter(|&p| p != me && killed != Some(p) && is_daemon(p) && socket_pid(dir) == Some(p)) {
+            unsafe { libc::kill(p, libc::SIGTERM) };
+            killed = Some(p);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err(match killed {
-        Some(pid) => format!("daemon {pid} did not exit"),
-        None => "a daemon is running but did not record its pid; stop it by hand".into(),
+    Err(match (killed, named) {
+        (Some(pid), _) => format!("daemon {pid} did not exit"),
+        (None, Some(p)) => {
+            format!("socket.lock names pid {p}, not an fsearch daemon verified on this socket; stop the daemon holding the lock by hand")
+        }
+        (None, None) => "a daemon is running but did not record its pid; stop it by hand".into(),
     })
+}
+
+/// A recorded pid may be stale, even pointing at a different fsearch.
+/// Ask the kernel who is listening here. A daemon still starting up
+/// will be checked again on the next pass.
+fn socket_pid(dir: &Path) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    let stream = UnixStream::connect(socket_path(dir)).ok()?;
+    let mut pid: libc::pid_t = 0;
+    let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
+    let rc = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
+    (rc == 0 && len as usize == size_of::<libc::pid_t>()).then_some(pid)
+}
+
+/// Whether `pid` is an fsearch binary run as `serve`.
+fn is_daemon(pid: i32) -> bool {
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let exe = n > 0 && Path::new(std::ffi::OsStr::from_bytes(&buf[..n as usize])).file_name().is_some_and(|f| f == "fsearch");
+    exe && args(pid).get(1).is_some_and(|a| a == b"serve")
+}
+
+/// `pid`'s argv, empty if it can't be read (KERN_PROCARGS2: argc, the exec
+/// path and its NUL padding, then argv).
+fn args(pid: i32) -> Vec<Vec<u8>> {
+    let mut max: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>();
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 2, (&raw mut max).cast(), &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; max.max(0) as usize];
+    let mut len = buf.len();
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } != 0 || len < 4 {
+        return Vec::new();
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).max(0) as usize;
+    let rest = &buf[4..len];
+    let path_end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    let start = rest[path_end..].iter().position(|&b| b != 0).map_or(rest.len(), |i| path_end + i);
+    rest[start..].split(|&b| b == 0).take(argc).map(<[u8]>::to_vec).collect()
 }
 
 /// How long the cores stay clocked up after an answer to a client that is
@@ -194,12 +261,52 @@ struct Hit<'a> {
     size: u64,
 }
 
+/// Split `s` on ASCII whitespace outside `"..."` quotes, keeping raw slices.
+fn split_tokens(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut quoted) = (None, false);
+    for (i, c) in s.char_indices() {
+        if c == '"' {
+            quoted = !quoted;
+            start.get_or_insert(i);
+        } else if c.is_ascii_whitespace() && !quoted {
+            if let Some(a) = start.take() {
+                out.push(&s[a..i]);
+            }
+        } else {
+            start.get_or_insert(i);
+        }
+    }
+    if let Some(a) = start {
+        out.push(&s[a..]);
+    }
+    out
+}
+
+fn is_grep_req(v: &Value) -> bool {
+    let op = v.get("op").and_then(Value::as_str).unwrap_or("search");
+    if op == "grep" {
+        return true;
+    }
+    if op != "search" {
+        return false;
+    }
+    let keys = ["grep", "regex", "sym", "content", "symbol"];
+    if keys.iter().any(|k| v.get(*k).is_some_and(Value::is_string)) {
+        return true;
+    }
+    v.get("q").and_then(Value::as_str).is_some_and(|q| {
+        split_tokens(q).into_iter().any(|w| {
+            let u: String = w.chars().filter(|&c| c != '"').collect();
+            keys.iter().any(|k| u.strip_prefix(k).is_some_and(|r| r.starts_with(':')))
+        })
+    })
+}
+
 fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
     let engine = &cx.engine;
     let op = v.get("op").and_then(Value::as_str).unwrap_or("search");
-    let is_grep = op == "grep"
-        || (op == "search"
-            && v.get("q").and_then(Value::as_str).is_some_and(|q| ["grep:", "regex:", "sym:", "content:", "symbol:"].iter().any(|k| q.contains(k))));
+    let is_grep = is_grep_req(v);
     match op {
         "ping" => Ok(Reply::Value(json!({"ok": true}))),
         "save" => {
@@ -215,23 +322,37 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
                 _ => return Err("open needs a path (or paths)".into()),
             };
             let now = fsearch::query::now_secs();
-            let scores: Vec<f32> = paths.iter().map(|p| cx.frecency.open(&real(p), now)).collect();
+            let cwd = request_cwd(v, engine.home());
+            let scores: Vec<f32> = paths
+                .iter()
+                .map(|p| {
+                    let path = real(&request_path(p, engine.home(), cwd.as_deref()));
+                    if engine.in_root(&path) { cx.frecency.open(&path, now) } else { 0.0 }
+                })
+                .collect();
             Ok(Reply::Value(json!({"ok": true, "scores": scores})))
         }
         "recent" => {
             // What you worked on lately (under `in:`, passing the query),
             // best first: opens and your commits (see `frecent`).
             let (q, _) = parse_request(v, engine.home())?;
+            if let Some(d) = q.scope.as_deref() {
+                cx.git.load(&[d, b"/."].concat());
+            }
             let top = frecent(cx, q.scope.as_deref(), fsearch::query::now_secs());
-            let hits = top.into_iter().filter_map(|(p, s)| Some(Found { score: (s * 100.0) as i32, ..found(&q, &p)? }));
+            let hits = top.into_iter().filter_map(|(p, s)| Some(Found { score: (s * 100.0) as i32, ..found(&q, &p, false)? }));
             Ok(Reply::Hits(hits.take(q.limit).collect(), 0, None, v.get("git") == Some(&Value::Bool(true))))
         }
         "git" => {
             // The repo holding a folder, its status read in the background
             // (`fsearch mcp` asks at start, so the first search has it).
             let p = v.get("path").and_then(Value::as_str).ok_or("git needs a path")?;
-            let r = cx.git.load(&[&real(p)[..], b"/."].concat());
-            let snap = r.as_ref().and_then(|r| r.snap(Duration::ZERO));
+            let dir = real(&request_path(p, engine.home(), request_cwd(v, engine.home()).as_deref()));
+            if !engine.in_root(&dir) {
+                return Err("folder outside FSEARCH_ROOT".into());
+            }
+            let r = cx.git.load(&[&dir[..], b"/."].concat());
+            let snap = r.as_ref().and_then(|r| r.snap(Duration::ZERO)).filter(|s| !s.untrusted);
             Ok(Reply::Value(json!({
                 "ok": true,
                 "root": r.as_ref().map(|r| String::from_utf8_lossy(&r.root).into_owned()),
@@ -250,7 +371,7 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
         }
         "search" | "glob" => {
             let (mut q, sels) = parse_request(v, engine.home())?;
-            let x = Extras::parse(v, &mut q, sels, op == "glob", false)?;
+            let x = Extras::parse(v, &mut q, sels, op == "glob", false, engine.home())?;
             let t = Instant::now();
             if x.plain() {
                 let found = engine.search(&q)?;
@@ -262,7 +383,7 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
             let reranks = x.boost || x.near.is_some();
             let (limit, want) = (q.limit, if reranks { x.offset.saturating_add(q.limit).max(RERANK) } else { x.offset.saturating_add(q.limit) });
             let (mut found, cut) = if x.listed() {
-                let mut all = from_git(cx, &q, &x, want.saturating_add(1));
+                let mut all = from_git(cx, &q, &x, want.saturating_add(1), true);
                 all.retain(|f| x.keep(&cx.git, &path(f)));
                 (all, false)
             } else {
@@ -280,7 +401,7 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
             if reranks {
                 rerank(cx, &mut found, x.boost, x.near.as_deref());
             }
-            let next = x.cut(&mut found, limit).or(cut.then_some(x.offset + found.len()));
+            let next = offset_next(&x, &mut found, limit, cut);
             Ok(Reply::Hits(found, t.elapsed().as_micros() as u64, next, x.annotate))
         }
         _ => Err(format!("unknown op {op}")),
@@ -327,8 +448,9 @@ const MAX_REPOS: usize = 16;
 const MAX_DIRS: usize = 64;
 
 impl Extras {
-    fn parse(v: &Value, q: &mut Query, sels: Vec<(git::Sel, bool)>, glob_op: bool, grep: bool) -> Result<Extras, String> {
-        let cwd = v.get("cwd").and_then(Value::as_str).map(real);
+    fn parse(v: &Value, q: &mut Query, sels: Vec<(git::Sel, bool)>, glob_op: bool, grep: bool, home: &str) -> Result<Extras, String> {
+        let cwd = request_cwd(v, home);
+        let near = v.get("near").and_then(Value::as_str).map(|p| real(&request_path(p, home, cwd.as_deref())));
         // `cursor` too, except in a grep: there it is where the content
         // index's ranking resumes (see `grep`), not a count of files shown.
         let at = v.get("offset").or(v.get("cursor").filter(|_| !grep));
@@ -341,7 +463,7 @@ impl Extras {
             sels,
             cwd,
             boost: v.get("boost") == Some(&Value::Bool(true)),
-            near: v.get("near").and_then(Value::as_str).map(real),
+            near,
         };
         if let Some(o) = at {
             // Past what a page can be fetched from, every page is empty.
@@ -440,7 +562,7 @@ impl Extras {
         let more = v.len() > want;
         v.truncate(want);
         v.drain(..self.offset.min(v.len()));
-        more.then_some(self.offset + v.len())
+        (more && !v.is_empty()).then_some(self.offset + v.len())
     }
 }
 
@@ -450,15 +572,18 @@ impl Extras {
 /// matches them, best first. A folder git lists whole (untracked, ignored)
 /// is searched within the scope, at most MAX_DIRS of them, and at most
 /// `want` hits from each.
-fn from_git(cx: &Ctx, q: &Query, x: &Extras, want: usize) -> Vec<Found> {
+fn from_git(cx: &Ctx, q: &Query, x: &Extras, want: usize, include_deleted: bool) -> Vec<Found> {
     let deadline = Instant::now() + GIT_WAIT;
     let pass = |bits: u8| x.sels.iter().filter(|(s, neg)| !neg && s.listed()).all(|(s, _)| s.test(Some(bits)));
     let (mut out, mut dirs) = (Vec::new(), Vec::new());
     for r in repos_at(cx, x.base(q)) {
         let Some(snap) = r.snap(deadline.saturating_duration_since(Instant::now())) else { continue };
-        for (rel, _) in snap.files.iter().chain(&snap.dirs).filter(|(_, b)| pass(**b)) {
+        for (rel, &bits) in snap.files.iter().chain(&snap.dirs).filter(|(_, b)| pass(**b)) {
             let path = [&r.root[..], b"/", rel].concat();
-            if let Some(f) = found(q, &path) {
+            if !cx.engine.in_root(&path) {
+                continue;
+            }
+            if let Some(f) = found(q, &path, include_deleted && bits & git::DELETED != 0) {
                 out.push(f);
             }
             if snap.dirs.contains_key(rel) {
@@ -505,21 +630,27 @@ fn within(path: &[u8], dir: &[u8]) -> bool {
     path.starts_with(dir) && (path.len() == dir.len() || dir.ends_with(b"/") || path[dir.len()] == b'/')
 }
 
-/// A path as a hit, if it exists and the query matches it.
-fn found(q: &Query, path: &[u8]) -> Option<Found> {
+/// Only a Git name listing can supply a deleted path. It has no size or
+/// modification time to match against a metadata filter.
+fn found(q: &Query, path: &[u8], deleted: bool) -> Option<Found> {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
-    let t = m.file_type();
-    let kind = if t.is_dir() {
-        KIND_DIR
-    } else if t.is_symlink() {
-        KIND_LINK
-    } else if t.is_file() {
-        KIND_FILE
-    } else {
-        KIND_OTHER
+    let (kind, size, mtime) = match std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path)) {
+        Ok(m) => {
+            let t = m.file_type();
+            let kind = if t.is_dir() {
+                KIND_DIR
+            } else if t.is_symlink() {
+                KIND_LINK
+            } else if t.is_file() {
+                KIND_FILE
+            } else {
+                KIND_OTHER
+            };
+            (kind, m.size(), m.mtime().clamp(0, u32::MAX as i64) as u32)
+        }
+        Err(e) if deleted && e.kind() == std::io::ErrorKind::NotFound && q.size == (0, u64::MAX) && q.mtime == (0, u32::MAX) => (KIND_FILE, 0, 0),
+        Err(_) => return None,
     };
-    let (size, mtime) = (m.size(), m.mtime().clamp(0, u32::MAX as i64) as u32);
     let score = q.match_path(path, kind, size, mtime)?;
     Some(Found { path: PathBuf::from(std::ffi::OsStr::from_bytes(path)), kind, size, mtime, score })
 }
@@ -535,13 +666,22 @@ fn git_root(dir: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// A path as the index has it: `~` expanded, symlinks resolved.
-fn real(p: &str) -> Vec<u8> {
-    let p = match p.strip_prefix('~') {
-        Some(rest) => format!("{}{rest}", std::env::var("HOME").unwrap_or_default()),
-        None => p.to_string(),
-    };
-    std::fs::canonicalize(&p).map_or_else(|_| p.into_bytes(), |c| c.as_os_str().as_bytes().to_vec())
+/// Relative paths belong to the client. A daemon can start in any directory.
+fn request_path(p: &str, home: &str, base: Option<&[u8]>) -> PathBuf {
+    if p.starts_with('/') || p == "~" || p.starts_with("~/") {
+        return fsearch::query::expand_home(p, home).into();
+    }
+    let base = base.unwrap_or(home.as_bytes());
+    Path::new(std::ffi::OsStr::from_bytes(if base.is_empty() { b"/" } else { base })).join(p)
+}
+
+fn request_cwd(v: &Value, home: &str) -> Option<Vec<u8>> {
+    v.get("cwd").and_then(Value::as_str).map(|p| real(&request_path(p, home, None)))
+}
+
+/// Use the path held by the index. A missing path can still be a Git deletion.
+fn real(p: &Path) -> Vec<u8> {
+    p.canonicalize().map_or_else(|_| p.components().as_path().as_os_str().as_bytes().to_vec(), |c| c.as_os_str().as_bytes().to_vec())
 }
 
 /// The most hits a search looks through for a page that passes its globs.
@@ -582,7 +722,9 @@ fn frecent(cx: &Ctx, dir: Option<&[u8]>, now: u32) -> Vec<(Vec<u8>, f32)> {
     let mut m: std::collections::HashMap<Vec<u8>, f32> = std::collections::HashMap::new();
     let commits = dir.map(|d| cx.git.history_under(d, now)).unwrap_or_default();
     for (p, s) in cx.frecency.under(dir.unwrap_or(b"/"), now).into_iter().chain(commits) {
-        *m.entry(p).or_default() += s;
+        if cx.engine.in_root(&p) {
+            *m.entry(p).or_default() += s;
+        }
     }
     let mut v: Vec<(Vec<u8>, f32)> = m.into_iter().collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -633,7 +775,7 @@ fn nearness(near: &[u8], path: &[u8]) -> i32 {
 /// that's in it (`tests/`). `**` spans folders, `*` and `?` stay within one,
 /// `[...]` and `{a,b}` as in a shell.
 fn glob_regex(glob: &str, base: &[u8]) -> Result<Regex, String> {
-    let g = glob.strip_prefix("./").unwrap_or(glob);
+    let (anchored, g) = glob.strip_prefix("./").map_or((false, glob), |g| (true, g));
     let (body, dir) = g.strip_suffix('/').map_or((g, false), |b| (b, true));
     let mut re = String::from("(?is)^");
     match body.strip_prefix('/') {
@@ -643,8 +785,10 @@ fn glob_regex(glob: &str, base: &[u8]) -> Result<Regex, String> {
         }
         None => {
             re += &regex::escape(&String::from_utf8_lossy(base));
-            re.push('/');
-            if dir || !body.contains('/') {
+            if !base.ends_with(b"/") {
+                re.push('/');
+            }
+            if !anchored && !body.contains('/') {
                 re += "(?:.*/)?";
             }
             translate(body, &mut re)?;
@@ -671,17 +815,28 @@ fn translate(g: &str, re: &mut String) -> Result<(), String> {
             '*' => *re += "[^/]*",
             '?' => *re += "[^/]",
             '[' => {
-                re.push('[');
-                if cs.peek().is_some_and(|&c| c == '!' || c == '^') {
+                let neg = cs.peek().is_some_and(|&c| c == '!' || c == '^');
+                if neg {
                     cs.next();
-                    re.push('^');
+                    re.push_str("[^/");
+                } else {
+                    re.push_str("[[");
                 }
                 let mut first = true;
                 loop {
                     match cs.next() {
                         None => return Err(format!("unclosed [ in glob {g}")),
                         Some(']') if !first => break,
-                        Some(c @ ('[' | ']' | '\\' | '&' | '~' | '-')) if c != '-' || first => {
+                        Some('\\') => {
+                            let Some(esc) = cs.next() else {
+                                return Err(format!("unclosed [ in glob {g}"));
+                            };
+                            if matches!(esc, '[' | ']' | '\\' | '&' | '~' | '-' | '^') {
+                                re.push('\\');
+                            }
+                            re.push(esc);
+                        }
+                        Some(c @ ('[' | ']' | '&' | '~' | '-')) if c != '-' || first || cs.peek() == Some(&']') => {
                             re.push('\\');
                             re.push(c);
                         }
@@ -689,7 +844,11 @@ fn translate(g: &str, re: &mut String) -> Result<(), String> {
                     }
                     first = false;
                 }
-                re.push(']');
+                if neg {
+                    re.push(']');
+                } else {
+                    re.push_str("]&&[^/]]");
+                }
             }
             '{' => {
                 braces += 1;
@@ -719,10 +878,17 @@ fn glob_dir(g: &str, base: &[u8]) -> Option<Vec<u8>> {
     let lit: Vec<&str> = parts[..parts.len() - 1].iter().take_while(|p| !p.contains(['*', '?', '[', '{', '\\'])).copied().collect();
     let mut dir = if abs { Vec::new() } else { base.to_vec() };
     for p in lit {
-        dir.push(b'/');
+        if p.is_empty() {
+            continue;
+        }
+        if !dir.ends_with(b"/") {
+            dir.push(b'/');
+        }
         dir.extend_from_slice(p.as_bytes());
     }
-    if dir.is_empty() {
+    // Root doesn't narrow the query. A literal "/" scope would add
+    // another slash when testing absolute paths.
+    if dir.is_empty() || dir == b"/" {
         return None;
     }
     let real = std::fs::canonicalize(std::ffi::OsStr::from_bytes(&dir)).map_or(dir, |p| p.as_os_str().as_bytes().to_vec());
@@ -740,17 +906,45 @@ fn glob_exts(g: &str) -> Vec<Vec<u8>> {
     if plain { exts } else { Vec::new() }
 }
 
+/// Parse a non-negative integer request field (numeric JSON or decimal string).
+fn req_num(v: &Value, k: &str) -> Option<usize> {
+    v.get(k).and_then(|val| val.as_u64().or_else(|| val.as_str()?.parse().ok())).map(|n| n as usize)
+}
+
+/// Resolve grep pagination: plain queries paginate in candidate space via
+/// `cursor` (`g.skip`); non-plain queries (`offset`, extra/negative globs,
+/// `git:`, `"ignored": false`, ...) paginate in matched-file space via
+/// `x.offset` (accepting `cursor` when `offset` is omitted) and keep `skip = 0`.
+fn grep_paging(v: &Value, x: &mut Extras) -> usize {
+    let cursor = req_num(v, "cursor").unwrap_or(0);
+    if x.plain() {
+        return cursor;
+    }
+    if v.get("offset").is_none() {
+        x.offset = cursor.min(MAX_FETCH);
+    }
+    0
+}
+
+/// Compute the `next` file offset after slicing `files` to `x.offset..`.
+/// Only emits a continuation offset for incomplete scans when at least one
+/// file past `x.offset` is returned, avoiding a `next == offset` loop.
+fn offset_next<T>(x: &Extras, files: &mut Vec<T>, limit: usize, incomplete: bool) -> Option<usize> {
+    x.cut(files, limit).or((incomplete && !files.is_empty()).then_some(x.offset + files.len()))
+}
+
 /// Content search. The pattern comes from `pattern` (+ `mode`), `patterns`
 /// (any of these literals) or from a `grep:`/`regex:`/`sym:` filter in `q`;
 /// the rest of the query narrows which files are read, or `file` names the
 /// one to read. Also: `case`, `context` / `before` / `after` (lines around
 /// matches), `defs` (mark definitions),
-/// `cursor` (the `next` of the page before; with `offset`, globs or `git:`
-/// the `next` is an offset instead).
+/// `cursor` (the `next` of the page before: candidate cursor for plain
+/// queries, or file offset when `offset`, extra/negative globs, `git:`, or
+/// `"ignored": false` are used, unless `offset` is given explicitly).
 fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
     let engine = &cx.engine;
     let (mut q, sels) = parse_request(v, engine.home())?;
-    let x = Extras::parse(v, &mut q, sels, false, true)?;
+    let mut x = Extras::parse(v, &mut q, sels, false, true, engine.home())?;
     let mode = match v.get("mode").and_then(Value::as_str) {
         Some("regex") => GrepMode::Regex,
         Some("symbol") => GrepMode::Symbol,
@@ -770,24 +964,24 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         (None, Some(p)) => fsearch::Grep::with_case(&p, mode, case)?,
         (None, None) => return Err("grep needs a pattern".into()),
     };
-    let file = v.get("file").and_then(Value::as_str).map(|f| match f.strip_prefix('~') {
-        Some(r) => format!("{}{r}", engine.home()),
-        None if !f.starts_with('/') => format!("{}/{f}", engine.home()),
-        None => f.to_string(),
-    });
-    let num = |k: &str| v.get(k).and_then(Value::as_u64).map(|n| n as usize);
+    let file = v.get("file").and_then(Value::as_str).map(|f| request_path(f, engine.home(), x.cwd.as_deref().or(q.scope.as_deref())));
+    let num = |k: &str| req_num(v, k);
     // One file: its matching lines, up to 200 unless told.
     g.max_per_file = num("per_file").unwrap_or(if file.is_some() { 200 } else { g.max_per_file });
-    if let Some(ms) = v.get("budget_ms").and_then(Value::as_u64) {
-        g.budget = (ms > 0).then(|| Duration::from_millis(ms));
+    if let Some(ms) = num("budget_ms") {
+        g.budget = (ms > 0).then(|| Duration::from_millis(ms as u64));
     }
     (g.before, g.after) = (num("before").or(num("context")).unwrap_or(0), num("after").or(num("context")).unwrap_or(0));
+    g.match_window = v.get("match_window").and_then(Value::as_bool).unwrap_or(false);
     g.defs = v.get("defs").and_then(Value::as_bool).unwrap_or(false);
-    g.skip = num("cursor").unwrap_or(0);
+    g.skip = grep_paging(v, &mut x);
     let t = Instant::now();
     let source = |indexed| if indexed { "index" } else { "scan" };
     let (r, source, next) = if let Some(f) = &file {
-        let r = fsearch::content::grep_file(&g, f.as_bytes());
+        if !engine.in_root(&real(f)) {
+            return Err("file outside FSEARCH_ROOT".into());
+        }
+        let r = fsearch::content::grep_file(&g, f.as_os_str().as_bytes());
         let next = r.next;
         (r, "file", next)
     } else if x.plain() {
@@ -797,12 +991,12 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
     } else if x.listed() {
         // Only the files git lists (modified...), newest first: read them.
         x.ready(cx, &q)?;
-        let mut paths = from_git(cx, &q.clone_for_scan(), &x, MAX_GREP);
-        paths.retain(|f| f.kind & 3 == KIND_FILE && f.size <= fsearch::content::MAX_FILE && x.keep(&cx.git, f.path.as_os_str().as_bytes()));
+        let mut paths = from_git(cx, &q.clone_for_scan(), &x, MAX_GREP, false);
+        paths.retain(|f| f.kind & 3 == KIND_FILE && f.size <= fsearch::content::MAX_REPO_FILE && x.keep(&cx.git, f.path.as_os_str().as_bytes()));
         paths.sort_by_key(|f| std::cmp::Reverse(f.mtime));
         let paths: Vec<Vec<u8>> = paths.into_iter().map(|f| f.path.as_os_str().as_bytes().to_vec()).collect();
         let mut r = fsearch::content::verify(&g, &paths, x.offset.saturating_add(q.limit).saturating_add(1));
-        let next = x.cut(&mut r.files, q.limit).or((!r.complete).then_some(x.offset + r.files.len()));
+        let next = offset_next(&x, &mut r.files, q.limit, !r.complete);
         (r, "scan", next)
     } else {
         x.ready(cx, &q)?;
@@ -821,7 +1015,7 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
                 Ok((files, cut))
             },
         )?;
-        let next = x.cut(&mut files, limit).or(cut.then_some(x.offset + files.len()));
+        let next = offset_next(&x, &mut files, limit, cut);
         let (mut r, indexed) = last.expect("page searched");
         r.files = files;
         (r, source(indexed), next)
@@ -874,7 +1068,7 @@ fn parse_request(v: &Value, home: &str) -> Result<(Query, Vec<(git::Sel, bool)>)
     let mut q = Query::parse(&rest, home)?;
     if let Some(obj) = v.as_object() {
         for (k, val) in obj {
-            if EXTRAS.contains(&k.as_str()) {
+            if EXTRAS.contains(&k.as_str()) || (k == "regex" && !val.is_string()) {
                 continue;
             }
             if k == "limit" {
@@ -898,8 +1092,9 @@ fn take_git(q: &str) -> Result<(std::borrow::Cow<'_, str>, Vec<(git::Sel, bool)>
         return Ok((q.into(), Vec::new()));
     }
     let (mut rest, mut sels) = (Vec::new(), Vec::new());
-    for w in q.split(' ') {
-        let (neg, b) = w.strip_prefix('!').map_or((false, w), |b| (true, b));
+    for w in split_tokens(q) {
+        let u: String = w.chars().filter(|&c| c != '"').collect();
+        let (neg, b) = u.strip_prefix('!').map_or((false, u.as_str()), |b| (true, b));
         match b.strip_prefix("git:") {
             Some(v) => {
                 let sel =
@@ -956,11 +1151,374 @@ pub fn connect(dir: &Path) -> std::io::Result<UnixStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Child, Command, Stdio};
+
+    // Keep the path short enough for a Unix socket even in a long checkout.
+    fn test_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fs-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// What `fake` runs: hold the socket, if any, until signalled.
+    #[test]
+    #[ignore]
+    fn idle() {
+        if std::env::var_os("FSEARCH_TEST_IDLE").is_some() {
+            let _listener = std::env::var_os("FSEARCH_TEST_SOCKET").map(|sock| UnixListener::bind(sock).unwrap());
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    /// Run this harness with the supplied executable name, sharing the
+    /// parent's lock and listening in its directory for the daemon tests.
+    fn fake(bin: &Path, serve: bool, lock: Option<&std::fs::File>) -> Child {
+        if !bin.exists() {
+            std::fs::copy(std::env::current_exe().unwrap(), bin).unwrap();
+        }
+        let mut cmd = Command::new(bin);
+        if serve {
+            cmd.arg("serve");
+            if lock.is_some() {
+                cmd.env("FSEARCH_TEST_SOCKET", socket_path(bin.parent().unwrap()));
+            }
+        }
+        cmd.args(["--exact", "server::tests::idle", "--ignored"]).env("FSEARCH_TEST_IDLE", "1").stdout(Stdio::null()).stderr(Stdio::null());
+        if let Some(fd) = lock.map(AsRawFd::as_raw_fd) {
+            unsafe {
+                cmd.pre_exec(move || if libc::fcntl(fd, libc::F_SETFD, 0) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) });
+            }
+        }
+        cmd.spawn().unwrap()
+    }
+
+    /// socket.lock in `dir`, locked as a daemon's.
+    fn locked(dir: &Path) -> std::fs::File {
+        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("socket.lock")).unwrap();
+        assert!(try_lock(&f));
+        f
+    }
+
+    #[test]
+    fn only_fsearch_serve_is_a_daemon() {
+        // Our own argv, read back; we're no daemon (unless run as `… serve`).
+        let ours: Vec<Vec<u8>> = std::env::args_os().map(|a| a.as_bytes().to_vec()).collect();
+        let me = std::process::id() as i32;
+        assert_eq!(args(me), ours);
+        assert_eq!(is_daemon(me), ours.get(1).is_some_and(|a| a == b"serve"));
+
+        let dir = test_dir("is-daemon");
+        let bin = dir.join("fsearch");
+        let mut d = fake(&bin, true, None);
+        let mut client = fake(&bin, false, None);
+        let mut other = fake(&dir.join("fsearch-helper"), true, None);
+        let got = (is_daemon(d.id() as i32), is_daemon(client.id() as i32), is_daemon(other.id() as i32));
+        for c in [&mut d, &mut client, &mut other] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, (true, false, false));
+    }
+
+    /// The daemon stop signalled exits, and a client starts a new one that
+    /// takes the lock (mid-install): stop signals that one too.
+    #[test]
+    fn stop_signals_a_daemon_started_after_the_first() {
+        let dir = test_dir("restarted");
+        let lock = locked(&dir);
+        // Keep the lock held across the handoff to the second listener.
+        let bin = dir.join("fsearch");
+        let mut a = fake(&bin, true, Some(&lock));
+        std::fs::write(dir.join("socket.lock"), a.id().to_string()).unwrap();
+        let d = dir.clone();
+        let stopping = std::thread::spawn(move || stop_within(&d, Duration::from_secs(20)));
+        assert_eq!(a.wait().unwrap().signal(), Some(libc::SIGTERM));
+        std::fs::remove_file(socket_path(&dir)).unwrap();
+        let mut b = fake(&bin, true, Some(&lock));
+        drop(lock);
+        std::fs::write(dir.join("socket.lock"), b.id().to_string()).unwrap();
+        let r = stopping.join().unwrap();
+        let _ = b.kill();
+        assert_eq!(b.wait().unwrap().signal(), Some(libc::SIGTERM));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r, Ok(()));
+    }
+
+    /// A daemon whose binary was replaced (a new copy renamed over it, as
+    /// `install` does) is still recognised and stopped.
+    #[test]
+    fn stop_finds_a_daemon_whose_binary_was_replaced() {
+        let dir = test_dir("replaced");
+        let bin = dir.join("fsearch");
+        let lock = locked(&dir);
+        let mut d = fake(&bin, true, Some(&lock));
+        drop(lock);
+        std::fs::write(dir.join("socket.lock"), d.id().to_string()).unwrap();
+        let new = dir.join("fsearch.new");
+        std::fs::copy(std::env::current_exe().unwrap(), &new).unwrap();
+        std::fs::rename(&new, &bin).unwrap();
+        let r = stop_within(&dir, Duration::from_secs(5));
+        let _ = d.kill();
+        let status = d.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r, Ok(()));
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+    }
+
+    /// A recorded pid that isn't a daemon's (a crashed daemon's, reused by
+    /// a client) is never signalled.
+    #[test]
+    fn stop_never_signals_a_non_daemon() {
+        let dir = test_dir("non-daemon");
+        let lock = locked(&dir);
+        let mut client = fake(&dir.join("fsearch"), false, Some(&lock));
+        drop(lock);
+        std::fs::write(dir.join("socket.lock"), client.id().to_string()).unwrap();
+        let r = stop_within(&dir, Duration::from_millis(300));
+        let alive = client.try_wait().unwrap().is_none();
+        let _ = client.kill();
+        let _ = client.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.is_err_and(|e| e.contains("not an fsearch daemon")));
+        assert!(alive, "signalled a process that isn't a daemon");
+    }
+
+    /// A stray daemon holds the lock: a plain daemon gives way, but the
+    /// login agent's stops it and takes over.
+    #[test]
+    fn the_agents_daemon_takes_over_from_a_stray() {
+        let dir = test_dir("agent");
+        let lock = locked(&dir);
+        let mut stray = fake(&dir.join("fsearch"), true, Some(&lock));
+        drop(lock);
+        std::fs::write(dir.join("socket.lock"), stray.id().to_string()).unwrap();
+        assert!(take_socket_lock(&dir, false).is_none());
+        assert!(stray.try_wait().unwrap().is_none(), "a plain daemon leaves it running");
+        let got = take_socket_lock(&dir, true);
+        let _ = stray.kill();
+        let status = stray.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(got.is_some(), "the agent's daemon takes the lock");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+    }
 
     #[test]
     fn near() {
         let n = |a: &str, b: &str| nearness(a.as_bytes(), b.as_bytes());
         assert_eq!((n("/p/src/a.rs", "/p/src/b.rs"), n("/p/src/a.rs", "/p/src/a.rs")), (12, -20));
         assert_eq!((n("/p/src/a.rs", "/p/src/ui/c.rs"), n("/p/src/a.rs", "/p/docs/x.md"), n("/p/a/b/c/d.rs", "/q/e.rs")), (9, 6, 0));
+    }
+
+    #[test]
+    fn detects_grep_requests() {
+        assert!(is_grep_req(&json!({"op": "grep", "pattern": "foo"})));
+        for k in ["grep", "regex", "sym", "content", "symbol"] {
+            assert!(is_grep_req(&json!({"op": "search", k: "foo"})), "{k}");
+        }
+        assert!(!is_grep_req(&json!({"op": "search", "q": "foo", "regex": false})));
+        assert!(!is_grep_req(&json!({"op": "search", "q": "mygrep:bar"})));
+        assert!(!is_grep_req(&json!({"op": "search", "q": "\"foo grep:bar\""})));
+        assert!(is_grep_req(&json!({"op": "search", "q": "foo grep:bar"})));
+        assert!(is_grep_req(&json!({"op": "search", "q": "\"grep:fn main\""})));
+    }
+
+    #[test]
+    fn parse_request_skips_non_filter_keys() {
+        let (q, _) = parse_request(&json!({"op": "search", "q": "main", "regex": false, "defs": true, "id": 1}), "/home").unwrap();
+        assert!(q.grep.is_none(), "boolean regex must not set q.grep: {:?}", q.grep);
+    }
+
+    #[test]
+    fn take_git_respects_quotes_and_whitespace() {
+        let (rest, sels) = take_git(r#"grep:"foo git:bar""#).unwrap();
+        assert_eq!(rest, r#"grep:"foo git:bar""#);
+        assert!(sels.is_empty());
+        let (rest, sels) = take_git("git:modified\tmain").unwrap();
+        assert_eq!(rest, "main");
+        assert_eq!(sels, vec![(git::Sel::Modified, false)]);
+    }
+
+    #[test]
+    fn globs_handle_root_base_and_dot_slash() {
+        let re = glob_regex("*.rs", b"/").unwrap();
+        assert!(re.is_match(b"/a.rs") && re.is_match(b"/dir/a.rs"));
+        let re = glob_regex("./*.rs", b"/p").unwrap();
+        assert!(re.is_match(b"/p/a.rs"));
+        assert!(!re.is_match(b"/p/sub/a.rs"));
+        assert_eq!(glob_dir("zzz_nonexistent/*.conf", b"/"), Some(b"/zzz_nonexistent".to_vec()));
+    }
+
+    #[test]
+    fn translate_char_classes_and_slashes() {
+        let re = glob_regex("[a\\]b].rs", b"/p").unwrap();
+        assert!(re.is_match(b"/p/].rs") && re.is_match(b"/p/a.rs") && re.is_match(b"/p/b.rs"));
+        let re = glob_regex("src/[!a]*.rs", b"/p").unwrap();
+        assert!(re.is_match(b"/p/src/b.rs"));
+        assert!(!re.is_match(b"/p/src/x/y.rs"));
+        let re = glob_regex("[.-0].rs", b"/p").unwrap();
+        assert!(re.is_match(b"/p/..rs") && re.is_match(b"/p/0.rs"));
+        assert!(!re.is_match(b"/p//.rs"));
+    }
+
+    #[test]
+    fn only_git_deletions_can_match_a_missing_path() {
+        let dir = test_dir("deleted");
+        let file = dir.join("removed.rs");
+        let path = file.as_os_str().as_bytes();
+        let hit = |s, deleted| found(&Query::parse(s, "/h").unwrap(), path, deleted);
+        assert!(hit("removed ext:rs", false).is_none());
+        let f = hit("removed ext:rs", true).unwrap();
+        assert_eq!((f.path, f.kind, f.size, f.mtime), (file.clone(), KIND_FILE, 0, 0));
+        for s in ["kind:dir", "ext:txt", "size:<10b", "mtime:>1d", "in:/elsewhere"] {
+            assert!(hit(s, true).is_none(), "{s}");
+        }
+        // A recreated file has real metadata even before the status refresh.
+        std::fs::write(&file, b"restored").unwrap();
+        assert_eq!(hit("size:>1b", true).unwrap().size, 8);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relative_near_uses_the_request_directory() {
+        let parse = |near| {
+            let v = json!({"cwd":"work", "near":near});
+            Extras::parse(&v, &mut Query::default(), Vec::new(), false, false, "/example").unwrap()
+        };
+        let x = parse("src/lib.rs");
+        assert_eq!(x.cwd.unwrap(), b"/example/work");
+        assert_eq!(x.near.unwrap(), b"/example/work/src/lib.rs");
+        assert_eq!(parse("~/file").near.unwrap(), b"/example/file");
+        assert_eq!(parse("/file").near.unwrap(), b"/file");
+    }
+
+    #[test]
+    fn real_expands_tilde_safely_and_strips_trailing_slash() {
+        let path = |p| real(&request_path(p, "/Users/me", None));
+        assert_eq!(path("~user/foo"), b"/Users/me/~user/foo");
+        assert_eq!(path("~/foo/"), b"/Users/me/foo");
+        assert_eq!(path("~"), b"/Users/me");
+        assert_eq!(path("/zzz_nonexistent/dir/"), b"/zzz_nonexistent/dir");
+        assert_eq!(request_path("file", "/h", Some(b"")), Path::new("/file"));
+    }
+
+    #[test]
+    fn grep_paging_distinguishes_plain_cursor_from_non_plain_offset() {
+        let parse = |v: &Value| {
+            let (mut q, sels) = parse_request(v, "/home").unwrap();
+            let mut x = Extras::parse(v, &mut q, sels, false, true, "/home").unwrap();
+            let skip = grep_paging(v, &mut x);
+            (x.offset, skip)
+        };
+
+        // Plain grep: `cursor` is candidate skip; offset remains 0.
+        assert_eq!(parse(&json!({"op": "grep", "pattern": "foo", "cursor": 40})), (0, 40));
+
+        // Non-plain (`ignored: false`, extra/negative globs, `git:`): `cursor` maps to file offset and `skip` is 0.
+        assert_eq!(parse(&json!({"op": "grep", "pattern": "foo", "ignored": false, "cursor": 10})), (10, 0));
+        assert_eq!(parse(&json!({"op": "grep", "pattern": "foo", "glob": ["*.rs", "!tests/"], "cursor": 12})), (12, 0));
+        assert_eq!(parse(&json!({"op": "grep", "pattern": "foo", "git": true, "cursor": 99_999})), (MAX_FETCH, 0));
+
+        // Explicit `offset` + `cursor` on non-plain: `offset` wins and `cursor` does not double-skip.
+        assert_eq!(parse(&json!({"op": "grep", "pattern": "foo", "ignored": false, "offset": 20, "cursor": 10})), (20, 0));
+    }
+
+    #[test]
+    fn offset_next_avoids_empty_loop_and_emits_partial_progress() {
+        let x = Extras { offset: 5, ..Extras::default() };
+
+        // Budget ran out before producing more than `offset` files: no forward progress -> `None` (not `Some(5)`).
+        let mut empty_page = vec![0, 1, 2, 3, 4];
+        assert_eq!(offset_next(&x, &mut empty_page, 10, true), None);
+        assert!(empty_page.is_empty());
+
+        // Budget ran out after returning partial files beyond `offset`: emit `Some(offset + returned)`.
+        let mut partial_page = vec![0, 1, 2, 3, 4, 5, 6];
+        assert_eq!(offset_next(&x, &mut partial_page, 10, true), Some(7));
+        assert_eq!(partial_page, vec![5, 6]);
+
+        // More than `offset + limit` results: full page advances by `limit`.
+        let mut full_page: Vec<usize> = (0..20).collect();
+        assert_eq!(offset_next(&x, &mut full_page, 10, false), Some(15));
+        assert_eq!(full_page.len(), 10);
+
+        // Complete with no extra results -> `None`.
+        let mut done_page = vec![0, 1, 2, 3, 4, 5, 6];
+        assert_eq!(offset_next(&x, &mut done_page, 10, false), None);
+    }
+
+    #[test]
+    fn glob_regex_anchors_nested_dir_globs() {
+        let nested = glob_regex("src/tests/", b"/p").unwrap();
+        assert!(nested.is_match(b"/p/src/tests/a.rs"));
+        assert!(nested.is_match(b"/p/src/tests"));
+        assert!(!nested.is_match(b"/p/other/src/tests/a.rs"));
+
+        // Bare directory glob still matches at any depth; `./` stays anchored.
+        let bare = glob_regex("tests/", b"/p").unwrap();
+        assert!(bare.is_match(b"/p/tests/a.rs"));
+        assert!(bare.is_match(b"/p/sub/tests/a.rs"));
+
+        let dotted = glob_regex("./tests/", b"/p").unwrap();
+        assert!(dotted.is_match(b"/p/tests/a.rs"));
+        assert!(!dotted.is_match(b"/p/sub/tests/a.rs"));
+    }
+
+    #[test]
+    fn recursive_glob_from_root_matches_absolute_paths() {
+        let req = json!({"op":"grep","pattern":"foo","glob":"**/*.rs","cwd":"/"});
+        let (mut q, sels) = parse_request(&req, "/h").unwrap();
+        Extras::parse(&req, &mut q, sels, false, true, "/h").unwrap();
+        let p = b"/src/main.rs";
+        assert!(q.path_re.as_ref().unwrap().is_match(p));
+        assert!(q.match_path(p, KIND_FILE, 1, 1).is_some());
+        assert!(q.match_path(b"/src/main.c", KIND_FILE, 1, 1).is_none());
+    }
+
+    #[test]
+    fn zero_limit_never_repeats_the_offset() {
+        let req = json!({"op":"grep","pattern":"foo","offset":5,"limit":0});
+        let (mut q, sels) = parse_request(&req, "/h").unwrap();
+        let x = Extras::parse(&req, &mut q, sels, false, true, "/h").unwrap();
+        for incomplete in [false, true] {
+            let mut files = vec![0, 1, 2, 3, 4, 5];
+            assert_eq!(offset_next(&x, &mut files, q.limit, incomplete), None);
+            assert!(files.is_empty());
+        }
+    }
+
+    #[test]
+    fn grep_routing_and_parsing_agree_on_tabs() {
+        let req = json!({"q":"src\tgrep:\"a\tb\""});
+        assert!(is_grep_req(&req));
+        let (q, _) = parse_request(&req, "/h").unwrap();
+        assert_eq!(q.grep.as_deref(), Some("a\tb"));
+    }
+
+    /// Even a real fsearch serve process can belong to a different instance.
+    #[test]
+    fn stop_checks_the_peer_of_this_socket() {
+        let dir = test_dir("wrong-peer");
+        let _lock = locked(&dir);
+        let _listener = UnixListener::bind(socket_path(&dir)).unwrap();
+        let mut other = fake(&dir.join("fsearch"), true, None);
+        std::fs::write(dir.join("socket.lock"), other.id().to_string()).unwrap();
+        let result = stop_within(&dir, Duration::from_millis(300));
+        let alive = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_err());
+        assert!(alive, "signalled the daemon of a different socket");
+    }
+
+    #[test]
+    fn combined_mcp_nested_ui_glob() {
+        let re = glob_regex("src/ui/", b"/p").unwrap();
+        assert!(re.is_match(b"/p/src/ui/main.rs"));
+        assert!(!re.is_match(b"/p/vendor/src/ui/main.rs"));
     }
 }

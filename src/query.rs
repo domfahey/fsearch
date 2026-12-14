@@ -6,6 +6,9 @@ use crate::walk::{FLAG_HIDDEN, KIND_DIR, KIND_FILE, KIND_LINK};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
+// App builds can retain the documented search rules of the pinned daemon.
+const APP_COMPAT: bool = cfg!(feature = "app-compat");
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
     Fuzzy,
@@ -379,6 +382,7 @@ pub struct Query {
     pub kind: Option<u8>,
     /// `type:app`: a folder kind also takes symlinks, since the system apps
     /// in /Applications link into the cryptex (/Applications/Safari.app).
+    /// Among other types, no kind: only .app names need be folders or links.
     pub apps: bool,
     pub exts: Vec<Vec<u8>>,
     /// Extensions a match may not have (`!*.md`).
@@ -462,10 +466,8 @@ impl Query {
                 continue;
             }
             for (i, piece) in word.split('/').filter(|p| !p.is_empty()).enumerate() {
-                let n = q.tokens.len();
-                q.push_token(piece);
-                let grew = q.tokens.len() > n;
-                if let Some(t) = q.tokens.last_mut().filter(|t| i > 0 && grew && !t.negate) {
+                let pushed = q.push_token_inner(piece);
+                if let Some(t) = q.tokens.last_mut().filter(|t| i > 0 && pushed && !t.negate) {
                     t.under = true;
                 }
             }
@@ -493,7 +495,7 @@ impl Query {
     /// Add a glob or folder word (see `Glob`); `*.rs` and `*.{c,h}` are
     /// extensions.
     pub fn push_glob(&mut self, w: &str, negate: bool) -> Result<(), String> {
-        let alts = expand_braces(w);
+        let alts = expand_braces(w)?;
         let ext = |a: &String| {
             a.strip_prefix("*.").filter(|e| !e.is_empty() && !e.contains(['*', '?', '[', '/', '.'])).map(|e| e.to_ascii_lowercase().into_bytes())
         };
@@ -506,6 +508,10 @@ impl Query {
     }
 
     pub fn push_token(&mut self, w: &str) {
+        self.push_token_inner(w);
+    }
+
+    fn push_token_inner(&mut self, w: &str) -> bool {
         let (mut t, mut negate, mut mode) = (w, false, Mode::Fuzzy);
         if let Some(r) = t.strip_prefix('!') {
             (t, negate, mode) = (r, true, Mode::Exact);
@@ -518,11 +524,14 @@ impl Query {
             (t, mode) = (r, Mode::Suffix);
         }
         if t.is_empty() {
-            return;
+            return false;
         }
-        // Positive tokens are tracked in a u8 bitset: past 8, the first goes
-        // (a long path's top folders tell the least).
+        // Positive tokens fit in a u8 bitset. The app keeps the first eight.
+        // Otherwise prefer the last eight: a long path's top folders tell the least.
         if !negate && self.tokens.iter().filter(|t| !t.negate).count() >= 8 {
+            if APP_COMPAT {
+                return false;
+            }
             let first = self.tokens.iter().position(|t| !t.negate).unwrap();
             self.tokens.remove(first);
             if let Some(t) = self.tokens[first..].iter_mut().find(|t| !t.negate) {
@@ -534,6 +543,7 @@ impl Query {
         let mut t = Token { text, mask, mode, negate, edits: 0, deep: false, start: 0, rest: 0, under: false };
         t.set_typos(false);
         self.tokens.push(t);
+        true
     }
 
     /// Path words ("a/b"), as bits of the positive tokens: those written
@@ -572,7 +582,9 @@ impl Query {
     /// Apply filter `k:v`; false if `k` is not a filter name.
     pub fn filter(&mut self, k: &str, v: &str, home: &str) -> Result<bool, String> {
         match k {
-            "ext" => self.exts.extend(v.split(',').map(|e| e.trim_start_matches('.').to_ascii_lowercase().into_bytes())),
+            "ext" => self
+                .exts
+                .extend(v.split(',').map(|e| e.trim_start_matches('.')).filter(|e| !e.is_empty()).map(|e| e.to_ascii_lowercase().into_bytes())),
             "type" => {
                 for t in v.split(',') {
                     if t == "app" {
@@ -586,6 +598,8 @@ impl Query {
                 }
             }
             "kind" => {
+                // The last kind-setting filter wins: no app widening after it.
+                self.apps = false;
                 self.kind = Some(match v {
                     "file" | "f" => KIND_FILE,
                     "dir" | "folder" | "d" => KIND_DIR,
@@ -594,14 +608,19 @@ impl Query {
                 })
             }
             "in" => {
-                let p = v.strip_prefix('~').map_or(v.to_string(), |r| format!("{home}{r}"));
+                let p = expand_home(v, home);
                 self.scope = Some(real_path(p).trim_end_matches('/').as_bytes().to_vec());
             }
             "size" => self.size = range(v, parse_size)?,
             "mtime" | "modified" => {
                 // mtime:<7d means "modified within the last 7 days".
                 let now = now_secs();
-                let (lo, hi) = range(v, parse_age)?;
+                let (lo, mut hi) = range(v, parse_age)?;
+                // A bare age is that whole unit, like `find -mtime`:
+                // mtime:3d is 3 to 4 days ago, mtime:2h 2 to 3 hours.
+                if !v.starts_with(['<', '>']) && !v.contains("..") {
+                    hi = hi.saturating_add(parse_age(&format!("1{}", split_unit(v).1)).map_or(0, |u| u - 1));
+                }
                 self.mtime = (now.saturating_sub(hi.min(now as u64) as u32), now.saturating_sub(lo.min(now as u64) as u32));
                 if hi == u64::MAX {
                     self.mtime.0 = 0;
@@ -614,6 +633,11 @@ impl Query {
             "regex" => (self.grep, self.grep_mode) = (Some(v.to_string()), GrepMode::Regex),
             "sym" | "symbol" => (self.grep, self.grep_mode) = (Some(v.to_string()), GrepMode::Symbol),
             _ => return Ok(false),
+        }
+        // `type:app` among other extensions (type:app,image) is a union:
+        // no kind, but .app names must still be folders or links.
+        if self.apps && self.exts.iter().any(|e| e != b"app") {
+            self.kind = None;
         }
         Ok(true)
     }
@@ -630,6 +654,16 @@ impl Query {
             // (Links stand in for app folders only, not under a later kind:file.)
             Some(want) => kind & 3 == want || (self.apps && want == KIND_DIR && kind & 3 == KIND_LINK),
         }
+    }
+
+    /// `type:app` with other types and no kind: is `name` no app, or a
+    /// folder or link?
+    #[inline(always)]
+    fn app_kind_ok(&self, name: &[u8], kind: u8) -> bool {
+        !self.apps
+            || self.kind.is_some()
+            || matches!(kind & 3, KIND_DIR | KIND_LINK)
+            || !(name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".app"))
     }
 
     /// Does a full path pass every filter and token? Returns the match score.
@@ -659,6 +693,7 @@ impl Query {
         let name = &path[cut + 1..];
         if name.is_empty()
             || !self.kind_ok(kind)
+            || !self.app_kind_ok(name, kind)
             || (!self.exts.is_empty() && !ext_ok(name, &self.exts))
             || size < self.size.0
             || size > self.size.1
@@ -941,13 +976,83 @@ fn parts_match(parts: &[Part], names: &[&[u8]]) -> bool {
     }
 }
 
+/// `~` and `~/...` expand against `home`. `~user` is left as written.
+pub fn expand_home(p: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    let home = if home.is_empty() { "/" } else { home };
+    if p == "~" {
+        home.to_string()
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        if home == "/" { format!("/{rest}") } else { format!("{home}/{rest}") }
+    } else {
+        p.to_string()
+    }
+}
+
 /// `w` with its brace groups expanded: `*.{c,h}` is `*.c` and `*.h`.
-fn expand_braces(w: &str) -> Vec<String> {
-    let Some(open) = w.find('{') else { return vec![w.to_string()] };
-    let Some(len) = w[open..].find('}') else { return vec![w.to_string()] };
-    let (head, body, tail) = (&w[..open], &w[open + 1..open + len], &w[open + len + 1..]);
-    let tails = expand_braces(tail);
-    body.split(',').flat_map(|b| tails.iter().map(move |t| format!("{head}{b}{t}"))).take(64).collect()
+/// Groups nest. More than 64 alternatives is an error. An unclosed `{` is left as written.
+fn expand_braces(w: &str) -> Result<Vec<String>, String> {
+    fn matching(w: &str, open: usize) -> Option<usize> {
+        let mut depth = 0i32;
+        for (i, b) in w.as_bytes().iter().enumerate().skip(open) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    fn parts(body: &str) -> Vec<&str> {
+        let (mut out, mut start, mut depth) = (Vec::new(), 0, 0i32);
+        for (i, b) in body.as_bytes().iter().enumerate() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    out.push(&body[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(&body[start..]);
+        out
+    }
+    fn walk(w: &str, out: &mut Vec<String>) -> Result<(), String> {
+        let Some(open) = w.find('{') else {
+            out.push(w.to_string());
+            return Ok(());
+        };
+        let Some(close) = matching(w, open) else {
+            out.push(w.to_string());
+            return Ok(());
+        };
+        let (head, body, tail) = (&w[..open], &w[open + 1..close], &w[close + 1..]);
+        let mut tails = Vec::new();
+        walk(tail, &mut tails)?;
+        for alt in parts(body) {
+            let mut expanded = Vec::new();
+            walk(alt, &mut expanded)?;
+            for e in expanded {
+                for t in &tails {
+                    if out.len() >= 64 {
+                        return Err("too many alternatives".into());
+                    }
+                    out.push(format!("{head}{e}{t}"));
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(w, &mut out)?;
+    Ok(out)
 }
 
 /// An `Alt` from one brace-free alternative.
@@ -958,7 +1063,7 @@ fn glob_alt(a: &str) -> Result<Alt, String> {
         None => (if a.trim_end_matches('/').contains('/') && a.contains(['*', '?', '[']) { Anchor::Scope } else { Anchor::Anywhere }, a),
     };
     let mut parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
-    let name = if rest.ends_with('/') { None } else { parts.pop().map(Part::of).transpose()? };
+    let name = if rest.ends_with('/') || parts.last() == Some(&"**") { None } else { parts.pop().map(Part::of).transpose()? };
     Ok(Alt { from, dirs: parts.into_iter().map(Part::of).collect::<Result<_, _>>()?, name })
 }
 
@@ -1036,13 +1141,13 @@ fn normalized(s: &str, form: isize) -> Option<String> {
     }
 }
 
-/// Split on spaces, keeping "double quoted" runs together.
+/// Split on ASCII whitespace, keeping "double quoted" runs together.
 fn split_words(s: &str) -> Vec<String> {
     let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
     for c in s.chars() {
         match c {
             '"' => quoted = !quoted,
-            ' ' if !quoted => {
+            c if !quoted && c.is_ascii_whitespace() => {
                 if !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
                 }
@@ -1058,11 +1163,18 @@ fn split_words(s: &str) -> Vec<String> {
 
 fn range(v: &str, p: fn(&str) -> Option<u64>) -> Result<(u64, u64), String> {
     let bad = || format!("bad range {v}");
-    if let Some(r) = v.strip_prefix(">=").or(v.strip_prefix('>')) {
+    if let Some(r) = v.strip_prefix(">=") {
         return Ok((p(r).ok_or_else(bad)?, u64::MAX));
     }
-    if let Some(r) = v.strip_prefix("<=").or(v.strip_prefix('<')) {
+    // Strict bounds past the ends are empty, (1, 0).
+    if let Some(r) = v.strip_prefix('>') {
+        return Ok(p(r).ok_or_else(bad)?.checked_add(1).map_or((1, 0), |lo| (lo, u64::MAX)));
+    }
+    if let Some(r) = v.strip_prefix("<=") {
         return Ok((0, p(r).ok_or_else(bad)?));
+    }
+    if let Some(r) = v.strip_prefix('<') {
+        return Ok(p(r).ok_or_else(bad)?.checked_sub(1).map_or((1, 0), |hi| (0, hi)));
     }
     if let Some((a, b)) = v.split_once("..") {
         return Ok((p(a).ok_or_else(bad)?, p(b).ok_or_else(bad)?));
@@ -1174,6 +1286,23 @@ fn bonus(prev: Class, cur: Class) -> i32 {
 /// much as a visible name: its placement undoes the hidden-file tweak and
 /// puts it above a stem match ("keep" for keep.icon).
 const DOT_WHOLE: i32 = 16;
+
+/// Placement bonus and length to penalize for a contiguous prefix.
+/// A complete stem normally scores like a complete name. The app gives
+/// the stem a smaller bonus and charges for the extension as well.
+#[inline]
+fn prefix_placement(off: usize, end: usize, len: usize, stem: impl FnOnce() -> bool) -> (i32, usize) {
+    if end == len {
+        (100 + DOT_WHOLE * off as i32, end)
+    } else if !stem() {
+        (30, len)
+    } else if APP_COMPAT {
+        (80, len)
+    } else {
+        (100, end)
+    }
+}
+
 /// The placement bonus uncapped (see `fuzzy_score_capped`).
 const FULL: i32 = 100 + DOT_WHOLE;
 
@@ -1189,6 +1318,9 @@ type Wide<'a> = Option<&'a [u8; 64]>;
 
 /// `fuzzy_score` with the whole-name/stem/prefix bonus capped at `cap`.
 fn fuzzy_score_capped(name: &[u8], wide: Wide, q: &[u8], cap: i32) -> Option<i32> {
+    if q.is_empty() {
+        return None;
+    }
     if let Some(s) = prefix_score(name, q, cap) {
         return Some(s);
     }
@@ -1368,21 +1500,11 @@ fn fuzzy_from(
         score += SCORE_MATCH + if k == 0 { b * 2 } else { b };
     }
     // Whole-name and stem matches are what people mean most of the time. A
-    // leading dot doesn't count: "zshrc" means ~/.zshrc. A stem match is
-    // as good as a whole one, its length the stem's: "powercap" means
-    // powercap.rst as much as a folder powercap (files go first on ties,
-    // see `entry_key`).
-    let off = (name.len() > 1 && name[0] == b'.') as usize;
+    // leading dot doesn't count: "zshrc" means ~/.zshrc.
+    let off = (name.len() > 1 && name[0] == b'.' && q[0] != b'.') as usize;
     let at_stem = || end + 1 == name.iter().rposition(|&b| b == b'.').filter(|&p| p > off).unwrap_or(name.len());
-    let (placed, len) = if start != off || end + 1 - start != q.len() {
-        (0, name.len())
-    } else if end + 1 == name.len() {
-        (100 + DOT_WHOLE * off as i32, end + 1)
-    } else if at_stem() {
-        (100, end + 1)
-    } else {
-        (30, name.len())
-    };
+    let (placed, len) =
+        if start != off || end + 1 - start != q.len() { (0, name.len()) } else { prefix_placement(off, end + 1, name.len(), at_stem) };
     Some(score + placed.min(cap) - (len as i32).min(80) / 3)
 }
 
@@ -1391,9 +1513,9 @@ fn fuzzy_from(
 /// so the score comes from one pass over it. None if the name does not.
 #[inline]
 fn prefix_score(name: &[u8], q: &[u8], cap: i32) -> Option<i32> {
-    let off = (name.len() > 1 && name[0] == b'.') as usize;
+    let off = (name.len() > 1 && name[0] == b'.' && q[0] != b'.') as usize;
     let end = off + q.len();
-    if (off == 1 && q[0] == b'.') || name.len() < end || !name[off..end].iter().zip(q).all(|(&a, &b)| fold(a) == b) {
+    if name.len() < end || !name[off..end].iter().zip(q).all(|(&a, &b)| fold(a) == b) {
         return None;
     }
     // The first byte follows a delimiter (or nothing); each next one runs on
@@ -1407,13 +1529,7 @@ fn prefix_score(name: &[u8], q: &[u8], cap: i32) -> Option<i32> {
         }
         score += SCORE_MATCH + b.max(first).max(BONUS_CONSEC);
     }
-    let (placed, len) = if end == name.len() {
-        (100 + DOT_WHOLE * off as i32, end)
-    } else if name[end] == b'.' && !name[end + 1..].contains(&b'.') {
-        (100, end)
-    } else {
-        (30, name.len())
-    };
+    let (placed, len) = prefix_placement(off, end, name.len(), || name[end] == b'.' && !name[end + 1..].contains(&b'.'));
     Some(score + placed.min(cap) - (len as i32).min(80) / 3)
 }
 
@@ -1435,21 +1551,12 @@ fn rfind_folded(s: &[u8], c: u8) -> Option<usize> {
 fn single_score(name: &[u8], i: usize, cap: i32) -> i32 {
     let prev = if i == 0 { Class::Delim } else { class(name[i - 1]) };
     let mut score = SCORE_MATCH + bonus(prev, class(name[i])) * 2;
-    let off = (name.len() > 1 && name[0] == b'.') as usize;
+    let off = (name.len() > 1 && name[0] == b'.' && name[i] != b'.') as usize;
     let mut len = name.len();
     if i == off {
-        let stem = name.iter().rposition(|&b| b == b'.').filter(|&p| p > off).unwrap_or(name.len());
-        let whole = i + 1 == name.len() || i + 1 == stem;
-        score += cap.min(if i + 1 == name.len() {
-            100 + DOT_WHOLE * off as i32
-        } else if whole {
-            100
-        } else {
-            30
-        });
-        if whole {
-            len = i + 1;
-        }
+        let (placed, penalty_len) = prefix_placement(off, i + 1, name.len(), || name.iter().rposition(|&b| b == b'.') == Some(i + 1));
+        score += cap.min(placed);
+        len = penalty_len;
     }
     score - (len as i32).min(80) / 3
 }
@@ -1461,7 +1568,7 @@ fn single_score(name: &[u8], i: usize, cap: i32) -> i32 {
 /// `spaced` is false if the name has no space. Other word starts (`_`, `-`,
 /// camelCase) would cost a scan of every name per query, ~10x the price.
 fn typo_score(name: &[u8], wide: Wide, spaced: bool, q: &[u8]) -> Option<i32> {
-    let mut best = typo_at(name, wide, (name.len() > 1 && name[0] == b'.') as usize, q);
+    let mut best = typo_at(name, wide, (name.len() > 1 && name[0] == b'.' && q[0] != b'.') as usize, q);
     if spaced {
         for sp in memchr::memchr_iter(b' ', name) {
             best = best.max(typo_at(name, wide, sp + 1, q));
@@ -2078,7 +2185,9 @@ impl Searcher<'_> {
 
     fn search_form(&self, q: &Query) -> Vec<Hit> {
         let hits = self.search_once(q);
-        if q.tokens.iter().any(|t| !t.negate && t.edits > 0 && !t.deep) && !self.well_found(q, &hits) {
+        // The app allows one edit after the first character. The second
+        // pass also accepts a typo in the first letter or two in long words.
+        if !APP_COMPAT && q.tokens.iter().any(|t| !t.negate && t.edits > 0 && !t.deep) && !self.well_found(q, &hits) {
             return self.search_once(&q.deepen());
         }
         hits
@@ -2189,6 +2298,11 @@ impl Searcher<'_> {
         if t.mode != Mode::Fuzzy || q.kind.is_some() || q.size != (0, u64::MAX) || q.mtime != (0, u32::MAX) || q.path_re.is_some() || q.limit == 0 {
             return None;
         }
+        // NameInfo and the start bitmap skip a leading dot. Their score
+        // bound can miss the placement bonus when the query includes it.
+        if t.text.starts_with(b".") {
+            return None;
+        }
         // Typing on from a table (the last query was narrow): narrowing it
         // is cheaper.
         let scope = (q.scope.is_some() && hi - lo <= self.live.base.u / 4).then_some((lo, hi));
@@ -2259,7 +2373,7 @@ impl Searcher<'_> {
         // the token's first byte, plus its key.
         let (m, t0) = (t.text.len() as i32, t.text[0]);
         let base = 24 * m + 8 - if class(t0) == Class::Delim { 16 } else { 0 };
-        // A stem match's length penalty is the stem's, not the name's.
+        // The default stem bonus is also an upper bound for app builds.
         let cheap = |x: crate::index::NameInfo| {
             base + x.key as i32
                 + match x.head == t0 {
@@ -2606,14 +2720,8 @@ impl Searcher<'_> {
                         // One letter: the name's length says it all.
                         if n == 1 {
                             let off = (dot[w] >> (k % 64) & 1) as usize;
-                            let placed = if y.len == 1 {
-                                100 + DOT_WHOLE * off as i32
-                            } else if y.stem == 1 {
-                                100
-                            } else {
-                                30
-                            };
-                            own[i].push((base[i] + placed - pen(if placed >= 100 { off + 1 } else { off + y.len as usize }), k));
+                            let (placed, len) = prefix_placement(off, off + 1, off + y.len as usize, || y.stem == 1);
+                            own[i].push((base[i] + placed - pen(len), k));
                             continue;
                         }
                         let nm = idx.uname(k);
@@ -2621,14 +2729,8 @@ impl Searcher<'_> {
                         let off = (name.len() > 1 && name[0] == b'.') as usize;
                         let e = off + n;
                         if name.len() >= e && name[off + 1..e].iter().zip(&t.text[1..]).all(|(&a, &b)| fold(a) == b) {
-                            let placed = if e == name.len() {
-                                100 + DOT_WHOLE * off as i32
-                            } else if name[e] == b'.' && !name[e + 1..].contains(&b'.') {
-                                100
-                            } else {
-                                30
-                            };
-                            own[i].push((base[i] + placed - pen(if placed >= 100 { e } else { name.len() }), k));
+                            let (placed, len) = prefix_placement(off, e, name.len(), || name[e] == b'.' && !name[e + 1..].contains(&b'.'));
+                            own[i].push((base[i] + placed - pen(len), k));
                         }
                     }
                 }
@@ -3386,16 +3488,16 @@ impl Searcher<'_> {
                 let dir = &path[..cut];
                 if let Some(score) = q.match_path_with(path, o.kind, o.size, o.mtime, |_| *memo.entry(dir).or_insert_with(|| q.dir_match(dir))) {
                     let score = score + o.prior as i32 + rank_tweaks(name_flags(&path[cut + 1..]), o.kind, o.mtime, now);
-                    out.push(Hit { score, idx: u32::MAX, over: Some(path.clone()) });
+                    out.push((Hit { score, idx: u32::MAX, over: Some(path.clone()) }, o.kind & 3 == KIND_FILE));
                 }
             }
             out
         };
         let mut hits = if cands.len() <= OVERLAY_CHUNK { score(&cands) } else { cands.par_chunks(OVERLAY_CHUNK).flat_map_iter(score).collect() };
-        // Best first, equal scores by path (the overlay map's order).
-        hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.over.cmp(&b.over)));
+        // Best first, equal scores with files before non-files, then by path.
+        hits.sort_by(|a, b| b.0.score.cmp(&a.0.score).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.over.cmp(&b.0.over)));
         hits.truncate(q.limit);
-        hits
+        hits.into_iter().map(|(h, _)| h).collect()
     }
 
     /// For each dir: which tokens its name or an ancestor's matches, with the
@@ -3477,15 +3579,12 @@ impl<'a> Scan<'a> {
     fn score(&self, i: usize, p: u32, nh: NameHit, memo: DirMemo, floor: u64, pbuf: &mut Vec<u8>, re: Option<&regex::bytes::Regex>) -> Option<u64> {
         let idx = &self.live.base;
         let q = self.q;
-        let k = idx.kind(i);
-        if !q.kind_ok(k) || self.ranges.is_some_and(|r| !in_ranges(r, i as u32)) {
+        let k = self.live.kind(i);
+        if !q.kind_ok(k) || (q.apps && !q.app_kind_ok(&idx.name(i), k)) || self.ranges.is_some_and(|r| !in_ranges(r, i as u32)) {
             return None;
         }
-        if q.size != (0, u64::MAX) {
-            let sz = crate::index::dec_size(idx.size_raw(i));
-            if sz < q.size.0 || sz > q.size.1 {
-                return None;
-            }
+        if q.size != (0, u64::MAX) && !crate::index::bucket_holds(idx.size_raw(i), q.size.0, q.size.1) {
+            return None;
         }
         let mtime = idx.mtime(i);
         if q.mtime != (0, u32::MAX) && (mtime < q.mtime.0 || mtime > q.mtime.1) {
@@ -3541,7 +3640,7 @@ impl<'a> Scan<'a> {
         // are skipped whole.
         let filtered = q.kind.is_some() || q.size != (0, u64::MAX) || q.mtime != (0, u32::MAX);
         let zone_ok = |z: &Zone| {
-            crate::index::dec_size(z.max_size) >= q.size.0
+            crate::index::bucket_reaches(z.max_size, q.size.0)
                 && z.max_mtime >= q.mtime.0
                 && z.min_mtime <= q.mtime.1
                 && q.kind.is_none_or(|k| z.kinds & (1 << k) != 0 || (q.apps && z.kinds & (1 << KIND_LINK) != 0))
@@ -3630,12 +3729,13 @@ static MEMO_POOL: std::sync::Mutex<Vec<Vec<DirMemo>>> = std::sync::Mutex::new(Ve
 /// every name the same.
 #[derive(PartialEq)]
 struct NameKey {
-    tokens: Vec<(Vec<u8>, Mode, bool, bool)>,
+    tokens: Vec<(Vec<u8>, Mode, bool, bool, bool)>,
     exts: Vec<Vec<u8>>,
     /// `Query::not_exts` and the globs (as typed), which test names too.
     not_exts: Vec<Vec<u8>>,
     globs: Vec<(String, bool)>,
     name_re: Option<String>,
+    path_re: Option<String>,
     /// The entry range whose names alone were scored, if not all.
     scope: Option<(usize, usize)>,
 }
@@ -3643,11 +3743,12 @@ struct NameKey {
 impl NameKey {
     fn of(q: &Query, scope: Option<(usize, usize)>) -> NameKey {
         NameKey {
-            tokens: q.tokens.iter().map(|t| (t.text.clone(), t.mode, t.negate, t.deep)).collect(),
+            tokens: q.tokens.iter().map(|t| (t.text.clone(), t.mode, t.negate, t.deep, t.under)).collect(),
             exts: q.exts.clone(),
             not_exts: q.not_exts.clone(),
             globs: q.globs.iter().map(|g| (g.text.clone(), g.negate)).collect(),
             name_re: q.name_re.as_ref().map(|r| r.as_str().to_string()),
+            path_re: q.path_re.as_ref().map(|r| r.as_str().to_string()),
             scope,
         }
     }
@@ -3659,6 +3760,7 @@ impl NameKey {
             && self.not_exts == prev.not_exts
             && self.globs == prev.globs
             && self.name_re == prev.name_re
+            && self.path_re == prev.path_re
             && self.scope == prev.scope
             && self.tokens.len() == prev.tokens.len()
             && self.tokens.iter().any(|t| !t.2)
@@ -3666,13 +3768,14 @@ impl NameKey {
                 a.1 == b.1
                     && a.2 == b.2
                     && a.3 == b.3
+                    && a.4 == b.4
                     && if a.2 {
                         a.0 == b.0
                     } else if a.1 == Mode::Suffix {
                         a.0.ends_with(&b.0)
                     } else {
                         // Gaining a typo widens the match: score afresh.
-                        let typos = |t: &(Vec<u8>, Mode, bool, bool)| typo_edits(&t.0, t.1).min(1 + t.3 as u32);
+                        let typos = |t: &(Vec<u8>, Mode, bool, bool, bool)| typo_edits(&t.0, t.1).min(1 + t.3 as u32);
                         a.0.starts_with(&b.0) && typos(a) == typos(b)
                     }
             })
@@ -4074,6 +4177,49 @@ mod tests {
         assert_eq!(Searcher { live: &l }.search(&q).len(), 2);
     }
 
+    /// Strict bounds leave the bound out: size:>5 and size:<5 don't take 5.
+    #[test]
+    fn strict_bounds() {
+        let size = |s| Query::parse(s, "/h").unwrap().size;
+        assert_eq!((size("size:>5"), size("size:<5")), ((6, u64::MAX), (0, 4)));
+        assert_eq!((size("size:>=5"), size("size:<=5")), ((5, u64::MAX), (0, 5)));
+        assert_eq!((range(">1h", parse_age), range("<1h", parse_age)), (Ok((3601, u64::MAX)), Ok((0, 3599))));
+        assert!(Query::parse("size:<0", "/h").unwrap().match_path(b"/f", KIND_FILE, 0, 1).is_none());
+    }
+
+    /// A bare age is that whole unit, like `find -mtime`: 3d is 3 to 4 days ago.
+    #[test]
+    fn bare_mtime_is_whole_unit() {
+        let now = now_secs();
+        let (lo, hi) = Query::parse("mtime:3d", "/h").unwrap().mtime;
+        assert!(hi.abs_diff(now - 3 * 86400) <= 1 && hi - lo == 86400 - 1, "{lo} {hi}");
+        let (lo, hi) = Query::parse("mtime:2h", "/h").unwrap().mtime;
+        assert_eq!(hi - lo, 3600 - 1);
+    }
+
+    /// The last kind-setting filter wins: kind:dir after type:app means
+    /// folders, not the links that stand in for apps.
+    #[test]
+    fn kind_after_app_drops_links() {
+        assert!(!Query::parse("type:app kind:dir", "/h").unwrap().kind_ok(KIND_LINK));
+        assert!(Query::parse("kind:dir type:app", "/h").unwrap().kind_ok(KIND_LINK));
+    }
+
+    /// type:app,image is apps or images: .app folders and links, image files.
+    #[test]
+    fn app_among_types() {
+        let ent = |off, kind| RawEnt { name_off: off, name_len: 5, kind, size: 1, mtime: 1, child: NONE };
+        let ents = vec![ent(0, KIND_DIR), ent(5, KIND_LINK), ent(10, KIND_FILE), ent(15, KIND_FILE)];
+        let l = Live::new(Index::build(vec![Listing { id: 0, names: b"a.appb.appc.pngd.app".to_vec(), ents }], 0, 0, b"/h"));
+        for s in ["type:app,image", "type:image type:app"] {
+            let q = Query::parse(s, "/h").unwrap();
+            let mut got: Vec<Vec<u8>> = Searcher { live: &l }.search(&q).iter().map(|h| l.base.name(h.idx as usize).to_vec()).collect();
+            got.sort();
+            assert_eq!(got, [&b"a.app"[..], b"b.app", b"c.png"], "{s}");
+            assert!(q.match_path(b"/c.png", KIND_FILE, 1, 1).is_some() && q.match_path(b"/d.app", KIND_FILE, 1, 1).is_none(), "{s}");
+        }
+    }
+
     /// An age past what a u32 of seconds holds (136 years) is older than
     /// anything, not an age wrapped around to a few years.
     #[test]
@@ -4082,10 +4228,310 @@ mod tests {
         assert_eq!(q.mtime, (0, 0));
     }
 
+    /// `{a,{b,c}}` is a, b and c. A flat group still expands, and 65 alternatives is an error.
+    #[test]
+    fn nested_braces_expand() {
+        assert_eq!(expand_braces("{a,{b,c}}").unwrap(), ["a", "b", "c"]);
+        assert_eq!(expand_braces("*.{c,h}").unwrap(), ["*.c", "*.h"]);
+        assert_eq!(expand_braces("{src,include/{foo,bar}}").unwrap(), ["src", "include/foo", "include/bar"]);
+        let wide = format!("{{{}}}", (0..65).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+        assert!(expand_braces(&wide).is_err());
+    }
+
+    /// `in:~` and `in:~/x` are under home. `in:~alice/x` is not home with `alice/x` glued on.
+    #[test]
+    fn in_tilde_expands_home_only() {
+        let scope = |q: &str, home: &str| String::from_utf8(Query::parse(q, home).unwrap().scope.unwrap()).unwrap();
+        assert_eq!(scope("in:~alice/x", "/h"), "~alice/x");
+        assert_eq!(scope("in:~/x", "/h"), "/h/x");
+        assert_eq!(scope("in:~/x", "/h/"), "/h/x");
+        assert_eq!(scope("in:~", "/h"), "/h");
+        assert_eq!(expand_home("~/x", "/"), "/x");
+    }
+
+    /// Above 2 GiB the stored size is a 2 MiB bucket. A file in the bucket that
+    /// contains 3 GB matches `size:>3gb`, and a bucket that ends below the bound does not.
+    #[test]
+    fn size_bucket_above_2gib() {
+        let ent = |size| RawEnt { name_off: 0, name_len: 3, kind: KIND_FILE, size, mtime: 1, child: NONE };
+        let live = Live::new(Index::build(vec![Listing { id: 0, names: b"big".to_vec(), ents: vec![ent(3_001_000_000)] }], 0, 0, b"/h"));
+        let n = |q: &str| Searcher { live: &live }.search(&Query::parse(q, "/h").unwrap()).len();
+        assert_eq!(n("size:>3gb big"), 1);
+        assert_eq!(n("size:>3011mb big"), 0);
+        assert_eq!(n("size:3001000000..3001000000"), 1);
+        assert_eq!(n("size:3001000001..3001000000"), 0);
+        let small = Live::new(Index::build(vec![Listing { id: 0, names: b"big".to_vec(), ents: vec![ent(1000)] }], 0, 0, b"/h"));
+        let n = |q: &str| Searcher { live: &small }.search(&Query::parse(q, "/h").unwrap()).len();
+        assert_eq!(n("size:>500b big"), 1);
+        assert_eq!(n("size:>2000b big"), 0);
+    }
+
     /// type:app takes symlinks as folders; kind:file after it means files.
     #[test]
     fn app_links_only_as_folders() {
         assert!(Query::parse("type:app", "/h").unwrap().kind_ok(KIND_LINK));
         assert!(!Query::parse("type:app kind:file", "/h").unwrap().kind_ok(KIND_LINK));
+    }
+
+    #[test]
+    fn name_cache_separates_path_re() {
+        let ent = |off, len| RawEnt { name_off: off, name_len: len, kind: KIND_FILE, size: 1, mtime: 1, child: NONE };
+        let l = Live::new(Index::build(vec![Listing { id: 0, names: b"main.rsmain.py".to_vec(), ents: vec![ent(0, 7), ent(7, 7)] }], 0, 0, b"/h"));
+        let s = Searcher { live: &l };
+        let q_rs = Query::parse("path:rs$ main", "/h").unwrap();
+        assert_eq!(s.search(&q_rs).len(), 1);
+
+        let q_all = Query::parse("main", "/h").unwrap();
+        assert_eq!(s.search(&q_all).len(), 2);
+
+        let q_py = Query::parse("path:py$ main", "/h").unwrap();
+        let hits = s.search(&q_py);
+        assert_eq!(hits.len(), 1);
+        let mut p = Vec::new();
+        l.base.path(hits[0].idx as usize, &mut p);
+        assert_eq!(p, b"/main.py");
+    }
+
+    #[test]
+    fn name_cache_separates_under_token() {
+        let l = Live::new(Index::build(
+            vec![Listing {
+                id: 0,
+                names: b"foobar".to_vec(),
+                ents: vec![RawEnt { name_off: 0, name_len: 6, kind: KIND_FILE, size: 1, mtime: 1, child: NONE }],
+            }],
+            0,
+            0,
+            b"/h",
+        ));
+        let id = l.base.ent_names().get(1);
+        let s = Searcher { live: &l };
+
+        let q1 = Query::parse("foo bar", "/h").unwrap();
+        let pos1: Vec<&Token> = q1.tokens.iter().filter(|t| !t.negate).collect();
+        let s1 = s.names(&q1, &pos1, &[], 1, l.base.n).names.get(id).unwrap().score;
+
+        let q2 = Query::parse("foo/bar", "/h").unwrap();
+        let pos2: Vec<&Token> = q2.tokens.iter().filter(|t| !t.negate).collect();
+        let s2 = s.names(&q2, &pos2, &[], 1, l.base.n).names.get(id).unwrap().score;
+
+        assert_ne!(s1, s2);
+        assert_eq!(s1 - s2, 100);
+    }
+
+    #[test]
+    fn under_flag_preserved_past_token_cap() {
+        let q1 = Query::parse("a/b/c/d/e/f/g/h/i", "/h").unwrap();
+        assert_eq!(q1.tokens.len(), 8);
+        assert!(q1.tokens.last().unwrap().under);
+        assert!(!q1.tokens.first().unwrap().under);
+
+        let q2 = Query::parse("t1 t2 t3 t4 t5 t6 t7 t8 dir/file", "/h").unwrap();
+        assert_eq!(q2.tokens.len(), 8);
+        assert_eq!(q2.tokens.last().unwrap().under, !APP_COMPAT);
+    }
+
+    #[test]
+    fn empty_ext_ignored() {
+        assert_eq!(Query::parse("ext:rs,", "/h").unwrap().exts, vec![b"rs".to_vec()]);
+        assert!(Query::parse("ext:", "/h").unwrap().exts.is_empty());
+    }
+
+    #[test]
+    fn fuzzy_score_empty_query() {
+        assert_eq!(fuzzy_score(b".a", b""), None);
+        assert_eq!(fuzzy_score(b"", b""), None);
+    }
+
+    #[test]
+    fn overlay_tie_prefers_file_over_dir() {
+        let mut l = Live::new(Index::build(vec![Listing::default()], 0, 0, b"/h"));
+        for (path, kind) in [(&b"/aa_item"[..], KIND_DIR), (&b"/bb_item"[..], KIND_FILE)] {
+            let e = crate::live::OEnt::new(path, kind, 0, 1);
+            l.flat.masks.push(e.mask);
+            l.flat.items.push((path.to_vec(), e));
+            l.over.insert(path.to_vec(), e);
+        }
+        let q = Query::parse("limit:1 item", "/h").unwrap();
+        let hits = Searcher { live: &l }.search(&q);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].over.as_deref(), Some(&b"/bb_item"[..]));
+    }
+
+    #[test]
+    fn glob_trailing_double_star_matches_descendants() {
+        let ent = |off, len, kind, child| RawEnt { name_off: off, name_len: len, kind, size: 1, mtime: 1, child };
+        let mut l = Live::new(Index::build(
+            vec![
+                Listing { id: 0, names: b"p".to_vec(), ents: vec![ent(0, 1, KIND_DIR, 1)] },
+                Listing {
+                    id: 1,
+                    names: b"a.rssrcother".to_vec(),
+                    ents: vec![ent(0, 4, KIND_FILE, NONE), ent(4, 3, KIND_DIR, 2), ent(7, 5, KIND_DIR, 4)],
+                },
+                Listing { id: 2, names: b"a.rssub".to_vec(), ents: vec![ent(0, 4, KIND_FILE, NONE), ent(4, 3, KIND_DIR, 3)] },
+                Listing { id: 3, names: b"b.rs".to_vec(), ents: vec![ent(0, 4, KIND_FILE, NONE)] },
+                Listing { id: 4, names: b"a.rs".to_vec(), ents: vec![ent(0, 4, KIND_FILE, NONE)] },
+            ],
+            0,
+            0,
+            b"/h",
+        ));
+        for (path, name) in [
+            (&b"/p/src/over_direct.rs"[..], &b"over_direct.rs"[..]),
+            (&b"/p/src/sub/over_nested.rs"[..], &b"over_nested.rs"[..]),
+            (&b"/p/other/over_other.rs"[..], &b"over_other.rs"[..]),
+        ] {
+            let e = crate::live::OEnt::new(name, KIND_FILE, 1, 1);
+            l.flat.masks.push(e.mask);
+            l.flat.items.push((path.to_vec(), e));
+            l.over.insert(path.to_vec(), e);
+        }
+        let search = |raw: &str| -> Vec<Vec<u8>> {
+            let q = Query::parse(raw, "/h").unwrap();
+            let mut out: Vec<Vec<u8>> = Searcher { live: &l }
+                .search(&q)
+                .into_iter()
+                .map(|h| {
+                    if let Some(p) = h.over {
+                        p
+                    } else {
+                        let mut p = Vec::new();
+                        l.base.path(h.idx as usize, &mut p);
+                        p
+                    }
+                })
+                .collect();
+            out.sort();
+            out
+        };
+
+        let q_inc = Query::parse("in:/p src/**", "/h").unwrap();
+        assert!(q_inc.match_path(b"/p/src/a.rs", KIND_FILE, 1, 1).is_some());
+        assert!(q_inc.match_path(b"/p/src/sub/b.rs", KIND_FILE, 1, 1).is_some());
+        assert!(q_inc.match_path(b"/p/other/a.rs", KIND_FILE, 1, 1).is_none());
+        assert!(q_inc.match_path(b"/p/src", KIND_DIR, 0, 1).is_none());
+        assert_eq!(
+            search("in:/p src/**"),
+            vec![
+                b"/p/src/a.rs".to_vec(),
+                b"/p/src/over_direct.rs".to_vec(),
+                b"/p/src/sub".to_vec(),
+                b"/p/src/sub/b.rs".to_vec(),
+                b"/p/src/sub/over_nested.rs".to_vec(),
+            ]
+        );
+
+        let q_exc = Query::parse("in:/p !src/**", "/h").unwrap();
+        assert!(q_exc.match_path(b"/p/src/a.rs", KIND_FILE, 1, 1).is_none());
+        assert!(q_exc.match_path(b"/p/src/sub/b.rs", KIND_FILE, 1, 1).is_none());
+        assert!(q_exc.match_path(b"/p/other/a.rs", KIND_FILE, 1, 1).is_some());
+        assert_eq!(
+            search("in:/p !src/**"),
+            vec![b"/p/a.rs".to_vec(), b"/p/other".to_vec(), b"/p/other/a.rs".to_vec(), b"/p/other/over_other.rs".to_vec(), b"/p/src".to_vec(),]
+        );
+
+        let q_all = Query::parse("in:/p **", "/h").unwrap();
+        assert!(q_all.match_path(b"/p/a.rs", KIND_FILE, 1, 1).is_some());
+        assert!(q_all.match_path(b"/p/src/sub/b.rs", KIND_FILE, 1, 1).is_some());
+        let all = search("in:/p **");
+        assert!(all.contains(&b"/p/a.rs".to_vec()));
+        assert!(all.contains(&b"/p/src/sub/b.rs".to_vec()));
+        assert!(all.contains(&b"/p/src/sub/over_nested.rs".to_vec()));
+
+        let q_ext = Query::parse("in:/p src/**.rs", "/h").unwrap();
+        assert!(q_ext.match_path(b"/p/src/a.rs", KIND_FILE, 1, 1).is_some());
+        assert!(q_ext.match_path(b"/p/src/sub/b.rs", KIND_FILE, 1, 1).is_none());
+        assert_eq!(search("in:/p src/**.rs"), vec![b"/p/src/a.rs".to_vec(), b"/p/src/over_direct.rs".to_vec()]);
+    }
+
+    #[test]
+    fn dotfile_explicit_query_gets_placement_bonus() {
+        let general = fuzzy_from(
+            b".zshrc",
+            b".zshrc",
+            100,
+            5,
+            |k, from, to| Some(from + find_folded(&b".zshrc"[from..=to], b".zshrc"[k])?),
+            |k, to| rfind_folded(&b".zshrc"[..to], b".zshrc"[k]),
+        );
+        assert_eq!(prefix_score(b".zshrc", b".zshrc", 100), general);
+        assert!(prefix_score(b".zshrc", b".zshrc", 100).is_some());
+
+        let exact = fuzzy_score(b".zshrc", b".zshrc").unwrap();
+        let unplaced = fuzzy_score(b"a.zshrc", b".zshrc").unwrap();
+        assert_eq!(exact - unplaced, 100);
+        // In app builds a stem loses 20 points plus one for the longer name.
+        let stem = if APP_COMPAT { exact - 21 } else { exact };
+        assert_eq!(fuzzy_score(b".zshrc.bak", b".zshrc"), Some(stem));
+        assert!(exact > fuzzy_score(b".zshrc_bak", b".zshrc").unwrap());
+        assert_eq!(fuzzy_score(b".zshrc", b"zshrc"), Some(128 + 100 + DOT_WHOLE - 2));
+
+        assert_eq!(prefix_score(b".a", b".", FULL), fuzzy_score(b".a", b"."));
+        assert_eq!(fuzzy_score(b".a", b"."), Some(SCORE_MATCH + 30));
+        assert_eq!(fuzzy_score(b".", b"."), Some(SCORE_MATCH + 100));
+
+        assert!(typo_score(b".zshrc", None, false, b".zsrhc").is_some());
+        assert!(typo_score(b".zshrc", None, false, b"zsrhc").is_some());
+    }
+
+    #[test]
+    fn broad_dotfile_query_ranks_the_exact_match_first() {
+        let mut l = Listing::default();
+        let now = now_secs();
+        for i in 0..=25_000 {
+            let name = if i == 0 { ".zshrc".to_string() } else { format!("{i}.zshrc") };
+            l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind: KIND_FILE, size: 1, mtime: now, child: NONE });
+            l.names.extend_from_slice(name.as_bytes());
+        }
+        let live = Live::new(Index::build(vec![l], 0, 0, b"/h"));
+        let q = Query::parse(".zshrc limit:1", "/h").unwrap();
+        let hits = Searcher { live: &live }.search(&q);
+        assert_eq!(&*live.base.name(hits[0].idx as usize), b".zshrc");
+    }
+
+    #[test]
+    fn app_query_typo_limits() {
+        let mut listing = Listing::default();
+        for name in ["alpha.txt", "abcdefgh.txt"] {
+            listing.ents.push(RawEnt {
+                name_off: listing.names.len() as u32,
+                name_len: name.len() as u16,
+                kind: KIND_FILE,
+                size: 1,
+                mtime: 1,
+                child: NONE,
+            });
+            listing.names.extend_from_slice(name.as_bytes());
+        }
+        let live = Live::new(Index::build(vec![listing], 0, 0, b"/h"));
+        let matches = |text| !Searcher { live: &live }.search(&Query::parse(text, "/h").unwrap()).is_empty();
+        assert!(matches("alpxa"));
+        assert!(matches("alhpa"));
+        assert_eq!(matches("xlpha"), !cfg!(feature = "app-compat"));
+        assert_eq!(matches("abxdxfgh"), !cfg!(feature = "app-compat"));
+    }
+
+    #[test]
+    fn app_query_word_limit_preserves_negations_and_filters() {
+        let q = Query::parse("a b !skip c d e f g h i ext:txt", "/h").unwrap();
+        let words: Vec<_> = q.tokens.iter().filter(|t| !t.negate).map(|t| t.text[0]).collect();
+        let expected = if cfg!(feature = "app-compat") { b"abcdefgh" } else { b"bcdefghi" };
+        assert_eq!(&words, expected);
+        assert!(q.tokens.iter().any(|t| t.negate && t.text == b"skip"));
+        assert_eq!(q.exts, [b"txt".to_vec()]);
+    }
+
+    #[test]
+    fn app_query_stem_ranking() {
+        for word in ["a", "foo"] {
+            let full = fuzzy_score(word.as_bytes(), word.as_bytes()).unwrap();
+            let name = format!("{word}.txt");
+            let stem = fuzzy_score(name.as_bytes(), word.as_bytes()).unwrap();
+            let expected = if cfg!(feature = "app-compat") { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal };
+            assert_eq!(full.cmp(&stem), expected);
+            assert!(stem > fuzzy_score(format!("{word}_bar.txt").as_bytes(), word.as_bytes()).unwrap());
+            assert_eq!(prefix_score(name.as_bytes(), word.as_bytes(), FULL), Some(stem));
+        }
     }
 }
