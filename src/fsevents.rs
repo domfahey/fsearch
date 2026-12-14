@@ -162,10 +162,11 @@ impl Drop for Stream {
 /// Watch `root` from `since` (an event id). Batches of directory-level events,
 /// stamped with `stream`, arrive on `tx` until the returned stream is
 /// dropped. A follower also watches its data directory for owner saves.
-pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, root: &[u8], ours: &[u8]) -> Result<Stream, &'static str> {
+/// A scoped index may rely on Git metadata outside its name-search root.
+pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, root: &[u8], ours: &[u8], git: Option<&[u8]>) -> Result<Stream, &'static str> {
     let a = api();
-    let paths: &[&[u8]] = if crate::engine::under(ours, root) { &[root] } else { &[root, ours] };
-    let paths = paths.iter().map(|&p| CString::new(p)).collect::<Result<Vec<_>, _>>().map_err(|_| "invalid watch path")?;
+    let paths = std::iter::once(root).chain((!crate::engine::under(ours, root)).then_some(ours)).chain(git);
+    let paths = paths.map(CString::new).collect::<Result<Vec<_>, _>>().map_err(|_| "invalid watch path")?;
     unsafe {
         let strings: Vec<_> = paths.iter().map(|p| (a.string)(std::ptr::null(), p.as_ptr(), 0x0800_0100)).collect();
         let arr = if strings.iter().any(|p| p.is_null()) {

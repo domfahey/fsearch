@@ -66,6 +66,9 @@ impl Flat {
 
 pub struct Live {
     pub base: Index,
+    /// In a scoped index, parents above this path are synthetic. They
+    /// cannot answer lookups for inherited ignore files or repo markers.
+    pub(crate) scoped_root: Option<Vec<u8>>,
     dead: Vec<u64>,
     pub dead_count: usize,
     /// Base directories whose hidden flag has changed. Replacing the directory
@@ -136,6 +139,7 @@ impl Live {
         let synced_at = base.synced_at;
         Live {
             base,
+            scoped_root: None,
             dead: vec![0; words],
             dead_count: 0,
             hidden_flips: HashSet::new(),

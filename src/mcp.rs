@@ -243,13 +243,14 @@ impl Session {
         }
         let mut p = split(&query, false);
         let dirs = rewrite_lone_dir(&mut p);
+        let git_requested = asks_for_git(&query);
         let req = |words: &[String], hide: bool| {
             let mut r = json!({
                 "q": words.iter().chain(&p.filters).cloned().collect::<Vec<_>>().join(" "),
                 "limit": max, "offset": offset, "git": true, "boost": true,
             });
             // What git ignores isn't the project's, unless asked for.
-            if hide && !query.contains(".git") {
+            if hide && !git_requested {
                 r["ignored"] = false.into();
             }
             if !p.filters.iter().any(|f| f.starts_with("kind:")) {
@@ -261,8 +262,7 @@ impl Session {
             // A repo's own files aren't the project's (unless asked for):
             // git status leaves them out of a repo, this out of a folder of repos.
             let mut globs = p.globs.clone();
-            let in_repo = scope.as_deref().is_some_and(|s| Path::new(s).join(".git").exists());
-            if !query.contains(".git") && (!hide || !in_repo) {
+            if !git_requested {
                 globs.push("!.git/".into());
             }
             if !globs.is_empty() {
@@ -283,6 +283,10 @@ impl Session {
         // typos only from five letters.
         for (i, w) in p.words.iter().enumerate().filter(|(_, w)| (3..5).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_alphanumeric())) {
             for j in 0..w.len() - 1 {
+                // Leave room for the ignored-file retry and the final content fallback.
+                if self.asks.get() + 2 >= MAX_ASKS {
+                    break;
+                }
                 let mut t = w.clone().into_bytes();
                 t.swap(j, j + 1);
                 let mut words = p.words.clone();
@@ -306,6 +310,10 @@ impl Session {
         // Nothing: drop one word at a time (the last first).
         if p.words.len() > 1 {
             for i in (0..p.words.len()).rev() {
+                // Word dropping is optional; keep the final content search available.
+                if self.asks.get() + 1 >= MAX_ASKS {
+                    break;
+                }
                 let fewer: Vec<String> = p.words.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, w)| w.clone()).collect();
                 let Ok(r) = self.ask(&req(&fewer, true)) else { break };
                 let hits = r["hits"].as_array().cloned().unwrap_or_default();
@@ -976,6 +984,12 @@ fn words(s: &str) -> Vec<String> {
     out
 }
 
+/// Git internals are opt-in only when `.git` is a positive path component;
+/// substrings such as `.gitignore` and negative globs do not count.
+fn asks_for_git(query: &str) -> bool {
+    words(query).iter().any(|word| !word.starts_with('!') && word.split('/').any(|component| component == ".git"))
+}
+
 /// `*.rs`, `**/*.rs`, `*.{ts,tsx}`: the extensions, as `ext:` takes them.
 fn ext_glob(w: &str) -> Option<String> {
     let rest = w.strip_prefix("**/").unwrap_or(w).strip_prefix("*.")?;
@@ -1557,6 +1571,88 @@ mod tests {
         handle.join().unwrap();
         std::fs::remove_dir_all(d).unwrap();
         assert_eq!((changed, ignored), (Err("still reading git status".into()), Err("cannot search ignored files".into())));
+    }
+
+    #[test]
+    fn find_files_only_allows_explicit_positive_git_path_requests() {
+        use std::os::unix::net::UnixListener;
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("mcp-git-exclude-{}", std::process::id()));
+        let repo = d.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let head = repo.join(".git/HEAD").to_string_lossy().into_owned();
+        let config = repo.join(".git/config").to_string_lossy().into_owned();
+        let listener = UnixListener::bind(crate::server::socket_path(&d)).unwrap();
+        let handle = std::thread::spawn(move || {
+            for (i, query) in ["HEAD", "HEAD !.github/", ".gitignore", ".git/HEAD", ".git/config", "**/.git/**"].iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut text = String::new();
+                BufReader::new(&stream).read_line(&mut text).unwrap();
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let expected_q = if i == 1 {
+                    "HEAD"
+                } else if i == 5 {
+                    ""
+                } else {
+                    *query
+                };
+                assert_eq!(request["q"], expected_q, "{request}");
+                let has_exclusion = request["glob"].as_array().is_some_and(|gs| gs.iter().any(|g| g == "!.git/"));
+                if i < 3 {
+                    assert!(has_exclusion, "unavailable Git status must not expose metadata: {request}");
+                    if i == 0 {
+                        assert_eq!(request["glob"], json!(["!.git/"]));
+                    } else if i == 1 {
+                        assert!(request["glob"].as_array().unwrap().iter().any(|g| g == "!.github/"), "{request}");
+                    }
+                    assert_eq!(request["ignored"], false);
+                } else {
+                    assert!(!has_exclusion, "explicit Git path request should be allowed: {request}");
+                    assert!(request.get("ignored").is_none(), "{request}");
+                    if i == 5 {
+                        assert!(request["glob"].as_array().unwrap().iter().any(|g| g == "**/.git/**"), "{request}");
+                    }
+                }
+                let path = if i == 4 { config.clone() } else { head.clone() };
+                writeln!(stream, "{}", json!({"ok":true,"hits":[{"path":path}]})).unwrap();
+            }
+        });
+        let s = Session { dir: d.clone(), home: "/h".into(), root: "/p".into(), outbox: vec![], asked_roots: 0, asks: Default::default() };
+        for query in ["HEAD", "HEAD !.github/", ".gitignore", ".git/HEAD", ".git/config", "**/.git/**"] {
+            let _ = s.find_files(&json!({"query":query, "path":repo}));
+        }
+        handle.join().unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn find_files_no_hit_typo_search_keeps_fallback_within_budget() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("mcp-budget-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let listener = UnixListener::bind(crate::server::socket_path(&d)).unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut count = 0;
+            let mut last = Value::Null;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut text = String::new();
+                if BufReader::new(&stream).read_line(&mut text).unwrap() == 0 {
+                    break;
+                }
+                count += 1;
+                last = serde_json::from_str(&text).unwrap();
+                writeln!(stream, "{}", json!({"ok":true,"hits":[],"files":[]})).unwrap();
+            }
+            (count, last)
+        });
+        let s = Session { dir: d.clone(), home: "/h".into(), root: "/p".into(), outbox: vec![], asked_roots: 0, asks: Default::default() };
+        let result = s.find_files(&json!({"query":"abcd efgh ijkl mnop qrst"}));
+        drop(UnixStream::connect(crate::server::socket_path(&d)).unwrap());
+        let (count, last) = handle.join().unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert!(count <= MAX_ASKS, "made {count} requests");
+        assert_eq!(last["op"], "grep", "final content fallback was skipped: {last}");
     }
 
     #[test]

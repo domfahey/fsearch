@@ -109,6 +109,7 @@ struct Shared {
     home: String,
     /// Canonical path of the folder to index and watch, normally "/".
     root: Vec<u8>,
+    git_watch: RwLock<Option<GitWatch>>,
     dir: PathBuf,
     /// Wakes the apply loop; an empty batch is a no-op wake-up.
     wake: Sender<Vec<fsevents::Event>>,
@@ -254,6 +255,33 @@ fn resolve_root(path: Option<std::ffi::OsString>) -> Result<Vec<u8>, String> {
     Ok(path.as_bytes().to_vec())
 }
 
+/// When only a subdirectory is indexed, staging a file modifies the
+/// enclosing checkout's index without touching the search root.
+#[derive(PartialEq, Eq)]
+struct GitWatch {
+    dir: Vec<u8>,
+    marker: Vec<u8>,
+}
+
+impl GitWatch {
+    fn outside(root: &[u8], home: &str) -> Option<Self> {
+        let path = Path::new(std::ffi::OsStr::from_bytes(root));
+        for parent in path.ancestors().take_while(|p| p.parent().is_some() && *p != Path::new(home)) {
+            let dir = parent.as_os_str().as_bytes();
+            let marker = crate::live::join(dir, b".git");
+            let Some(m) = crate::live::lstat(&marker) else { continue };
+            let git = content::git_index_dir(dir, m.kind)?;
+            let git = std::fs::canonicalize(std::ffi::OsStr::from_bytes(&git)).ok()?;
+            let dir = git.to_str()?.as_bytes();
+            if under(dir, root) || !git.is_dir() || !git.join("HEAD").is_file() {
+                return None;
+            }
+            return Some(Self { dir: dir.to_vec(), marker });
+        }
+        None
+    }
+}
+
 /// Keep the socket where clients expect it, but never load an unrelated
 /// name index or content segments when a test reuses its HOME.
 fn scoped_dir(dir: &Path, root: &[u8]) -> PathBuf {
@@ -317,6 +345,7 @@ impl Engine {
             live: RwLock::new(None),
             loading: (Mutex::new(loading.is_some()), Condvar::new()),
             content: RwLock::new(content),
+            git_watch: RwLock::new(None),
             home: opts.home,
             root,
             dir,
@@ -339,7 +368,9 @@ impl Engine {
             content_early: Mutex::new(Vec::new()),
             on_change: RwLock::new(Vec::new()),
         });
-        if owner {
+        // A scoped restart may have saved newer content exclusions than
+        // names. Let replay restore those markers before reconciling the two.
+        if owner && (shared.root == b"/" || loading.is_none() || !shared.content_ready.load(Ordering::Relaxed)) {
             start_content(&shared);
         }
         let s = shared.clone();
@@ -376,7 +407,7 @@ impl Engine {
                     }
                 },
             };
-            *s.live.write().unwrap() = Some(live);
+            s.install(live);
             s.early.lock().unwrap().clear();
             *s.loading.0.lock().unwrap() = false;
             s.loading.1.notify_all();
@@ -403,6 +434,11 @@ impl Engine {
 
     pub fn home(&self) -> &str {
         &self.s.home
+    }
+
+    /// The canonical search root, or `/` for a whole-disk index.
+    pub fn root(&self) -> &[u8] {
+        &self.s.root
     }
 
     /// The cache directory selected at startup, including any root scope.
@@ -439,9 +475,8 @@ impl Engine {
         let q = self.s.scoped_query(q);
         let (found, early) = self.s.with_names(q.scope.as_deref(), |live| {
             let mut p = Vec::new();
-            search_pool()
-                .install(|| Searcher { live }.search(&q))
-                .into_iter()
+            let (hits, sizes) = search_pool().install(|| Searcher { live }.search_files(&q));
+            hits.into_iter()
                 .map(|h| {
                     let (kind, size, mtime) = match &h.over {
                         Some(path) => {
@@ -452,7 +487,8 @@ impl Engine {
                         None => {
                             let i = h.idx as usize;
                             live.base.path(i, &mut p);
-                            (live.kind(i), live.base.size_of(i), live.base.mtime(i))
+                            let size = sizes.get(&i).copied().unwrap_or_else(|| live.base.size_of(i));
+                            (live.kind(i), size, live.base.mtime(i))
                         }
                     };
                     Found { path: PathBuf::from(std::ffi::OsStr::from_bytes(&p)), kind, size, mtime, score: h.score }
@@ -556,6 +592,11 @@ impl Engine {
 type Resync = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 
 impl Shared {
+    fn install(&self, mut live: Live) {
+        live.scoped_root = (self.root != b"/").then(|| self.root.clone());
+        *self.live.write().unwrap() = Some(live);
+    }
+
     fn indexing(&self) -> String {
         if self.root != b"/" {
             return "indexing: listing FSEARCH_ROOT".into();
@@ -645,12 +686,18 @@ impl Shared {
 
     /// (Re)start the FSEvents stream from `since`, replacing any old one.
     fn watch(&self, since: u64) {
+        self.watch_with_git(since, GitWatch::outside(&self.root, &self.home));
+    }
+
+    fn watch_with_git(&self, since: u64, git: Option<GitWatch>) {
+        let mut active = self.git_watch.write().unwrap();
         let n = self.streams.load(Ordering::Relaxed).wrapping_add(1);
         // 0.5 s of latency lets fseventsd batch a burst of churn into one
         // wakeup instead of one per write (an isolated change still arrives
         // at once: the stream keeps NO_DEFER). `Pace` keeps a busy folder
         // from being listed that often anyway.
-        let new = match fsevents::watch(since, self.wake.clone(), n, &self.root, &self.ours) {
+        let metadata = git.as_ref().map(|g| g.dir.as_slice());
+        let new = match fsevents::watch(since, self.wake.clone(), n, &self.root, &self.ours, metadata) {
             Ok(new) => new,
             Err(e) => {
                 log(format!("cannot watch for changes: {e}"));
@@ -661,6 +708,30 @@ impl Shared {
         self.since.store(since, Ordering::Relaxed);
         self.streams.store(n, Ordering::Relaxed);
         *self.stream.lock().unwrap() = Some(new);
+        *active = git;
+    }
+
+    /// A parent marker can appear, disappear, or point to a new index
+    /// without any filesystem event inside the search root.
+    fn refresh_git_watch(&self, rules_changed: bool) {
+        let next = GitWatch::outside(&self.root, &self.home);
+        let active = self.git_watch.read().unwrap();
+        let changed = *active != next;
+        if !changed && !rules_changed {
+            return;
+        }
+        let repo = next.as_ref().or(active.as_ref()).and_then(|g| g.marker.strip_suffix(b"/.git")).map(<[u8]>::to_vec);
+        drop(active);
+        if changed {
+            // Replay from the last applied event to cover the stream change.
+            let since = self.live.read().unwrap().as_ref().map_or_else(fsevents::current_id, |l| l.event_id);
+            self.watch_with_git(since, next);
+        }
+        if let Some(repo) = repo {
+            for notify in self.on_change.read().unwrap().iter() {
+                notify(&[(&repo, true)]);
+            }
+        }
     }
 
     /// A follower picks up what the owner wrote: a newer name-index save
@@ -676,7 +747,7 @@ impl Shared {
                 z.seed(&base);
             }
             self.watch(base.event_id);
-            *self.live.write().unwrap() = Some(Live::new(base));
+            self.install(Live::new(base));
         }
         let cdir = self.dir.join("content");
         let changed = std::fs::metadata(&cdir).and_then(|m| m.modified()).ok();
@@ -915,6 +986,21 @@ fn content_pool(threads: usize, qos: libc::qos_class_t) -> rayon::ThreadPool {
         .unwrap()
 }
 
+fn early_content_wants(early: &Early, home: &[u8]) -> Vec<(Vec<u8>, bool, content::Docs)> {
+    // The partial index can resolve inherited rules but only lists this subtree.
+    content::wanted_now(&early.live, home, &[(early.dir.clone(), true)])
+}
+
+// A partial sync reads parent rules too. Sample them at that point so a
+// short-lived change between two timer ticks cannot persist in one subtree.
+fn inherited_changed(rules: &mut content::InheritedRules, last_poll: &mut Instant, syncing: bool) -> bool {
+    if rules.is_empty() || (!syncing && last_poll.elapsed() < CONTENT_QUIET) {
+        return false;
+    }
+    *last_poll = Instant::now();
+    rules.changed()
+}
+
 fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
     // Indexing file contents is background work: utility QoS keeps it off
     // the user's way (lower CPU priority and IO tier).
@@ -923,6 +1009,7 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
     // Lazily created once for the initial build and dropped when steady-state begins.
     let mut fast: Option<rayon::ThreadPool> = None;
     let home = shared.home.as_bytes().to_vec();
+    let mut inherited = content::InheritedRules::new(&shared.root, &home);
     // First run, while the whole disk is listed: index the folders searches
     // ask about from their early indexes (any request still queued when the
     // whole index lands is handled after the initial sync of all of home).
@@ -931,7 +1018,7 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
             Ok((_, dirs)) => {
                 for dir in dirs {
                     let Some(e) = shared.early.lock().unwrap().iter().find(|e| e.dir == dir).cloned() else { continue };
-                    sync_wants(shared, &pool, Some(&mut fast), content::wants(&e.live, &home, &[], std::slice::from_ref(&dir)));
+                    sync_wants(shared, &pool, Some(&mut fast), early_content_wants(&e, &home));
                     shared.content_early.lock().unwrap().push(dir);
                 }
             }
@@ -949,8 +1036,9 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
     // save lands in ~2s; files apps rewrite every second (state, logs) cost
     // one reindex per 5 min instead of one per event batch.
     let mut pending: HashMap<(Vec<u8>, bool), (Instant, Instant)> = HashMap::new();
+    let mut last_rules = Instant::now();
     loop {
-        let wait = if pending.is_empty() {
+        let mut wait = if pending.is_empty() {
             Duration::from_secs(3600)
         } else {
             let now = Instant::now();
@@ -964,6 +1052,9 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
                 .min()
                 .unwrap_or(Duration::ZERO)
         };
+        if !inherited.is_empty() {
+            wait = wait.min(CONTENT_QUIET.saturating_sub(last_rules.elapsed()));
+        }
         match rx.recv_timeout(wait) {
             Ok(first) => {
                 let now = Instant::now();
@@ -994,7 +1085,8 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
             .filter(|(_, (first, last))| last.elapsed() >= CONTENT_QUIET || first.elapsed() >= CONTENT_MAX_WAIT)
             .map(|(k, _)| k.clone())
             .collect();
-        if ripe.is_empty() {
+        let rules_changed = inherited_changed(&mut inherited, &mut last_rules, !ripe.is_empty());
+        if !rules_changed && ripe.is_empty() {
             continue;
         }
         let (mut dirs, mut trees) = (Vec::<Vec<u8>>::new(), Vec::<Vec<u8>>::new());
@@ -1002,7 +1094,14 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
             pending.remove(k);
             if k.1 { trees.push(k.0.clone()) } else { dirs.push(k.0.clone()) }
         }
-        sync(shared, &pool, None, &home, &dirs, &trees);
+        if rules_changed {
+            shared.refresh_git_watch(true);
+            // A rule edit can affect the whole scoped tree, including any
+            // folders already due to sync in this batch.
+            sync(shared, &pool, None, &home, &[], std::slice::from_ref(&shared.root));
+        } else {
+            sync(shared, &pool, None, &home, &dirs, &trees);
+        }
         shared.dirty.clear(&ripe);
     }
 }
@@ -1148,7 +1247,7 @@ fn compact(shared: &Shared) {
     };
     let idx = saved_index(Index::build(ls, eid, synced, shared.home.as_bytes()), &shared.dir);
     let n = idx.n;
-    *shared.live.write().unwrap() = Some(Live::new(idx));
+    shared.install(Live::new(idx));
     // Rare enough to afford the lstats: forget cache dirs whose tag is gone.
     if let Some(l) = walk::LAZY.get() {
         l.prune();
@@ -1411,6 +1510,9 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
 
 fn apply_loop_from(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>, mut last_events: Instant, mut last_save: Instant) {
     let mut last_follow = Instant::now();
+    let mut last_git = Instant::now();
+    let mut deferred_content = (shared.root != b"/" && shared.owner() && shared.content_rx.lock().unwrap().is_some()).then(Instant::now);
+    let has_parent_rules = shared.root != shared.home.as_bytes() && under(&shared.root, shared.home.as_bytes());
     let ours = shared.ours.as_slice();
     // Events fseventsd dropped before we read them: (replay from, last drop).
     let mut gap: Option<(u64, Instant)> = None;
@@ -1433,6 +1535,23 @@ fn apply_loop_from(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>, mut
     let mut lazy = Lazy::default();
     loop {
         let mut wait = if gap.is_some() && relist_due.is_none() { Duration::from_millis(250) } else { Duration::from_secs(60) };
+        // HISTORY_DONE is observed before its batch is applied. Check here,
+        // after the previous pass, and bound the wait if replay is delayed.
+        if let Some(start) = deferred_content {
+            let remaining = CONTENT_QUIET.saturating_sub(start.elapsed());
+            if remaining.is_zero() || (!shared.replaying.load(Ordering::Relaxed) && gap.is_none() && pace.held.is_empty()) {
+                start_content(shared);
+                deferred_content = None;
+            } else {
+                wait = wait.min(remaining);
+            }
+        }
+        // Owners indexing a subtree of HOME already check Git markers in
+        // the content loop. Followers and other scoped roots have no such poll.
+        let poll_git = shared.root != b"/" && !(has_parent_rules && shared.owner());
+        if poll_git {
+            wait = wait.min(CONTENT_QUIET.saturating_sub(last_git.elapsed()));
+        }
         if let Some(w) = pace.wait(Instant::now()) {
             wait = wait.min(w);
         }
@@ -1457,6 +1576,10 @@ fn apply_loop_from(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>, mut
             Err(RecvTimeoutError::Disconnected) => return,
         };
         events.extend(rx.try_iter().flatten());
+        if poll_git && last_git.elapsed() >= CONTENT_QUIET {
+            last_git = Instant::now();
+            shared.refresh_git_watch(false);
+        }
         // A stream replaced from outside (a follower reloading its owner's
         // save) replays from its own start into a snapshot that holds none
         // of what was seen before: seen_max and any old-stream gap restart
@@ -1474,6 +1597,17 @@ fn apply_loop_from(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>, mut
         // The owner wrote the index files: a follower picks that up now
         // rather than at its next periodic check.
         let owner_wrote = events.iter().any(|e| under(&e.path, ours));
+        // A gitfile can point elsewhere. Tell Git about the logical marker
+        // once per batch, without listing the external metadata directory.
+        if shared.root != b"/"
+            && !events.is_empty()
+            && let Some(git) = shared.git_watch.read().unwrap().as_ref()
+            && events.iter().any(|e| under(&e.path, &git.dir))
+        {
+            for notify in shared.on_change.read().unwrap().iter() {
+                notify(&[(&git.marker, false)]);
+            }
+        }
         let (mut rebuild, mut root_flags, had_events, mut had_prompt) = (false, 0, !events.is_empty(), false);
         let mut dirs: HashMap<Vec<u8>, (bool, u64)> = HashMap::new();
         if had_events {
@@ -1975,6 +2109,7 @@ mod tests {
             content: RwLock::new(Content::open_shared(d.join("content"))),
             home: "/h".into(),
             root: b"/".to_vec(),
+            git_watch: RwLock::new(None),
             dir: d.to_path_buf(),
             wake: tx,
             save_requested: AtomicBool::new(false),
@@ -2048,6 +2183,60 @@ mod tests {
         let mut ls = ancestors(path.as_os_str().as_bytes());
         ls.push(Listing { id: ls.len() as u32, ..Default::default() });
         ls
+    }
+
+    #[test]
+    fn syncing_a_child_checks_parent_rules_between_polls() {
+        let home = std::env::temp_dir().join(format!("fs-parent-rules-{}", std::process::id()));
+        let repo = home.join("repo");
+        let root = repo.join("src");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut rules = content::InheritedRules::new(root.as_os_str().as_bytes(), home.as_os_str().as_bytes());
+        let mut last = Instant::now();
+        // A marker can appear for just one child sync, then disappear
+        // before the next timer tick. Both transitions must be observed.
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        let appeared = inherited_changed(&mut rules, &mut last, true);
+        std::fs::remove_dir(repo.join(".git")).unwrap();
+        last -= CONTENT_QUIET;
+        let disappeared = inherited_changed(&mut rules, &mut last, false);
+        std::fs::remove_dir_all(&home).unwrap();
+        assert!(appeared && disappeared);
+    }
+
+    #[test]
+    fn missing_large_candidate_cannot_take_the_only_result_slot() {
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!("fs-size-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let files = [home.join("a.bin"), home.join("b.bin")];
+        for file in &files {
+            std::fs::File::create(file).unwrap().set_len((1 << 31) + 1).unwrap();
+        }
+        let index = Index::build(folder_listings(home.as_os_str().as_bytes()), 0, 0, b"/h");
+        let (s, _rx) = owner(&home, index);
+        let engine = Engine { s };
+        let q = Query::parse("ext:bin size:>2147483648b limit:1", engine.home()).unwrap();
+        let gone = engine.search(&q).unwrap().remove(0).path;
+        let kept = files.into_iter().find(|p| *p != gone).unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        let hits = engine.search(&q).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, kept);
+    }
+
+    #[test]
+    fn broad_size_filter_reports_the_exact_size_of_a_large_file() {
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!("fs-broad-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let size = (1 << 31) + 123;
+        std::fs::File::create(home.join("large.bin")).unwrap().set_len(size).unwrap();
+        let index = Index::build(folder_listings(home.as_os_str().as_bytes()), 0, 0, b"/h");
+        let (s, _rx) = owner(&home, index);
+        let engine = Engine { s };
+        let hits = engine.search(&Query::parse("large.bin size:>1gb", engine.home()).unwrap()).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(hits[0].size, size);
     }
 
     #[test]
@@ -2434,6 +2623,40 @@ mod tests {
         assert!(!paths.iter().any(|p| p.ends_with(b"/ignored.rs")), "early index ignored ancestor .gitignore");
     }
 
+    #[test]
+    fn early_content_keeps_indexed_siblings_when_parent_is_a_repo() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-early-content-sibling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("repo/first")).unwrap();
+        std::fs::create_dir_all(d.join("repo/second")).unwrap();
+        std::fs::write(d.join("repo/first/one.rs"), "fn one() {}\n").unwrap();
+        std::fs::write(d.join("repo/second/two.rs"), "fn two() {}\n").unwrap();
+        let home = d.as_os_str().as_bytes();
+        let early = |folder| {
+            let dir = d.join(folder).as_os_str().as_bytes().to_vec();
+            let live = Live::new(Index::build(folder_listings(&dir), 0, 0, home));
+            Early { dir, live, indexing: AtomicBool::new(false) }
+        };
+
+        let idx = d.join("index");
+        std::fs::create_dir_all(&idx).unwrap();
+        let mut indexed = content::Content::open_shared(idx.clone());
+        let first = early("repo/first");
+        let docs = indexed.diff(early_content_wants(&first, home));
+        assert_eq!(docs.len(), 1);
+        let id = indexed.alloc_id();
+        indexed.push(content::build_segment(&idx, id, &docs, 0..1).unwrap());
+        assert_eq!(indexed.docs(), 1);
+
+        std::fs::create_dir_all(d.join("repo/.git")).unwrap();
+        let second = early("repo/second");
+        let docs = indexed.diff(early_content_wants(&second, home));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(docs.len(), 1);
+        assert!(docs.path(0).ends_with(b"/two.rs"));
+        assert_eq!(indexed.docs(), 1, "early sync removed the indexed sibling");
+    }
+
     /// Taking over before any `live` index exists (from `wait_for_index`) must
     /// not queue `rescan_unskipped` ahead of `full_build`, and must reset
     /// `content_ready` when no content segments exist yet.
@@ -2667,6 +2890,7 @@ mod tests {
             content: RwLock::new(Content::open_shared(data.join("content"))),
             home: home_str.clone(),
             root: b"/".to_vec(),
+            git_watch: RwLock::new(None),
             dir: data.clone(),
             wake: tx,
             save_requested: AtomicBool::new(false),

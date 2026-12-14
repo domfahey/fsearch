@@ -95,6 +95,8 @@ impl Sel {
 pub struct Snap {
     pub files: HashMap<Box<[u8]>, u8>,
     pub dirs: HashMap<Box<[u8]>, u8>,
+    /// Rename destinations mapped to the source paths needed by incremental status.
+    renames: HashMap<Box<[u8]>, Box<[u8]>>,
     /// Your own commits of the last two months (non-merge, under 50 files
     /// each) as frecency at `at`: each an open of its files when written.
     pub history: HashMap<Box<[u8]>, f32>,
@@ -152,6 +154,11 @@ impl Repo {
             drop(cv.wait_timeout_while(m.lock().unwrap(), wait, |done| !*done).unwrap());
         }
         self.snap.read().unwrap().clone()
+    }
+
+    /// Whether the first read finished without producing a snapshot.
+    pub fn first_read_failed(&self) -> bool {
+        *self.loaded.0.lock().unwrap() && self.snap.read().unwrap().is_none()
     }
 
     fn rel<'a>(&self, path: &'a [u8]) -> Option<&'a [u8]> {
@@ -261,11 +268,19 @@ impl Git {
     /// happens to be in (a full status costs seconds on a big one).
     pub fn load(&self, path: &[u8]) -> Option<Arc<Repo>> {
         let r = self.repo(path)?;
-        r.used.store(ms(), Ordering::Relaxed);
-        if r.snap.read().unwrap().is_none() {
-            self.kick(&r);
-        }
+        self.load_repo(&r);
         Some(r)
+    }
+
+    /// Queue the first status read for a repo already discovered.
+    pub fn load_repo(&self, r: &Arc<Repo>) {
+        r.used.store(ms(), Ordering::Relaxed);
+        let mut done = r.loaded.0.lock().unwrap();
+        if r.snap.read().unwrap().is_none() {
+            // A request that retries a failed read waits for the new result.
+            *done = false;
+            self.kick(r);
+        }
     }
 
     fn add(&self, root: &[u8]) -> Arc<Repo> {
@@ -455,8 +470,8 @@ impl Git {
         }
         let found = parse(&self.run(&r.root, &status_args(), &[])?);
         note_ignores(&mut s, &r.root, &found);
-        for (path, bits) in found {
-            insert(&mut s, path, bits);
+        for entry in found {
+            insert(&mut s, entry);
         }
         s.head = self.head(&r.root);
         (s.history, s.at) = self.history_of(&r.root);
@@ -486,6 +501,11 @@ impl Git {
             // Until its config changes (`.git` did).
             return if head { self.read_all(r) } else { None };
         }
+        // Resetting a staged rename can restore a source deletion and collapse
+        // an untracked destination directory. Read both from the whole tree.
+        if head && !old.renames.is_empty() {
+            return self.read_all(r);
+        }
         let mut s = old.clone();
         // A changed .gitignore re-decides everything below it, and an event on
         // a previously collapsed untracked/ignored dir re-checks its subtree.
@@ -506,6 +526,10 @@ impl Git {
             return self.read_all(r);
         }
         let mut specs: Vec<Vec<u8>> = Vec::new();
+        let covered = |p: &[u8]| {
+            let parent = &p[..p.iter().rposition(|&b| b == b'/').unwrap_or(0)];
+            dirs.iter().any(|(d, rec)| if *rec { d.is_empty() || p == &d[..] || p.starts_with(&[&d[..], b"/"].concat()) } else { parent == &d[..] })
+        };
         for (d, rec) in &dirs {
             if *rec {
                 specs.push([b":(literal)", &d[..]].concat());
@@ -543,6 +567,11 @@ impl Git {
                 specs.push([b":(glob)", &glob_escape(d)[..], b"/*"].concat());
             }
         }
+        // A restricted status presents either half of a rename as an
+        // addition or deletion if it cannot see the other half.
+        for (to, from) in s.renames.iter().filter(|(to, from)| covered(to) || covered(from)) {
+            specs.extend([[b":(literal)", &to[..]].concat(), [b":(literal)", &from[..]].concat()]);
+        }
         // `.git` changed: the files staged now or before, by what the index
         // holds against HEAD and what the snapshot says (a file staged
         // again, `git add` after more edits, stays staged but its worktree
@@ -553,7 +582,8 @@ impl Git {
             }
             // Intent-to-add changes only the index. Include it in both sets so
             // resetting an intent also refreshes its (unstaged) ADDED status.
-            let args = ["diff", "--cached", "--ita-visible-in-index", "--name-only", "-z", "--no-ext-diff", "--no-textconv"];
+            // Include the source as well as the destination of a staged rename.
+            let args = ["diff", "--cached", "--ita-visible-in-index", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"];
             let cached = self.run(&r.root, &args, &[])?;
             let now: HashSet<&[u8]> = cached.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
             let was: HashSet<&[u8]> = s.files.iter().filter(|(_, b)| **b & (STAGED | ADDED) != 0).map(|(p, _)| &p[..]).collect();
@@ -595,16 +625,13 @@ impl Git {
         }
         let found = parse(&self.run(&r.root, &status_args(), &specs)?);
         // Out with what the pathspecs covered, in with what git says now.
-        let covered = |p: &[u8]| {
-            let parent = &p[..p.iter().rposition(|&b| b == b'/').unwrap_or(0)];
-            dirs.iter().any(|(d, rec)| if *rec { d.is_empty() || p == &d[..] || p.starts_with(&[&d[..], b"/"].concat()) } else { parent == &d[..] })
-        };
         let restaged: HashSet<Vec<u8>> = specs.iter().filter_map(|s| s.strip_prefix(b":(literal)")).map(<[u8]>::to_vec).collect();
         s.files.retain(|p, _| !covered(p) && !restaged.contains(&p[..]));
+        s.renames.retain(|p, _| s.files.contains_key(p));
         s.dirs.retain(|p, _| !covered(p) && !dirs.contains_key(p.as_ref()) && !restaged.contains(p.as_ref()));
         note_ignores(&mut s, &r.root, &found);
-        for (path, bits) in found {
-            insert(&mut s, path, bits);
+        for entry in found {
+            insert(&mut s, entry);
         }
         Some(s)
     }
@@ -638,6 +665,8 @@ impl Git {
     /// succeeded.
     fn run(&self, root: &[u8], args: &[&str], specs: &[Vec<u8>]) -> Option<Vec<u8>> {
         let mut c = std::process::Command::new(self.bin.as_ref()?);
+        #[cfg(test)]
+        configure_test_git(&mut c);
         c.arg("-C").arg(OsStr::from_bytes(root));
         let safe = ["-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
         c.args(["--no-optional-locks", "-c", "core.quotePath=false", "-c", "core.preloadIndex=false"]).args(safe).args(args);
@@ -682,9 +711,9 @@ fn status_args() -> [&'static str; 6] {
 
 /// Record the folders above `found`'s ignored entries that hold a `.gitignore`
 /// (see `Snap::ignores`). One stat per folder not yet seen.
-fn note_ignores(s: &mut Snap, root: &[u8], found: &[(Vec<u8>, u8)]) {
+fn note_ignores(s: &mut Snap, root: &[u8], found: &[StatusEntry]) {
     let mut seen: HashSet<&[u8]> = HashSet::new();
-    for (path, _) in found.iter().filter(|(_, b)| b & IGNORED != 0) {
+    for StatusEntry { path, .. } in found.iter().filter(|entry| entry.bits & IGNORED != 0) {
         let path = path.strip_suffix(b"/").unwrap_or(path);
         let ends = std::iter::once(0).chain(path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(i, _)| i));
         for end in ends {
@@ -700,32 +729,39 @@ fn note_ignores(s: &mut Snap, root: &[u8], found: &[(Vec<u8>, u8)]) {
     }
 }
 
-fn insert(s: &mut Snap, path: Vec<u8>, bits: u8) {
+#[derive(Debug, PartialEq)]
+struct StatusEntry {
+    path: Vec<u8>,
+    bits: u8,
+    source: Option<Vec<u8>>,
+}
+
+fn insert(s: &mut Snap, StatusEntry { path, bits, source }: StatusEntry) {
+    if let Some(source) = source {
+        s.renames.insert(path.as_slice().into(), source.into());
+    }
     match path.strip_suffix(b"/") {
         Some(d) => s.dirs.insert(d.into(), bits),
         None => s.files.insert(path.into(), bits),
     };
 }
 
-/// `git status --porcelain=v2 -z` as (path, status bits); folders end in `/`.
-fn parse(out: &[u8]) -> Vec<(Vec<u8>, u8)> {
+/// Entries from `git status --porcelain=v2 -z`. Folder paths end in `/`.
+fn parse(out: &[u8]) -> Vec<StatusEntry> {
     let mut v = Vec::new();
     let mut recs = out.split(|&b| b == 0);
     while let Some(rec) = recs.next() {
         let field = |n: usize| rec.splitn(n + 1, |&b| b == b' ').nth(n);
-        let (path, bits) = match rec.first() {
-            Some(b'1') => (field(8), xy(rec)),
-            Some(b'2') => {
-                recs.next(); // the original path
-                (field(9), xy(rec))
-            }
-            Some(b'u') => (field(10), CONFLICT),
-            Some(b'?') => (rec.get(2..), UNTRACKED),
-            Some(b'!') => (rec.get(2..), IGNORED),
-            _ => (None, 0),
+        let (path, bits, source) = match rec.first() {
+            Some(b'1') => (field(8), xy(rec), None),
+            Some(b'2') => (field(9), xy(rec), recs.next().filter(|p| !p.is_empty()).map(<[u8]>::to_vec)),
+            Some(b'u') => (field(10), CONFLICT, None),
+            Some(b'?') => (rec.get(2..), UNTRACKED, None),
+            Some(b'!') => (rec.get(2..), IGNORED, None),
+            _ => continue,
         };
         if let Some(p) = path.filter(|p| !p.is_empty()) {
-            v.push((p.to_vec(), bits));
+            v.push(StatusEntry { path: p.to_vec(), bits, source });
         }
     }
     v
@@ -772,6 +808,19 @@ fn git_bin() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(test)]
+fn configure_test_git(cmd: &mut std::process::Command) {
+    for (name, _) in std::env::vars_os().filter(|(name, _)| name.as_bytes().starts_with(b"GIT_")) {
+        cmd.env_remove(name);
+    }
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null").args([
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ]);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -779,7 +828,7 @@ mod tests {
     fn parses_status() {
         let out = b"1 .M N... 100644 100644 100644 a b src/main.rs\x001 A. N... 0 100644 100644 a b new.rs\x002 R. N... 100644 100644 100644 a b R100 to.rs\x00from.rs\x00u UU N... 1 2 3 4 a b c x.rs\x00? junk/\x00! target/\x00";
         let v = parse(out);
-        let get = |p: &[u8]| v.iter().find(|(q, _)| q == p).map(|(_, b)| *b);
+        let get = |p: &[u8]| v.iter().find(|entry| entry.path == p).map(|entry| entry.bits);
         assert_eq!(get(b"src/main.rs"), Some(MODIFIED));
         assert_eq!(get(b"new.rs"), Some(STAGED | ADDED));
         assert_eq!(get(b"to.rs"), Some(STAGED | RENAMED));
@@ -787,9 +836,10 @@ mod tests {
         assert_eq!(get(b"x.rs"), Some(CONFLICT));
         assert_eq!(get(b"junk/"), Some(UNTRACKED));
         let mut s = Snap::default();
-        for (p, b) in v {
-            insert(&mut s, p, b);
+        for entry in v {
+            insert(&mut s, entry);
         }
+        assert_eq!(s.renames.get(b"to.rs".as_slice()).map(AsRef::as_ref), Some(b"from.rs".as_slice()));
         assert_eq!(s.status(b"target/debug/x"), IGNORED);
         assert_eq!(s.status(b"junk/a/b.txt"), UNTRACKED);
         assert_eq!(s.status(b"src/lib.rs"), 0);
@@ -840,8 +890,33 @@ mod tests {
     }
 
     fn run_git(dir: &std::path::Path, args: &[&str]) {
-        let out = std::process::Command::new(git_bin().expect("git binary")).arg("-C").arg(dir).args(args).output().unwrap();
+        let mut cmd = std::process::Command::new(git_bin().expect("git binary"));
+        configure_test_git(&mut cmd);
+        let out = cmd.arg("-C").arg(dir).args(args).output().unwrap();
         assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn failed_first_read_can_be_retried() {
+        let tmp = TempDir::new("retry-read");
+        let root = &tmp.0;
+        std::fs::create_dir(root.join(".git")).unwrap();
+        // Drive the worker explicitly so the retry cannot finish before the
+        // test observes its pending state.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let g = Git { home: b"/nonexistent".to_vec(), bin: git_bin(), repos: Mutex::default(), dirs: Mutex::default(), work: Mutex::new(tx) };
+        let r = g.add(root.as_os_str().as_bytes());
+        g.refresh(&r);
+        assert!(r.first_read_failed());
+
+        run_git(root, &["init"]);
+        g.load_repo(&r);
+        assert!(!r.first_read_failed(), "a queued retry must clear the previous first-read failure");
+        let queued = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| g.refresh(&queued));
+            assert!(r.snap(Duration::from_secs(5)).is_some(), "the request should wait for the successful retry");
+        });
     }
 
     #[test]
@@ -923,9 +998,71 @@ mod tests {
     fn parses_intent_to_add() {
         let out = b"1 .A N... 000000 000000 100644 0000000 0000000 intent.txt\x00";
         let v = parse(out);
-        assert_eq!(v, vec![(b"intent.txt".to_vec(), ADDED)]);
+        assert_eq!(v, vec![StatusEntry { path: b"intent.txt".to_vec(), bits: ADDED, source: None }]);
         assert_eq!(word(ADDED), Some("added"));
         assert!(Sel::Modified.test(Some(ADDED)));
+    }
+
+    #[test]
+    fn staged_rename_clears_cached_source_deletion() {
+        let tmp = TempDir::new("staged-rename");
+        let root = &tmp.0;
+        run_git(root, &["init"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        run_git(root, &["config", "status.renames", "true"]);
+        run_git(root, &["config", "diff.renames", "true"]);
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/old.txt"), b"rename me").unwrap();
+        run_git(root, &["add", "src/old.txt"]);
+        run_git(root, &["commit", "-m", "initial"]);
+        std::fs::rename(root.join("src/old.txt"), root.join("src/new.txt")).unwrap();
+
+        let g = Git::new("/nonexistent");
+        let r = g.add(root.as_os_str().as_bytes());
+        let before = g.read_all(&r).unwrap();
+        assert_eq!(before.status(b"src/old.txt"), DELETED);
+        assert_eq!(before.status(b"src/new.txt"), UNTRACKED);
+
+        run_git(root, &["add", "-A"]);
+        let after = g.update(&r, &before, HashMap::new(), true).unwrap();
+        let fresh = g.read_all(&r).unwrap();
+        assert_eq!(fresh.files.len(), 1);
+        assert_eq!(word(fresh.status(b"src/new.txt")), Some("renamed"));
+        assert_eq!(after.files, fresh.files);
+    }
+
+    #[test]
+    fn incremental_status_preserves_both_sides_of_staged_renames() {
+        let tmp = TempDir::new("rename-transitions");
+        let root = &tmp.0;
+        run_git(root, &["init"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        run_git(root, &["config", "status.renames", "true"]);
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::create_dir(root.join("dst")).unwrap();
+        std::fs::write(root.join("src/old.txt"), b"rename me").unwrap();
+        run_git(root, &["add", "src/old.txt"]);
+        run_git(root, &["commit", "-m", "initial"]);
+
+        let g = Git::new("/nonexistent");
+        let r = g.add(root.as_os_str().as_bytes());
+        std::fs::rename(root.join("src/old.txt"), root.join("dst/new.txt")).unwrap();
+        run_git(root, &["add", "-A"]);
+        let staged = g.read_all(&r).unwrap();
+        assert_eq!(staged.status(b"dst/new.txt"), STAGED | RENAMED);
+
+        std::fs::write(root.join("dst/new.txt"), b"rename me with an edit").unwrap();
+        let refreshed = g.update(&r, &staged, HashMap::from([(b"dst".to_vec(), false)]), false).unwrap();
+        let fresh_edit = g.read_all(&r).unwrap();
+        assert_eq!(fresh_edit.status(b"dst/new.txt"), STAGED | RENAMED | MODIFIED);
+
+        run_git(root, &["reset", "-q", "HEAD", "--", "src/old.txt", "dst/new.txt"]);
+        let reset = g.update(&r, &fresh_edit, HashMap::new(), true).unwrap();
+        let fresh_reset = g.read_all(&r).unwrap();
+        assert_eq!(fresh_reset.status(b"src/old.txt"), DELETED);
+        assert_eq!((refreshed.files, reset.files, reset.dirs), (fresh_edit.files, fresh_reset.files, fresh_reset.dirs));
     }
 
     #[test]
