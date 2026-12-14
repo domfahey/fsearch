@@ -1480,6 +1480,13 @@ fn on_disk(path: &[u8]) -> Option<(u8, u64, u32)> {
 
 /// A path's (kind, size, mtime) as the name index has it.
 fn in_index(live: &Live, path: &[u8]) -> Option<(u8, u64, u32)> {
+    // The scoped index has no siblings of its synthetic ancestors. Resolve
+    // their rule files individually, without listing or indexing the parents.
+    if let Some(root) = &live.scoped_root
+        && !crate::engine::under(path, root)
+    {
+        return on_disk(path);
+    }
     if let Some(o) = live.over.get(path) {
         return Some((o.kind, o.size, o.mtime));
     }
@@ -1506,6 +1513,10 @@ fn expand_tilde(p: &[u8], home: &[u8]) -> Option<Vec<u8>> {
 fn skip_list(home: &[u8]) -> Vec<Vec<u8>> {
     let path = USER_SKIPS.lock().unwrap().0.clone();
     let text = path.and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    parse_skip_list(home, &text)
+}
+
+fn parse_skip_list(home: &[u8], text: &[u8]) -> Vec<Vec<u8>> {
     (text.split(|&b| b == b'\n').map(<[u8]>::trim_ascii))
         .filter(|l| !l.is_empty() && !l.starts_with(b"#"))
         .map(|l| {
@@ -1516,9 +1527,155 @@ fn skip_list(home: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// Ignore files parsed so far, by path, with the (size, mtime) they were
-/// read at; and the repo roots seen, as their `.git` with no globs.
+/// read at.
 type Parsed = HashMap<Vec<u8>, (u64, u32, Option<Arc<Globs>>)>;
 static PARSED: std::sync::LazyLock<Mutex<Parsed>> = std::sync::LazyLock::new(Default::default);
+
+/// Outside a scoped index, watch only the rule files that can apply to it.
+/// A stream on the parent directories would also report all their siblings.
+pub(crate) struct InheritedRules {
+    files: Vec<WatchedRule>,
+    repos: Vec<InheritedRepo>,
+}
+
+type RuleStamp = (u64, u64, std::time::SystemTime);
+type WatchedRule = (PathBuf, Option<RuleStamp>);
+
+#[derive(PartialEq, Eq)]
+enum GitStamp {
+    Dir(u64),
+    File(RuleStamp),
+}
+
+struct InheritedRepo {
+    dir: PathBuf,
+    marker: Option<GitStamp>,
+    git: Option<Vec<u8>>,
+    common: Option<RuleStamp>,
+    exclude: Option<WatchedRule>,
+}
+
+fn rule_stamp(meta: &std::fs::Metadata) -> Option<RuleStamp> {
+    use std::os::unix::fs::MetadataExt;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((meta.ino(), meta.len(), meta.modified().ok()?))
+}
+
+fn refresh_rule((path, was): &mut WatchedRule) -> bool {
+    let now = path.symlink_metadata().ok().as_ref().and_then(rule_stamp);
+    if *was == now {
+        return false;
+    }
+    *was = now;
+    // An edit can preserve both size and whole-second mtime.
+    PARSED.lock().unwrap().remove(path.as_os_str().as_bytes());
+    true
+}
+
+impl InheritedRepo {
+    fn changed(&mut self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let marker = self
+            .dir
+            .join(".git")
+            .symlink_metadata()
+            .ok()
+            .and_then(|meta| if meta.is_dir() { Some(GitStamp::Dir(meta.ino())) } else { rule_stamp(&meta).map(GitStamp::File) });
+        let marker_changed = marker != self.marker;
+        if marker_changed {
+            // Refresh the target only when the marker itself changes. Directory
+            // mtime moves during ordinary Git operations.
+            let kind = match marker {
+                Some(GitStamp::Dir(_)) => Some(KIND_DIR),
+                Some(GitStamp::File(_)) => Some(KIND_FILE),
+                None => None,
+            };
+            self.git = kind.and_then(|kind| git_index_dir(self.dir.as_os_str().as_bytes(), kind));
+            self.marker = marker;
+        }
+        let gitfile = matches!(self.marker, Some(GitStamp::File(_)));
+        let common = self
+            .git
+            .as_deref()
+            .filter(|_| gitfile)
+            .and_then(|git| Path::new(OsStr::from_bytes(git)).join("commondir").metadata().ok())
+            .as_ref()
+            .and_then(rule_stamp);
+        let common_changed = common != self.common;
+        self.common = common;
+        if marker_changed || common_changed {
+            let exclude = self
+                .git
+                .clone()
+                .map(|git| if gitfile { git_common_dir(git) } else { git })
+                .map(|git| Path::new(OsStr::from_bytes(&git)).join("info/exclude"));
+            if exclude.as_ref() != self.exclude.as_ref().map(|(path, _)| path) {
+                self.exclude = exclude.map(|path| (path, None));
+            }
+        }
+        let exclude_changed = self.exclude.as_mut().is_some_and(refresh_rule);
+        marker_changed || common_changed || exclude_changed
+    }
+}
+
+impl InheritedRules {
+    pub(crate) fn new(root: &[u8], home: &[u8]) -> Self {
+        let mut files = Vec::new();
+        let mut repos = Vec::new();
+        let (root, home) = (Path::new(OsStr::from_bytes(root)), Path::new(OsStr::from_bytes(home)));
+        if root != home && root.starts_with(home) {
+            for dir in root.ancestors().take_while(|p| p.starts_with(home)) {
+                if dir != root {
+                    files.extend([dir.join(".gitignore"), dir.join(".ignore")].into_iter().map(|p| (p, None)));
+                }
+                if dir != home {
+                    // The scoped root's own checkout can point to an external
+                    // gitdir, whose exclude file is outside the event stream.
+                    repos.push(InheritedRepo { dir: dir.to_path_buf(), marker: None, git: None, common: None, exclude: None });
+                }
+            }
+        }
+        let mut rules = Self { files, repos };
+        rules.changed();
+        rules
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.repos.is_empty()
+    }
+
+    pub(crate) fn changed(&mut self) -> bool {
+        let mut changed = false;
+        for file in &mut self.files {
+            changed |= refresh_rule(file);
+        }
+        for repo in &mut self.repos {
+            changed |= repo.changed();
+        }
+        changed
+    }
+}
+
+/// Rule files as seen by the last content sync. Parsing a file during a
+/// search or a dirty preview does not advance this snapshot.
+type RuleVersions = HashMap<Vec<u8>, RuleFiles>;
+static SYNC_RULES: std::sync::LazyLock<Mutex<RuleVersions>> = std::sync::LazyLock::new(Default::default);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct RuleFiles {
+    git: Option<GitMarker>,
+    gitignore: Option<(u64, u32)>,
+    ignore: Option<(u64, u32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitMarker {
+    // A .git directory's mtime moves with every git command.
+    Repo(u8),
+    LinkedWorktree,
+}
 
 /// A path's (kind, size, mtime) in the name index (or on disk), if there.
 type Look<'a> = &'a dyn Fn(&[u8]) -> Option<(u8, u64, u32)>;
@@ -1539,6 +1696,8 @@ struct Scope<'a> {
     /// Folders resolved so far (None: out of scope), and the last one.
     dirs: HashMap<Vec<u8>, Option<Place>>,
     last: Option<(Vec<u8>, Option<Place>)>,
+    /// Marker state observed while preparing sync wants.
+    seen_rules: Option<RuleVersions>,
 }
 
 /// A folder in scope: the ignore files over it, innermost first, and
@@ -1579,7 +1738,7 @@ fn globs_entry(path: &[u8], entry: Option<(u8, u64, u32)>) -> Option<Arc<Globs>>
 
 impl<'a> Scope<'a> {
     fn new(home: &'a [u8], look: Look<'a>) -> Scope<'a> {
-        let mut s = Scope { home, look, global: None, skips: skip_list(home), dirs: HashMap::new(), last: None };
+        let mut s = Scope { home, look, global: None, skips: skip_list(home), dirs: HashMap::new(), last: None, seen_rules: None };
         // Git follows the user's global excludes file, unlike a .gitignore
         // symlink in the working tree. Cache the target by its own metadata.
         if let Ok(path) = std::fs::canonicalize(OsStr::from_bytes(&excludes_file(home))) {
@@ -1594,37 +1753,34 @@ impl<'a> Scope<'a> {
         globs_entry(path, (self.look)(path))
     }
 
-    /// Did this folder's ignore files or repo root change since a sync last
-    /// resolved it (or appear in a folder it never saw)? Then everything
-    /// below it may have changed eligibility.
-    fn rules_changed(&self, dir: &[u8]) -> bool {
-        let mut parsed = PARSED.lock().unwrap();
-        let mut changed = false;
-        for name in [&b".git"[..], b".gitignore", b".ignore"] {
-            let p = join(dir, name);
-            let now = (self.look)(&p)
-                .filter(|&(kind, ..)| if name == b".git" { kind & 3 != KIND_FILE || !self.linked_worktree(dir) } else { kind & 3 == KIND_FILE });
-            let was = parsed.get(&p).map(|e| (e.0, e.1));
-            // (A .git folder's mtime moves with every git command.)
-            changed |= if name == b".git" { now.is_some() != was.is_some() } else { now.map(|(_, s, m)| (s, m)) != was };
-            if now.is_none() {
-                parsed.remove(&p);
-            }
+    fn rule_files(&mut self, dir: &[u8]) -> RuleFiles {
+        if let Some(files) = self.seen_rules.as_ref().and_then(|seen| seen.get(dir)) {
+            return *files;
         }
-        changed
+        let ignore_file = |name| (self.look)(&join(dir, name)).filter(|&(kind, ..)| kind & 3 == KIND_FILE).map(|(_, s, m)| (s, m));
+        let git = (dir != self.home).then(|| self.git_marker(dir)).flatten();
+        let files = RuleFiles { git, gitignore: ignore_file(b".gitignore"), ignore: ignore_file(b".ignore") };
+        if files != RuleFiles::default()
+            && let Some(seen) = &mut self.seen_rules
+        {
+            seen.insert(dir.to_vec(), files);
+        }
+        files
     }
 
-    /// Is `dir` a linked git worktree: its `.git` a file pointing into another
-    /// repo's `.git/worktrees/` (a submodule's points into `.git/modules/`)?
-    /// Its text is mostly its main checkout's: left out.
-    fn linked_worktree(&self, dir: &[u8]) -> bool {
+    /// Linked git worktrees hold mostly the same text as their main checkout.
+    /// Their .git points into .git/worktrees/, whereas submodules use .git/modules/.
+    fn git_marker(&self, dir: &[u8]) -> Option<GitMarker> {
         let dot = join(dir, b".git");
-        if (self.look)(&dot).is_none_or(|(kind, ..)| kind & 3 != KIND_FILE) {
-            return false;
+        let (kind, ..) = (self.look)(&dot)?;
+        if kind & 3 == KIND_FILE {
+            let text = std::fs::read(OsStr::from_bytes(&dot)).unwrap_or_default();
+            let to = text.strip_prefix(b"gitdir:").map_or(&b""[..], <[u8]>::trim_ascii);
+            if to.strip_suffix(b"/").unwrap_or(to).rsplit(|&b| b == b'/').nth(1) == Some(&b"worktrees"[..]) {
+                return Some(GitMarker::LinkedWorktree);
+            }
         }
-        let text = std::fs::read(OsStr::from_bytes(&dot)).unwrap_or_default();
-        let to = text.strip_prefix(b"gitdir:").map_or(&b""[..], <[u8]>::trim_ascii);
-        to.strip_suffix(b"/").unwrap_or(to).rsplit(|&b| b == b'/').nth(1) == Some(&b"worktrees"[..])
+        Some(GitMarker::Repo(kind & 3))
     }
 
     /// The place of a folder (None: out of scope).
@@ -1633,7 +1789,8 @@ impl<'a> Scope<'a> {
             return p.clone();
         }
         let p = if dir == self.home {
-            Some(self.enter(dir, Place { rules: None, repo: false }))
+            let files = self.rule_files(dir);
+            Some(self.enter(dir, Place { rules: None, repo: false }, files))
         } else {
             let rel = dir.strip_prefix(self.home)?;
             let rel = if self.home == b"/" { rel } else { rel.strip_prefix(b"/")? };
@@ -1642,25 +1799,32 @@ impl<'a> Scope<'a> {
             let up = self.place(&dir[..cut.max(self.home.len())])?;
             let name = &dir[cut + 1..];
             let skip = if up.repo { name == b".git" } else { skipped(rel, name, |m| (self.look)(&join(dir, m)).is_some()) };
-            let skip = skip || self.skips.iter().any(|s| s == dir) || self.linked_worktree(dir);
-            (!skip && !ignored(&up.rules, self.global.as_deref(), dir, true)).then(|| self.enter(dir, up))
+            if skip || self.skips.iter().any(|s| s == dir) || ignored(&up.rules, self.global.as_deref(), dir, true) {
+                None
+            } else {
+                let files = self.rule_files(dir);
+                (files.git != Some(GitMarker::LinkedWorktree)).then(|| self.enter(dir, up, files))
+            }
         };
         self.dirs.insert(dir.to_vec(), p.clone());
         p
     }
 
     /// A folder's place: its own ignore files and repo root on its parent's.
-    fn enter(&self, dir: &[u8], up: Place) -> Place {
-        // Home itself is never taken for a repo: it holds everything else.
-        let git = (dir != self.home).then(|| (self.look)(&join(dir, b".git"))).flatten();
-        let (gitignore, ignore) = (self.globs(&join(dir, b".gitignore")), self.globs(&join(dir, b".ignore")));
+    fn enter(&self, dir: &[u8], up: Place, files: RuleFiles) -> Place {
+        let globs = |name, version: Option<(u64, u32)>| {
+            let (size, mtime) = version?;
+            globs_entry(&join(dir, name), Some((KIND_FILE, size, mtime)))
+        };
+        let (gitignore, ignore) = (globs(b".gitignore", files.gitignore), globs(b".ignore", files.ignore));
+        let git = match files.git {
+            Some(GitMarker::Repo(kind)) => Some(kind),
+            _ => None,
+        };
         if git.is_none() && gitignore.is_none() && ignore.is_none() {
             return up;
         }
-        let root = git.map(|(kind, ..)| {
-            PARSED.lock().unwrap().insert(join(dir, b".git"), (0, 0, None));
-            git_dir(dir, kind).and_then(|g| self.globs(&join(&g, b"info/exclude")))
-        });
+        let root = git.map(|kind| git_dir(dir, kind).and_then(|g| self.globs(&join(&g, b"info/exclude"))));
         let rules = Rules { dir: join(dir, b""), gitignore, ignore, root, up: up.rules };
         Place { repo: up.repo || rules.root.is_some(), rules: Some(Arc::new(rules)) }
     }
@@ -1779,23 +1943,37 @@ fn normalize_rel_path(path: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The git dir of the repo rooted at `dir`: its `.git`, or for a worktree
-/// or submodule (a `.git` file), the common dir it points to.
-fn git_dir(dir: &[u8], kind: u8) -> Option<Vec<u8>> {
+/// The directory holding this checkout's index, possibly via a gitfile.
+pub(crate) fn git_index_dir(dir: &[u8], kind: u8) -> Option<Vec<u8>> {
     let dot = join(dir, b".git");
     if kind & 3 == KIND_DIR {
         return Some(dot);
     }
+    if kind & 3 != KIND_FILE {
+        return None;
+    }
     let text = std::fs::read(OsStr::from_bytes(&dot)).ok()?;
     let to = text.strip_prefix(b"gitdir:")?.trim_ascii();
-    let git = normalize_rel_path(&if to.starts_with(b"/") { to.to_vec() } else { join(dir, to) });
-    Some(match std::fs::read(OsStr::from_bytes(&join(&git, b"commondir"))) {
+    if to.is_empty() {
+        return None;
+    }
+    Some(normalize_rel_path(&if to.starts_with(b"/") { to.to_vec() } else { join(dir, to) }))
+}
+
+/// Excludes live in the common directory, shared between linked worktrees.
+fn git_dir(dir: &[u8], kind: u8) -> Option<Vec<u8>> {
+    let git = git_index_dir(dir, kind)?;
+    Some(if kind & 3 == KIND_DIR { git } else { git_common_dir(git) })
+}
+
+fn git_common_dir(git: Vec<u8>) -> Vec<u8> {
+    match std::fs::read(OsStr::from_bytes(&join(&git, b"commondir"))) {
         Ok(c) => {
             let c = c.trim_ascii();
             normalize_rel_path(&if c.starts_with(b"/") { c.to_vec() } else { join(&git, c) })
         }
         Err(_) => git,
-    })
+    }
 }
 
 /// Do the ignore files over `path` (innermost first) ignore it? As ripgrep
@@ -3382,6 +3560,7 @@ pub fn wanted_now(live: &Live, home: &[u8], dirs: &[(Vec<u8>, bool)]) -> Vec<(Ve
 pub fn wants(live: &Live, home: &[u8], dirs: &[Vec<u8>], trees: &[Vec<u8>]) -> Vec<(Vec<u8>, bool, Docs)> {
     let look = |p: &[u8]| in_index(live, p);
     let mut scope = Scope::new(home, &look);
+    scope.seen_rules = Some(HashMap::new());
     let mut out: Vec<(Vec<u8>, bool)> = Vec::new();
     // A changed skip list changes what's wanted anywhere: all of home.
     let mut skips = USER_SKIPS.lock().unwrap();
@@ -3392,8 +3571,22 @@ pub fn wants(live: &Live, home: &[u8], dirs: &[Vec<u8>], trees: &[Vec<u8>]) -> V
     drop(skips);
     for (d, r) in dirs.iter().map(|d| (d, false)).chain(trees.iter().map(|d| (d, true))) {
         if in_scope(d, home) {
-            // A folder whose ignore files changed: so may all below it.
-            out.push((d.clone(), r || scope.rules_changed(d)));
+            // A child sync uses current ancestor rules. If they changed,
+            // sync the affected subtree now so a later reversal can restore it.
+            let mut ancestors = Vec::new();
+            let mut path = d.as_slice();
+            let boundary = live.scoped_root.as_deref().filter(|root| crate::engine::under(root, home)).unwrap_or(home);
+            loop {
+                ancestors.push((path, scope.rule_files(path)));
+                if path == boundary || !crate::engine::under(path, boundary) {
+                    break;
+                }
+                let cut = path.iter().rposition(|&b| b == b'/').unwrap();
+                path = &path[..cut.max(1)];
+            }
+            let synced_rules = SYNC_RULES.lock().unwrap();
+            let changed = ancestors.iter().rev().find(|(p, files)| *files != synced_rules.get(*p).copied().unwrap_or_default());
+            out.push(changed.map_or_else(|| (d.clone(), r), |(p, _)| (p.to_vec(), true)));
         } else if above_home(d, r, home) {
             // A subtree containing home (e.g. "/" rescanned): sync all of home.
             out.push((home.to_vec(), true));
@@ -3401,13 +3594,39 @@ pub fn wants(live: &Live, home: &[u8], dirs: &[Vec<u8>], trees: &[Vec<u8>]) -> V
     }
     out.sort();
     out.dedup();
-    out.into_iter()
+    let wants: Vec<_> = out
+        .into_iter()
         .map(|(d, r)| {
             let mut w = scope.wanted(live, &d, r);
             w.sort();
             (d, r, w)
         })
-        .collect()
+        .collect();
+    // Direct targets have unchanged rules. Advance snapshots only under
+    // recursive targets, even if resolving a folder also read its ancestors.
+    let recursive: HashSet<&[u8]> = wants.iter().filter(|(_, tree, _)| *tree).map(|(dir, _, _)| dir.as_slice()).collect();
+    if recursive.is_empty() {
+        return wants;
+    }
+    let covered = |dir: &[u8]| recursive.contains(dir) || dir.iter().enumerate().any(|(i, &b)| b == b'/' && recursive.contains(&dir[..i.max(1)]));
+    let seen = scope.seen_rules.take().unwrap();
+    let mut synced_rules = SYNC_RULES.lock().unwrap();
+    synced_rules.retain(|dir, previous| {
+        if !covered(dir) {
+            return true;
+        }
+        // A recreated file can reuse the old size and second-resolution mtime.
+        let now = seen.get(dir).copied().unwrap_or_default();
+        if previous.gitignore.is_some() && now.gitignore.is_none() {
+            PARSED.lock().unwrap().remove(&join(dir, b".gitignore"));
+        }
+        if previous.ignore.is_some() && now.ignore.is_none() {
+            PARSED.lock().unwrap().remove(&join(dir, b".ignore"));
+        }
+        false
+    });
+    synced_rules.extend(seen.into_iter().filter(|(dir, _)| covered(dir)));
+    wants
 }
 
 /// Grep the docs `wanted` lists by reading them all: the content index's
@@ -3991,6 +4210,40 @@ fn lines_at(g: &Grep, buf: &[u8], found: impl Iterator<Item = (usize, usize)>) -
     (lines, hits)
 }
 
+/// A continuation byte is an interior offset only when the complete
+/// character around it is valid UTF-8.
+fn inside_utf8_char(buf: &[u8], offset: usize) -> bool {
+    if buf.get(offset).is_none_or(|b| b & 0xC0 != 0x80) {
+        return false;
+    }
+    for start in (offset.saturating_sub(3)..offset).rev() {
+        let width = match buf[start] {
+            0x80..=0xbf => continue,
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => return false,
+        };
+        let end = start + width;
+        return offset < end && buf.get(start..end).is_some_and(|c| std::str::from_utf8(c).is_ok());
+    }
+    false
+}
+
+/// Search again at a match's end, skipping duplicate empty matches and
+/// empty matches inside a UTF-8 character. Advance one byte at a time so
+/// a byte expression can still match at a continuation byte.
+fn next_match<'a>(re: &Regex, buf: &'a [u8], at: &mut usize, last: Option<usize>) -> Option<regex::bytes::Match<'a>> {
+    while *at <= buf.len() {
+        let m = re.find_at(buf, *at)?;
+        if !m.is_empty() || (last != Some(m.end()) && !inside_utf8_char(buf, m.start())) {
+            return Some(m);
+        }
+        *at = m.end() + 1;
+    }
+    None
+}
+
 /// A regex's matches as ripgrep finds them, each within its line: the lines
 /// a match runs across are searched again one at a time. Past a final
 /// newline (or in an empty file) there is no line, so no match either.
@@ -4002,13 +4255,7 @@ fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, us
             if let Some(m) = queue.pop_front() {
                 return Some(m);
             }
-            let m = re.find_at(buf, at.min(buf.len())).filter(|_| at <= buf.len())?;
-            // (As find_iter: no empty match where the last one ended.)
-            if m.is_empty() && last == Some(m.end()) {
-                // Step a whole character, not into the middle of one.
-                at += 1 + buf.get(at + 1..).unwrap_or(&[]).iter().take(3).take_while(|&&b| b & 0xC0 == 0x80).count();
-                continue;
-            }
+            let m = next_match(re, buf, &mut at, last)?;
             if memchr::memchr(b'\n', m.as_bytes()).is_none() {
                 (at, last) = (m.end(), Some(m.end()));
                 return Some((m.start(), m.end()));
@@ -4016,7 +4263,12 @@ fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, us
             let mut ls = memchr::memrchr(b'\n', &buf[..m.start()]).map_or(0, |p| p + 1);
             let end = memchr::memchr(b'\n', &buf[m.end()..]).map_or(buf.len(), |p| m.end() + p);
             for line in buf[ls..end].split(|&b| b == b'\n') {
-                let found = re.find_iter(line).map(|x| (ls + x.start(), ls + x.end()));
+                let (mut pos, mut previous) = (0, None);
+                let found = std::iter::from_fn(|| {
+                    let m = next_match(re, line, &mut pos, previous)?;
+                    (pos, previous) = (m.end(), Some(m.end()));
+                    Some((ls + m.start(), ls + m.end()))
+                });
                 queue.extend(found.filter(|x| x.0 >= at && (x.1 > at || last != Some(at))));
                 ls += line.len() + 1;
             }
@@ -5173,6 +5425,89 @@ mod tests {
         assert!(!nested_git);
     }
 
+    #[test]
+    fn inherited_rules_follow_parent_git_marker_changes() {
+        let d = std::env::temp_dir().join(format!("fsearch-inherited-git-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let root = d.join("repo/src");
+        let git = d.join("repo/.git");
+        std::fs::create_dir_all(&root).unwrap();
+        let home = d.as_os_str().as_bytes();
+        assert!(InheritedRules::new(b"/", home).is_empty());
+        let mut rules = InheritedRules::new(root.as_os_str().as_bytes(), home);
+        assert!(!rules.changed());
+
+        std::fs::create_dir_all(&git).unwrap();
+        assert!(rules.changed(), "parent repo appeared");
+        std::fs::write(git.join("index"), b"unrelated").unwrap();
+        assert!(!rules.changed(), ".git directory mtime changed");
+        std::fs::remove_dir_all(&git).unwrap();
+        assert!(rules.changed(), "parent repo disappeared");
+
+        std::fs::create_dir_all(d.join("original/worktrees/repo")).unwrap();
+        std::fs::create_dir_all(d.join("replacement/worktrees/repo")).unwrap();
+        std::fs::create_dir_all(d.join("replacement/info")).unwrap();
+        std::fs::write(d.join("original/worktrees/repo/commondir"), b"../..\n").unwrap();
+        std::fs::write(d.join("replacement/worktrees/repo/commondir"), b"../..\n").unwrap();
+        std::fs::write(&git, b"gitdir: ../original/worktrees/repo\n").unwrap();
+        assert!(rules.changed(), "linked checkout appeared");
+        std::fs::write(&git, b"gitdir: ../replacement/worktrees/repo\n").unwrap();
+        assert!(rules.changed(), "linked checkout was retargeted");
+        std::fs::write(d.join("replacement/info/exclude"), b"hidden.rs\n").unwrap();
+        assert!(rules.changed(), "replacement checkout's common exclude changed");
+        assert!(!rules.changed());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn inherited_rules_track_scoped_root_external_git_exclude() {
+        let d = std::env::temp_dir().join(format!("fsearch-inherited-root-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let root = d.join("checkout");
+        let external = d.join("external/info");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(root.join(".git"), b"gitdir: ../external\n").unwrap();
+        let mut rules = InheritedRules::new(root.as_os_str().as_bytes(), d.as_os_str().as_bytes());
+        assert!(!rules.changed());
+        std::fs::write(external.join("exclude"), b"hidden.rs\n").unwrap();
+        assert!(rules.changed());
+        assert!(!rules.changed());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn inherited_rules_follow_standalone_commondir_rewrite() {
+        let d = std::env::temp_dir().join(format!("fsearch-inherited-commondir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let root = d.join("checkout");
+        let git = d.join("external");
+        let common = git.join("commondir");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::create_dir_all(d.join("original/info")).unwrap();
+        std::fs::create_dir_all(d.join("replacement/info")).unwrap();
+        std::fs::write(root.join(".git"), b"gitdir: ../external\n").unwrap();
+        std::fs::write(&common, b"../original\n").unwrap();
+        std::fs::write(d.join("replacement/info/exclude"), b"hidden.rs\n").unwrap();
+        let mut rules = InheritedRules::new(root.as_os_str().as_bytes(), d.as_os_str().as_bytes());
+        assert!(!rules.changed());
+
+        std::fs::write(&common, b"../replacement\n").unwrap();
+        assert!(rules.changed(), "commondir changed without touching .git");
+        std::fs::write(d.join("original/info/exclude"), b"obsolete.rs\n").unwrap();
+        assert!(!rules.changed(), "old common directory is no longer in use");
+        std::fs::write(d.join("replacement/info/exclude"), b"updated.rs\n").unwrap();
+        assert!(rules.changed(), "new common directory's excludes are watched");
+        std::fs::remove_file(common).unwrap();
+        assert!(rules.changed(), "commondir disappeared");
+        std::fs::create_dir_all(git.join("info")).unwrap();
+        std::fs::write(git.join("info/exclude"), b"local.rs\n").unwrap();
+        assert!(rules.changed(), "fallback exclude is watched");
+        assert!(!rules.changed());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     /// `git_dir` normalizes `.` and `..` in `gitdir:` and `commondir` so
     /// submodules' `info/exclude` resolves in the name index.
     #[test]
@@ -5205,11 +5540,7 @@ mod tests {
         assert_eq!(excludes_file(h), b"~alice/ignore");
         std::fs::write(home.join(".gitconfig"), b"[core]\n\texcludesFile = ~/my-ignore\n").unwrap();
         assert_eq!(excludes_file(h), join(h, b"my-ignore"));
-        let skip_path = home.join(SKIP_LIST);
-        std::fs::write(&skip_path, b"~alice/dir\n~/real\n~\n").unwrap();
-        let prev = USER_SKIPS.lock().unwrap().0.replace(skip_path);
-        let skips = skip_list(h);
-        USER_SKIPS.lock().unwrap().0 = prev;
+        let skips = parse_skip_list(h, b"~alice/dir\n~/real\n~\n");
         let _ = std::fs::remove_dir_all(&home);
         let bad = [h, b"alice/dir"].concat();
         assert!(!skips.contains(&bad), "expanded ~alice into {bad:?}");
@@ -5355,6 +5686,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn byte_regex_after_empty_matches() {
+        let buf = "é".as_bytes();
+        let g = Grep::new(r"^|(?-u:\xA9)", GrepMode::Regex).unwrap();
+        let matches = matches_in(&g, b"/f", buf, false).unwrap();
+        assert_eq!(matches.hits[0].ranges, [(0, 0), (1, 2)]);
+
+        let g = Grep::new(r"a*|(?-u:\xA9)", GrepMode::Regex).unwrap();
+        assert_eq!(on_lines(g.re(), buf).collect::<Vec<_>>(), [(0, 0), (2, 2)]);
+    }
+
+    #[test]
+    fn byte_regex_after_empty_matches_in_multiline_fallback() {
+        let g = Grep::new(r".*\n.*|^|(?-u:\xA9)|", GrepMode::Regex).unwrap();
+        let buf = "é\né".as_bytes();
+        assert_eq!(on_lines(g.re(), buf).collect::<Vec<_>>(), [(0, 0), (1, 2), (3, 3), (4, 5)]);
+        let g = Grep::new(r".*\n.*|", GrepMode::Regex).unwrap();
+        assert_eq!(on_lines(g.re(), buf).collect::<Vec<_>>(), [(0, 0), (2, 2), (3, 3), (5, 5)]);
+    }
+
+    #[test]
+    fn empty_byte_regex_matches_malformed_line_starts() {
+        let g = Grep::new(r"^", GrepMode::Regex).unwrap();
+        let buf = b"\x80abc\n\xA9def";
+        assert_eq!(on_lines(g.re(), buf).collect::<Vec<_>>(), [(0, 0), (5, 5)]);
+    }
+
     /// Lines cut at 400 bytes, matched or context, never split a character.
     #[test]
     fn long_lines_cut_on_char_boundary() {
@@ -5405,23 +5763,101 @@ mod tests {
         assert!(loaded.is_none());
     }
 
-    /// `Scope::rules_changed` ignores non-regular `.gitignore`/`.ignore` and
-    /// linked worktrees' `.git` files.
     #[test]
-    fn rules_changed_ignores_dir_gitignore_and_linked_worktree() {
-        let d = std::env::temp_dir().join(format!("fsearch-rules-{}", std::process::id()));
+    fn rule_files_ignore_directory_gitignore() {
+        let h = b"/home/me";
+        let look = |p: &[u8]| (p == b"/home/me/.gitignore").then_some((KIND_DIR, 0, 0));
+        let mut scope = Scope::new(h, &look);
+        assert!(scope.rule_files(h) == RuleFiles::default());
+    }
+
+    #[test]
+    fn live_ignore_changes_rescan_descendants_once() {
+        live_rule_changes_rescan_descendants_once(b".gitignore", b"keep.txt\n");
+    }
+
+    #[test]
+    fn live_worktree_changes_rescan_descendants_once() {
+        live_rule_changes_rescan_descendants_once(b".git", b"gitdir: /tmp/main/.git/worktrees/wt\n");
+    }
+
+    #[test]
+    fn live_rule_added_and_removed_around_child_sync_restores_descendants() {
+        let d = std::env::temp_dir().join(format!("fsearch-transient-rule-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join(".gitignore")).unwrap();
-        std::fs::create_dir_all(d.join("wt")).unwrap();
-        std::fs::write(d.join("wt/.git"), b"gitdir: /tmp/main/.git/worktrees/wt\n").unwrap();
+        std::fs::create_dir_all(d.join("repo/nested")).unwrap();
+        std::fs::write(d.join("repo/nested/keep.txt"), b"hello").unwrap();
         let h = d.as_os_str().as_bytes();
-        let look = |p: &[u8]| on_disk(p);
-        let scope = Scope::new(h, &look);
-        let c_root = scope.rules_changed(h);
-        let c_wt = scope.rules_changed(&join(h, b"wt"));
+        let repo = join(h, b"repo");
+        let child = join(&repo, b"nested");
+        let keep = join(&child, b"keep.txt");
+        let git = join(&repo, b".git");
+        let mut live = Live::new(crate::index::Index::build(vec![Listing::default()], 0, 0, b"/"));
+        live.over.insert(keep.clone(), crate::live::lstat(&keep).unwrap());
+        let initial = wants(&live, h, &[], &[h.to_vec()]);
+        assert!(initial[0].2.find(&keep).is_some());
+
+        std::fs::write(OsStr::from_bytes(&git), b"gitdir: /tmp/main/.git/worktrees/wt\n").unwrap();
+        live.over.insert(git.clone(), crate::live::lstat(&git).unwrap());
+        let child_sync = wants(&live, h, &[child], &[]);
+        assert!(child_sync[0].2.find(&keep).is_none());
+
+        std::fs::remove_file(OsStr::from_bytes(&git)).unwrap();
+        live.over.remove(&git);
+        let parent_sync = wants(&live, h, &[repo], &[]);
+        assert!(parent_sync[0].1);
+        assert!(parent_sync[0].2.find(&keep).is_some());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    fn live_rule_changes_rescan_descendants_once(name: &[u8], body: &[u8]) {
+        let d = std::env::temp_dir().join(format!("fsearch-live-rules-{}-{}", std::process::id(), String::from_utf8_lossy(name)));
         let _ = std::fs::remove_dir_all(&d);
-        assert!(!c_root);
-        assert!(!c_wt);
+        std::fs::create_dir_all(d.join("main/.git")).unwrap();
+        std::fs::create_dir_all(d.join("main/repo/nested")).unwrap();
+        std::fs::write(d.join("main/repo/nested/keep.txt"), b"hello").unwrap();
+        let h = d.as_os_str().as_bytes();
+        let repo = join(h, b"main/repo");
+        let keep = join(&repo, b"nested/keep.txt");
+        let git = join(h, b"main/.git");
+        let mut live = Live::new(crate::index::Index::build(vec![Listing::default()], 0, 0, b"/"));
+        live.over.insert(keep.clone(), crate::live::lstat(&keep).unwrap());
+        live.over.insert(git.clone(), crate::live::lstat(&git).unwrap());
+
+        let initial = wants(&live, h, &[], &[h.to_vec()]);
+        assert!(initial[0].2.find(&keep).is_some());
+        let p = join(&repo, name);
+        std::fs::write(OsStr::from_bytes(&p), body).unwrap();
+        let attrs = crate::live::lstat(&p).unwrap();
+        live.over.insert(p.clone(), attrs);
+        // The preview can resolve the parent's rules before it has synced.
+        wanted_now(&live, h, &[(repo.clone(), false)]);
+        let changed = wants(&live, h, std::slice::from_ref(&repo), &[]);
+        assert!(changed[0].1, "{name:?} added");
+        assert!(changed[0].2.find(&keep).is_none());
+        let same = wants(&live, h, std::slice::from_ref(&repo), &[]);
+        assert!(!same[0].1, "{name:?} unchanged");
+
+        std::fs::remove_file(OsStr::from_bytes(&p)).unwrap();
+        live.over.remove(&p);
+        wanted_now(&live, h, &[(repo.clone(), false)]);
+        let changed = wants(&live, h, std::slice::from_ref(&repo), &[]);
+        assert!(changed[0].1, "{name:?} removed");
+        assert!(changed[0].2.find(&keep).is_some());
+        let same = wants(&live, h, std::slice::from_ref(&repo), &[]);
+        assert!(!same[0].1, "{name:?} unchanged after removal");
+
+        if name == b".gitignore" {
+            // The name index stores mtimes to the second. A replacement
+            // observed after a deletion can reuse the same metadata.
+            std::fs::write(OsStr::from_bytes(&p), b"skip.txt\n").unwrap();
+            live.over.insert(p, attrs);
+            wanted_now(&live, h, &[(repo.clone(), false)]);
+            let changed = wants(&live, h, std::slice::from_ref(&repo), &[]);
+            assert!(changed[0].1);
+            assert!(changed[0].2.find(&keep).is_some(), "used the deleted ignore file's globs");
+        }
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// `Dirty::files` deduplicates paths across entries with different mtimes,

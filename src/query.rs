@@ -2169,6 +2169,25 @@ impl Searcher<'_> {
     /// likely misspelled worse: then the search runs again, deep.
     /// Words in two Unicode forms (`Query::alt`) are looked for in both.
     pub fn search(&self, q: &Query) -> Vec<Hit> {
+        SearchPass { live: self.live, sizes: None }.search(q)
+    }
+
+    /// The engine can verify imprecise size buckets against the filesystem.
+    /// Keep those sizes for the reply so it describes the same snapshot.
+    pub(crate) fn search_files(&self, q: &Query) -> (Vec<Hit>, HashMap<usize, u64>) {
+        let sizes = std::sync::Mutex::new(HashMap::new());
+        let pass = SearchPass { live: self.live, sizes: (q.size != (0, u64::MAX)).then_some(&sizes) };
+        (pass.search(q), sizes.into_inner().unwrap())
+    }
+}
+
+struct SearchPass<'a> {
+    live: &'a Live,
+    sizes: Option<&'a std::sync::Mutex<HashMap<usize, u64>>>,
+}
+
+impl SearchPass<'_> {
+    fn search(&self, q: &Query) -> Vec<Hit> {
         let Some(alt) = &q.alt else { return self.search_form(q) };
         let other = Query { tokens: alt.clone(), alt: None, ..q.clone() };
         let mut hits = self.search_form(q);
@@ -2242,8 +2261,9 @@ impl Searcher<'_> {
     }
 
     fn search_base(&self, q: &Query) -> Vec<Hit> {
-        let Some((lo, hi)) = self.scope_range(q) else { return Vec::new() };
-        let ranges = self.glob_ranges(q, lo, hi);
+        let searcher = Searcher { live: self.live };
+        let Some((lo, hi)) = searcher.scope_range(q) else { return Vec::new() };
+        let ranges = searcher.glob_ranges(q, lo, hi);
         let ranges = ranges.as_deref();
         if ranges.is_some_and(|r| r.is_empty()) {
             return Vec::new();
@@ -2272,7 +2292,7 @@ impl Searcher<'_> {
         // rather than once per entry (~7.5M); reused while you type.
         let scored = self.names(q, &pos, &neg, lo, hi);
         let need_dirs = pos.len() > 1 || !neg.is_empty();
-        let s = Scan::new(q, self.live, &scored.names, pos.len(), need_dirs, ranges);
+        let s = Scan::new(q, self, &scored.names, pos.len(), need_dirs, ranges);
         // Step 2: score entries. Few candidates: just the entries carrying a
         // matching name. Many: one sequential pass over every entry.
         let fast = !scored.names.all && !FULL_PASS.load(std::sync::atomic::Ordering::Relaxed);
@@ -2384,7 +2404,7 @@ impl Searcher<'_> {
                 }
         };
         let none = NameTable::new(Vec::new(), Vec::new(), Vec::new(), 0, false);
-        let scan = Scan::new(q, self.live, &none, 1, false, None);
+        let scan = Scan::new(q, self, &none, 1, false, None);
         let entries = |k: u32| idx.ents(k);
         let (dir_prior, de, dp, en) = (idx.dir_prior(), idx.dir_entries(), idx.dir_parents(), idx.ent_names());
         // Whether a folder on the path to dir `d` has a negated token's name.
@@ -2813,7 +2833,7 @@ impl Searcher<'_> {
             high.iter().map(|&d| (dstart(d).max(lo as u32), (dstart(d) + dlen(d)).min(hi as u32))).filter(|r| r.0 < r.1).collect();
 
         let none = NameTable::new(Vec::new(), Vec::new(), Vec::new(), 0, false);
-        let scan = Scan::new(q, self.live, &none, m, true, None);
+        let scan = Scan::new(q, self, &none, m, true, None);
         let path = if q.path_bits().0 != 0 { PATH_HIT } else { 0 };
         // The most a word brings an entry through its folders.
         let most: Vec<i32> = (0..m).map(|i| by_dir(i, base[i] + FULL - pen(pos[i].text.len() + 1))).collect();
@@ -3164,7 +3184,7 @@ impl Searcher<'_> {
             // Few (one thread's worth): names and folders scored as they
             // come up.
             let none = NameTable::new(Vec::new(), Vec::new(), Vec::new(), 0, false);
-            let scan = Scan::new(q, self.live, &none, pos.len(), true, ranges);
+            let scan = Scan::new(q, self, &none, pos.len(), true, ranges);
             let joined = q.joined();
             return Ok(top_k(ents.len(), q.limit, ents.len(), 0, |r, top| {
                 let (mut pbuf, mut memo) = (Vec::new(), HashMap::<u32, DirMemo, crate::index::Fx>::default());
@@ -3198,7 +3218,7 @@ impl Searcher<'_> {
             }
         }
         let names = self.score_names(q, pos, neg, None, Some(&NameSet { busy: true, ..NameSet::new(bits) }));
-        let scan = Scan::new(q, self.live, &names, pos.len(), true, ranges);
+        let scan = Scan::new(q, self, &names, pos.len(), true, ranges);
         Ok(top_k(ents.len(), q.limit, ents.len(), 0, |r, top| {
             let (mut pbuf, mut memo) = (Vec::new(), HashMap::<u32, DirMemo, crate::index::Fx>::default());
             let path_re = q.path_re.clone();
@@ -3552,6 +3572,7 @@ pub static FULL_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 struct Scan<'a> {
     q: &'a Query,
     live: &'a Live,
+    sizes: Option<&'a std::sync::Mutex<HashMap<usize, u64>>>,
     names: &'a NameTable,
     npos: usize,
     need_dirs: bool,
@@ -3565,9 +3586,9 @@ struct Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
-    fn new(q: &'a Query, live: &'a Live, names: &'a NameTable, npos: usize, need_dirs: bool, ranges: Option<&'a [(u32, u32)]>) -> Scan<'a> {
+    fn new(q: &'a Query, pass: &SearchPass<'a>, names: &'a NameTable, npos: usize, need_dirs: bool, ranges: Option<&'a [(u32, u32)]>) -> Scan<'a> {
         let slow = q.globs.iter().any(|g| !g.split());
-        Scan { q, live, names, npos, need_dirs, now: now_secs(), paths: q.path_bits(), ranges, slow }
+        Scan { q, live: pass.live, sizes: pass.sizes, names, npos, need_dirs, now: now_secs(), paths: q.path_bits(), ranges, slow }
     }
 
     /// Score entry `i` (parent dir `p`) whose name scored `nh`, given its
@@ -3626,6 +3647,18 @@ impl<'a> Scan<'a> {
             if !q.globs.iter().filter(|g| !g.split()).all(|g| g.matches_path(pbuf, q.scope.as_deref())) {
                 return None;
             }
+        }
+        // Only a candidate that can make the page warrants a stat. An
+        // unreadable or out-of-range file must not occupy a result slot.
+        if let Some(sizes) = self.sizes
+            && idx.size_raw(i) >= 1 << 31
+        {
+            idx.path(i, pbuf);
+            let size = crate::live::lstat(pbuf)?.size;
+            if !(q.size.0..=q.size.1).contains(&size) {
+                return None;
+            }
+            sizes.lock().unwrap().insert(i, size);
         }
         Some(key)
     }
@@ -4305,7 +4338,7 @@ mod tests {
             b"/h",
         ));
         let id = l.base.ent_names().get(1);
-        let s = Searcher { live: &l };
+        let s = SearchPass { live: &l, sizes: None };
 
         let q1 = Query::parse("foo bar", "/h").unwrap();
         let pos1: Vec<&Token> = q1.tokens.iter().filter(|t| !t.negate).collect();

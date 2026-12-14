@@ -1386,17 +1386,20 @@ pub fn dec_size(v: u32) -> u64 {
 /// The stored size meets inclusive `[lo, hi]`. Below 2 GiB it is exact.
 /// Above, it is the start of a 2 MiB bucket, and the true size is anywhere in that bucket.
 pub fn bucket_holds(raw: u32, lo: u64, hi: u64) -> bool {
-    if lo > hi {
-        return false;
+    lo <= hi && dec_size(raw) <= hi && bucket_reaches(raw, lo)
+}
+
+fn bucket_end(raw: u32) -> u64 {
+    match raw {
+        u32::MAX => u64::MAX, // enc_size saturates here
+        0..=0x7fff_ffff => raw as u64,
+        _ => dec_size(raw) + (1 << 21) - 1,
     }
-    let dec = dec_size(raw);
-    if raw & (1 << 31) == 0 { dec >= lo && dec <= hi } else { dec <= hi && dec.saturating_add(1 << 21) > lo }
 }
 
 /// The stored size can be at least `lo` (a zone whose largest bucket is entirely below `lo` cannot).
 pub fn bucket_reaches(raw: u32, lo: u64) -> bool {
-    let dec = dec_size(raw);
-    if raw & (1 << 31) == 0 { dec >= lo } else { dec.saturating_add(1 << 21) > lo }
+    bucket_end(raw) >= lo
 }
 
 /// FxHash: interning 7.5M names wants a hasher cheaper than SipHash.
@@ -1551,6 +1554,14 @@ fn prior_adjust(name: &[u8], depth: u8) -> i32 {
 mod tests {
     use super::*;
     use crate::walk::RawEnt;
+
+    #[test]
+    fn saturated_size_bucket_includes_the_largest_file() {
+        let raw = enc_size(u64::MAX);
+        assert!(bucket_holds(raw, u64::MAX, u64::MAX));
+        assert!(bucket_reaches(raw, u64::MAX));
+        assert!(!bucket_holds(raw - 1, u64::MAX, u64::MAX));
+    }
 
     /// A path 300 folders deep keeps its top folders.
     #[test]

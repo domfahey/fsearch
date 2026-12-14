@@ -377,13 +377,13 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
                 let found = engine.search(&q)?;
                 return Ok(Reply::Hits(found, t.elapsed().as_micros() as u64, None, false));
             }
-            x.ready(cx, &q)?;
+            let repos = x.ready(cx, &q)?;
             let path = |f: &Found| f.path.as_os_str().as_bytes().to_vec();
             // Boosts reorder a fixed window, whatever the page.
             let reranks = x.boost || x.near.is_some();
             let (limit, want) = (q.limit, if reranks { x.offset.saturating_add(q.limit).max(RERANK) } else { x.offset.saturating_add(q.limit) });
             let (mut found, cut) = if x.listed() {
-                let mut all = from_git(cx, &q, &x, want.saturating_add(1), true);
+                let mut all = from_git(cx, &q, &x, &repos, want.saturating_add(1), true);
                 all.retain(|f| x.keep(&cx.git, &path(f)));
                 (all, false)
             } else {
@@ -442,7 +442,7 @@ const RERANK: usize = 256;
 
 /// How long a `git:` filter waits for a repo's first `git status`.
 const GIT_WAIT: Duration = Duration::from_secs(5);
-/// The most repos below its folder a `git:` filter reads...
+/// The most additional repos a scoped `git:` filter discovers.
 const MAX_REPOS: usize = 16;
 /// ...and folders git lists whole (untracked, ignored) it searches.
 const MAX_DIRS: usize = 64;
@@ -528,20 +528,38 @@ impl Extras {
 
     /// Have the status of the repo in question read: waited for by `git:`
     /// filters (an error if it takes too long), started for the rest.
-    fn ready(&self, cx: &Ctx, q: &Query) -> Result<(), String> {
-        let Some(base) = self.base(q).filter(|_| !self.sels.is_empty() || self.annotate || self.hide_ignored || self.boost) else { return Ok(()) };
+    fn ready(&self, cx: &Ctx, q: &Query) -> Result<Vec<Arc<git::Repo>>, String> {
+        let base = self.base(q);
         if self.sels.is_empty() {
-            cx.git.load(&[base, b"/."].concat());
-            return Ok(());
+            if let Some(base) = base.filter(|_| self.annotate || self.hide_ignored || self.boost) {
+                cx.git.load(&[base, b"/."].concat());
+            }
+            return Ok(Vec::new());
         }
-        // A `git:` filter is about the repo holding the folder and those below it.
         let deadline = Instant::now() + GIT_WAIT;
-        for r in repos_at(cx, Some(base)) {
-            if r.snap(deadline.saturating_duration_since(Instant::now())).is_none() {
+        let mut repos = Vec::new();
+        for r in repos_at(cx, base) {
+            // An annotation can discover a marker that Git cannot read. A
+            // scoped request can retry it, and metadata events recheck it.
+            if base.is_none() && r.first_read_failed() {
+                continue;
+            }
+            // The worker runs one read at a time. Queue only what the request
+            // still has time to wait for.
+            if Instant::now() < deadline {
+                cx.git.load_repo(&r);
+            }
+            if r.snap(deadline.saturating_duration_since(Instant::now())).is_some() {
+                repos.push(r);
+            } else if r.first_read_failed() {
+                if base.is_some() {
+                    return Err(format!("could not read the git status of {}", String::from_utf8_lossy(&r.root)));
+                }
+            } else {
                 return Err(format!("still reading the git status of {}: try again in a few seconds", String::from_utf8_lossy(&r.root)));
             }
         }
-        Ok(())
+        Ok(repos)
     }
 
     fn keep(&self, git: &Git, path: &[u8]) -> bool {
@@ -572,26 +590,28 @@ impl Extras {
 /// matches them, best first. A folder git lists whole (untracked, ignored)
 /// is searched within the scope, at most MAX_DIRS of them, and at most
 /// `want` hits from each.
-fn from_git(cx: &Ctx, q: &Query, x: &Extras, want: usize, include_deleted: bool) -> Vec<Found> {
-    let deadline = Instant::now() + GIT_WAIT;
+fn from_git(cx: &Ctx, q: &Query, x: &Extras, repos: &[Arc<git::Repo>], want: usize, include_deleted: bool) -> Vec<Found> {
     let pass = |bits: u8| x.sels.iter().filter(|(s, neg)| !neg && s.listed()).all(|(s, _)| s.test(Some(bits)));
     let (mut out, mut dirs) = (Vec::new(), Vec::new());
-    for r in repos_at(cx, x.base(q)) {
-        let Some(snap) = r.snap(deadline.saturating_duration_since(Instant::now())) else { continue };
+    for r in repos {
+        let Some(snap) = r.snap(Duration::ZERO) else { continue };
         for (rel, &bits) in snap.files.iter().chain(&snap.dirs).filter(|(_, b)| pass(**b)) {
             let path = [&r.root[..], b"/", rel].concat();
-            if !cx.engine.in_root(&path) {
-                continue;
-            }
-            if let Some(f) = found(q, &path, include_deleted && bits & git::DELETED != 0) {
+            let inside_root = cx.engine.in_root(&path);
+            if inside_root && let Some(f) = found(q, &path, include_deleted && bits & git::DELETED != 0) {
                 out.push(f);
             }
             if snap.dirs.contains_key(rel) {
-                dirs.push(path);
+                if inside_root {
+                    dirs.push(path);
+                } else if within(cx.engine.root(), &path) {
+                    dirs.push(cx.engine.root().to_vec());
+                }
             }
         }
     }
     dirs.sort();
+    dirs.dedup();
     // Within the scope: the folder, or the scope itself if it's inside one.
     let inside = dirs.into_iter().filter_map(|d| match &q.scope {
         Some(s) if !within(&d, s) => within(s, &d).then(|| s.clone()),
@@ -608,15 +628,23 @@ fn from_git(cx: &Ctx, q: &Query, x: &Extras, want: usize, include_deleted: bool)
 }
 
 /// The repos a `git:` filter is about: the one holding `base` and those
-/// below it (by their `.git` in the index, at most MAX_REPOS), their status
-/// read if it isn't yet; without `base`, every repo searched so far.
+/// below it (by their `.git` in the index, at most MAX_REPOS). Without `base`,
+/// use repos already known to the daemon.
 fn repos_at(cx: &Ctx, base: Option<&[u8]>) -> Vec<Arc<git::Repo>> {
-    let Some(base) = base else { return cx.git.known_under(b"/") };
-    let mut repos: Vec<Arc<git::Repo>> = cx.git.load(&[base, b"/."].concat()).into_iter().collect();
+    let root = cx.engine.root();
+    let intersects_root = |path: &[u8]| within(path, root) || within(root, path);
+    let Some(base) = base else {
+        return cx.git.known_under(b"/").into_iter().filter(|r| intersects_root(&r.root)).collect();
+    };
+    if !intersects_root(base) {
+        return Vec::new();
+    }
+    let base = if within(root, base) { root } else { base };
+    let mut repos: Vec<Arc<git::Repo>> = cx.git.repo(&[base, b"/."].concat()).into_iter().collect();
     let mut dq = Query::parse("", cx.engine.home()).unwrap_or_default();
     (dq.name_re, dq.scope, dq.limit) = (Regex::new(r"^\.git$").ok(), Some(base.to_vec()), MAX_REPOS);
     for f in cx.engine.search(&dq).unwrap_or_default() {
-        if let Some(r) = cx.git.load(f.path.as_os_str().as_bytes())
+        if let Some(r) = cx.git.repo(f.path.as_os_str().as_bytes())
             && !repos.iter().any(|o| Arc::ptr_eq(o, &r))
         {
             repos.push(r);
@@ -648,7 +676,14 @@ fn found(q: &Query, path: &[u8], deleted: bool) -> Option<Found> {
             };
             (kind, m.size(), m.mtime().clamp(0, u32::MAX as i64) as u32)
         }
-        Err(e) if deleted && e.kind() == std::io::ErrorKind::NotFound && q.size == (0, u64::MAX) && q.mtime == (0, u32::MAX) => (KIND_FILE, 0, 0),
+        Err(e)
+            if deleted
+                && matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+                && q.size == (0, u64::MAX)
+                && q.mtime == (0, u32::MAX) =>
+        {
+            (KIND_FILE, 0, 0)
+        }
         Err(_) => return None,
     };
     let score = q.match_path(path, kind, size, mtime)?;
@@ -944,6 +979,8 @@ fn offset_next<T>(x: &Extras, files: &mut Vec<T>, limit: usize, incomplete: bool
 fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
     let engine = &cx.engine;
     let (mut q, sels) = parse_request(v, engine.home())?;
+    let file = v.get("file").and_then(Value::as_str);
+    let file_scope = file.and_then(|_| q.scope.clone());
     let mut x = Extras::parse(v, &mut q, sels, false, true, engine.home())?;
     let mode = match v.get("mode").and_then(Value::as_str) {
         Some("regex") => GrepMode::Regex,
@@ -964,7 +1001,7 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         (None, Some(p)) => fsearch::Grep::with_case(&p, mode, case)?,
         (None, None) => return Err("grep needs a pattern".into()),
     };
-    let file = v.get("file").and_then(Value::as_str).map(|f| request_path(f, engine.home(), x.cwd.as_deref().or(q.scope.as_deref())));
+    let file = file.map(|f| request_path(f, engine.home(), x.cwd.as_deref().or(file_scope.as_deref())));
     let num = |k: &str| req_num(v, k);
     // One file: its matching lines, up to 200 unless told.
     g.max_per_file = num("per_file").unwrap_or(if file.is_some() { 200 } else { g.max_per_file });
@@ -990,8 +1027,8 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         (r, source(indexed), next)
     } else if x.listed() {
         // Only the files git lists (modified...), newest first: read them.
-        x.ready(cx, &q)?;
-        let mut paths = from_git(cx, &q.clone_for_scan(), &x, MAX_GREP, false);
+        let repos = x.ready(cx, &q)?;
+        let mut paths = from_git(cx, &q.clone_for_scan(), &x, &repos, MAX_GREP, false);
         paths.retain(|f| f.kind & 3 == KIND_FILE && f.size <= fsearch::content::MAX_REPO_FILE && x.keep(&cx.git, f.path.as_os_str().as_bytes()));
         paths.sort_by_key(|f| std::cmp::Reverse(f.mtime));
         let paths: Vec<Vec<u8>> = paths.into_iter().map(|f| f.path.as_os_str().as_bytes().to_vec()).collect();
@@ -1379,6 +1416,21 @@ mod tests {
         // A recreated file has real metadata even before the status refresh.
         std::fs::write(&file, b"restored").unwrap();
         assert_eq!(hit("size:>1b", true).unwrap().size, 8);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn git_deletion_matches_under_directory_replaced_with_file() {
+        let dir = test_dir("git-replaced-dir");
+        let sub = dir.join("sub");
+        std::fs::write(&sub, b"replacement").unwrap();
+        let missing = sub.join("replaced.txt");
+        assert_eq!(std::fs::symlink_metadata(&missing).unwrap_err().kind(), std::io::ErrorKind::NotADirectory);
+        let hit = |s, deleted| found(&Query::parse(s, "/h").unwrap(), missing.as_os_str().as_bytes(), deleted);
+        assert!(hit("replaced ext:txt", false).is_none());
+        assert!(hit("replaced ext:txt size:<10b", true).is_none());
+        let f = hit("replaced ext:txt", true).expect("Git deletion should appear even when a parent is a file");
+        assert_eq!((f.path, f.kind, f.size, f.mtime), (missing, KIND_FILE, 0, 0));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
