@@ -889,7 +889,7 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         // Only the files git lists (modified...), newest first: read them.
         x.ready(cx, &q)?;
         let mut paths = from_git(cx, &q.clone_for_scan(), &x, MAX_GREP);
-        paths.retain(|f| f.kind & 3 == KIND_FILE && f.size <= fsearch::content::MAX_FILE && x.keep(&cx.git, f.path.as_os_str().as_bytes()));
+        paths.retain(|f| listed_text(f) && x.keep(&cx.git, f.path.as_os_str().as_bytes()));
         paths.sort_by_key(|f| std::cmp::Reverse(f.mtime));
         let paths: Vec<Vec<u8>> = paths.into_iter().map(|f| f.path.as_os_str().as_bytes().to_vec()).collect();
         let mut r = fsearch::content::verify(&g, &paths, x.offset.saturating_add(q.limit).saturating_add(1));
@@ -955,6 +955,11 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         out["next"] = n.into();
     }
     Ok(out)
+}
+
+/// Is a file git lists one to grep: no larger than those read in repos.
+fn listed_text(f: &Found) -> bool {
+    f.kind & 3 == KIND_FILE && f.size <= fsearch::content::MAX_REPO_FILE
 }
 
 /// The candidates a grep's `cursor` passes over. One that `Extras` filters
@@ -1294,6 +1299,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         // (`*.rs` is about the cwd: what is behind the link is not below it.)
         assert_eq!(got, [true, true, true, false, false, false, false]);
+    }
+
+    /// A grep of the files git lists reads those the index holds in a repo:
+    /// up to 10 MB, not the 1 MB of files elsewhere.
+    #[test]
+    fn listed_files_have_the_repo_size_cap() {
+        let f = |kind, size| listed_text(&Found { path: "/p/a.rs".into(), kind, size, mtime: 0, score: 0 });
+        assert!(f(KIND_FILE, 2 << 20) && f(KIND_FILE, fsearch::content::MAX_REPO_FILE));
+        assert!(!f(KIND_FILE, fsearch::content::MAX_REPO_FILE + 1) && !f(fsearch::walk::KIND_DIR, 0));
     }
 
     /// A deleted path still matches `git:modified`. A missing modified path does not.
