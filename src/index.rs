@@ -229,6 +229,22 @@ fn pack_name(s: &[u8], out: &mut Vec<u8>) -> bool {
     true
 }
 
+/// Whether a packed name (past its first byte) is whole segments.
+fn packed_ok(mut p: &[u8]) -> bool {
+    while let Some((&h, rest)) = p.split_first() {
+        let len = match h as usize {
+            0 => return false,
+            h @ 1..=0x7F => h,
+            h @ 0x80..=0xBF => (h - 0x7F).div_ceil(2),
+            h @ 0xC0..=0xFD => (h - 0xBF).div_ceil(2),
+            _ => 16,
+        };
+        let Some(rest) = rest.get(len..) else { return false };
+        p = rest;
+    }
+    true
+}
+
 /// A packed name's text (see `PACKED`), zeros after it to 64 bytes.
 fn unpack(p: &[u8]) -> Name<'static> {
     let mut v = Vec::with_capacity(2 * p.len() + 64);
@@ -247,7 +263,7 @@ fn unpack(p: &[u8]) -> Name<'static> {
             0xC0..=0xFD => (h - 0xBF, UPPER, false),
             _ => (32, if h == 0xFE { LOWER } else { UPPER }, true),
         };
-        // A corrupt name may end early: what is there.
+        // (Whole, as `valid` checked: see `packed_ok`.)
         let Some(bytes) = p.get(i..i + k.div_ceil(2)) else { break };
         for j in 0..k {
             if uuid && matches!(j, 8 | 12 | 16 | 20) {
@@ -973,8 +989,13 @@ impl Index {
             && (1..self.n64).into_par_iter().with_min_len(1 << 12).all(|w| rank[w] as u64 == rank[w - 1] as u64 + bits[w - 1].count_ones() as u64)
             && rank[self.n64 - 1] as usize + bits[self.n64 - 1].count_ones() as usize == self.blocks;
         let (en, eo, ne) = (self.ent_names(), self.bits(Sec::NameEntsOff, width(n + 1)), self.bits(Sec::NameEnts, width(n)));
+        let names = self.names();
+        let name_ok = |k: usize| {
+            let (a, b) = self.name_span(k as u32);
+            a <= b && names.get(a..b).is_some_and(|s| s.first() != Some(&PACKED) || packed_ok(&s[1..]))
+        };
         let names_ok =
-            (0..u).into_par_iter().with_min_len(1 << 12).all(|k| matches!(self.name_span(k as u32), (a, b) if a <= b && b <= self.names_len))
+            (0..u).into_par_iter().with_min_len(1 << 12).all(name_ok)
                 && (0..n).into_par_iter().with_min_len(1 << 12).all(|i| (en.get(i) as usize) < u)
                 && eo.get(0) == 0
                 && eo.get(u) as usize == n
@@ -1621,6 +1642,14 @@ mod tests {
             }
         }
         assert!(refused > 100, "{refused}");
+        // The packed name (32 hex digits, then ".txt") cut short: more digits
+        // or more text than it has left, or a segment of nothing.
+        let k = (0..idx.u as u32).find(|&k| idx.names()[idx.name_span(k).0] == PACKED).expect("a packed name");
+        let at = idx.off[Sec::Names as usize] + idx.name_span(k).0;
+        assert_eq!((idx.map[at + 1], idx.map[at + 18]), (0x80 + 31, 4));
+        for (at, v) in [(at + 1, 0x80 + 63), (at + 1, 0xC0 + 61), (at + 18, 5), (at + 18, 0)] {
+            assert!(reload(&|m: &mut [u8]| m[at] = v).is_none(), "{v:#x} at {at}");
+        }
         // An extension longer than its slot.
         walk(&reload(&|m: &mut [u8]| m[idx.off[Sec::Exts as usize] + 16] = 20).unwrap());
     }
