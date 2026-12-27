@@ -600,7 +600,10 @@ impl Shared {
         // at once: the stream keeps NO_DEFER). `Pace` keeps a busy folder
         // from being listed that often anyway.
         let new = fsevents::watch(since, self.wake.clone(), n, &self.ours);
-        *self.stream.lock().unwrap() = Some(new);
+        if new.is_none() {
+            log("cannot watch the disk: FSEvents did not start, so changes from now on are missed");
+        }
+        *self.stream.lock().unwrap() = new;
     }
 
     /// A follower picks up what the owner wrote: a newer name-index save

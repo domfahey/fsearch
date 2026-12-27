@@ -107,6 +107,7 @@ pub fn current_id() -> u64 {
 unsafe extern "C" {
     fn dispatch_queue_create(label: *const i8, attr: *const c_void) -> *mut c_void;
     fn dispatch_queue_attr_make_with_qos_class(attr: *const c_void, qos: u32, relative_priority: i32) -> *const c_void;
+    fn dispatch_release(obj: *mut c_void);
 }
 
 extern "C" fn on_events(_s: *mut c_void, info: *mut c_void, n: usize, paths: *mut c_void, flags: *const u32, ids: *const u64) {
@@ -134,8 +135,12 @@ extern "C" fn release_info(info: *const c_void) {
     }
 }
 
-/// A running stream; dropping it stops it.
-pub struct Stream(*mut c_void);
+/// A running stream and its queue; dropping it stops it and frees both.
+pub struct Stream {
+    a: &'static Api,
+    s: *mut c_void,
+    q: *mut c_void,
+}
 
 // The stream is only started and stopped, never shared mid-call.
 unsafe impl Send for Stream {}
@@ -144,10 +149,10 @@ unsafe impl Sync for Stream {}
 impl Drop for Stream {
     fn drop(&mut self) {
         unsafe {
-            let a = api();
-            (a.stop)(self.0);
-            (a.invalidate)(self.0);
-            (a.release)(self.0);
+            (self.a.stop)(self.s);
+            (self.a.invalidate)(self.s);
+            (self.a.release)(self.s);
+            dispatch_release(self.q);
         }
     }
 }
@@ -155,8 +160,12 @@ impl Drop for Stream {
 /// Watch `/` from `since` (an event id). Batches of directory-level events,
 /// stamped with `stream`, arrive on `tx` until the returned stream is
 /// dropped. `ours` (the data dir) always passes the skip filter.
-pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> Stream {
-    let a = api();
+/// None: FSEvents would not start it.
+pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> Option<Stream> {
+    watch_by(api(), since, tx, stream, ours)
+}
+
+fn watch_by(a: &'static Api, since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> Option<Stream> {
     unsafe {
         let root = (a.string)(std::ptr::null(), c"/".as_ptr(), 0x0800_0100);
         let arr = (a.array)(std::ptr::null(), &root, 1, a.array_callbacks);
@@ -172,6 +181,11 @@ pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> St
         let s = (a.create)(std::ptr::null(), on_events, &ctx, arr, since, LATENCY, CREATE_FLAG_NO_DEFER);
         (a.cf_release)(arr);
         (a.cf_release)(root);
+        if s.is_null() {
+            // `Info` is left allocated: whether FSEvents released it on its
+            // way out isn't documented, and freeing it twice is worse.
+            return None;
+        }
         // The callback only copies paths out, but it must not queue behind
         // busy threads (a first build runs on every core at user-initiated
         // QoS): fseventsd drops what a client falls behind on, and the drop
@@ -179,7 +193,85 @@ pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> St
         let qos = libc::qos_class_t::QOS_CLASS_USER_INITIATED as u32;
         let q = dispatch_queue_create(c"fsearch.fsevents".as_ptr(), dispatch_queue_attr_make_with_qos_class(std::ptr::null(), qos, 0));
         (a.set_queue)(s, q);
-        (a.start)(s);
-        Stream(s)
+        if (a.start)(s) == 0 {
+            // (Only a started stream may be stopped.)
+            (a.invalidate)(s);
+            (a.release)(s);
+            dispatch_release(q);
+            return None;
+        }
+        Some(Stream { a, s, q })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    unsafe extern "C" {
+        fn dispatch_set_context(obj: *mut c_void, context: *mut c_void);
+        fn dispatch_set_finalizer_f(obj: *mut c_void, finalizer: extern "C" fn(*mut c_void));
+    }
+
+    /// The calls a fake stream got, in order.
+    static CALLS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
+    fn call(name: &'static str) {
+        CALLS.lock().unwrap().push(name);
+    }
+
+    unsafe extern "C" fn create(_: *const c_void, _: Callback, ctx: *const Context, _: *const c_void, _: u64, _: f64, _: u32) -> *mut c_void {
+        unsafe { (*ctx).info }
+    }
+    unsafe extern "C" fn create_fails(_: *const c_void, _: Callback, _: *const Context, _: *const c_void, _: u64, _: f64, _: u32) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn set_queue(_: *mut c_void, q: *mut c_void) {
+        extern "C" fn freed(_: *mut c_void) {
+            call("queue freed");
+        }
+        unsafe {
+            // (A finalizer runs only for an object with a context.)
+            dispatch_set_context(q, std::ptr::dangling_mut());
+            dispatch_set_finalizer_f(q, freed);
+        }
+    }
+    unsafe extern "C" fn start(_: *mut c_void) -> u8 {
+        call("start");
+        1
+    }
+    unsafe extern "C" fn start_fails(_: *mut c_void) -> u8 {
+        0
+    }
+    unsafe extern "C" fn stop(_: *mut c_void) {
+        call("stop");
+    }
+    unsafe extern "C" fn invalidate(_: *mut c_void) {
+        call("invalidate");
+    }
+    unsafe extern "C" fn release(s: *mut c_void) {
+        call("release");
+        release_info(s);
+    }
+
+    /// A stream that FSEvents won't create or start is None, not one that
+    /// never delivers; whatever was made for a stream is freed with it.
+    #[test]
+    fn failed_streams_are_none_and_queues_are_freed() {
+        let fake = |create, start| &*Box::leak(Box::new(Api { create, set_queue, start, stop, invalidate, release, ..*api() }));
+        let run = |a: &'static Api, last: &str| {
+            let made = watch_by(a, 0, std::sync::mpsc::channel().0, 1, b"/d").is_some();
+            // (libdispatch frees a queue in its own time.)
+            (0..100).take_while(|_| !CALLS.lock().unwrap().contains(&last)).for_each(|_| std::thread::sleep(Duration::from_millis(10)));
+            (made, std::mem::take(&mut *CALLS.lock().unwrap()))
+        };
+        let ok = run(fake(create, start), "queue freed");
+        let unstarted = run(fake(create, start_fails), "queue freed");
+        let uncreated = run(fake(create_fails, start), "");
+        assert_eq!(ok, (true, vec!["start", "stop", "invalidate", "release", "queue freed"]));
+        assert_eq!(unstarted, (false, vec!["invalidate", "release", "queue freed"]));
+        assert_eq!(uncreated, (false, vec![]));
     }
 }
