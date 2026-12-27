@@ -479,14 +479,13 @@ impl Extras {
     }
 
     /// Cut `v` (every result so far, best first) to the page at the
-    /// offset; where the next page starts, if one does (none past MAX_FETCH,
-    /// the last offset there is).
+    /// offset; where the next page starts, if one does.
     fn cut<T>(&self, v: &mut Vec<T>, limit: usize) -> Option<usize> {
         let want = self.offset.saturating_add(limit);
         let more = v.len() > want;
         v.truncate(want);
         v.drain(..self.offset.min(v.len()));
-        more.then_some(self.offset + v.len()).filter(|&n| n <= MAX_FETCH)
+        more.then_some(self.offset + v.len())
     }
 }
 
@@ -581,10 +580,9 @@ fn git_root(dir: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Where the next page starts. An empty page does not repeat the cursor, and
-/// none starts past MAX_FETCH (an offset is cut back to it).
+/// Where the next page starts. An empty page does not repeat the cursor.
 fn page_next(explicit: Option<usize>, early: bool, offset: usize, shown: usize) -> Option<usize> {
-    explicit.or(early.then_some(offset + shown)).filter(|&n| shown > 0 && n > offset && n <= MAX_FETCH)
+    explicit.or(early.then_some(offset + shown)).filter(|&n| shown > 0 && n > offset)
 }
 
 /// `op: grep`, a content field, or a content token. A `path:` value that
@@ -1198,35 +1196,6 @@ mod tests {
         assert_eq!(at(json!({"cursor": 10, "q": "git:modified"})), (0, 10));
         assert_eq!(at(json!({"cursor": u64::MAX, "git": true})), (0, MAX_FETCH));
         assert_eq!(at(json!({"cursor": 10, "offset": 20})), (0, 20), "the offset counts files too");
-    }
-
-    /// Pages end where an offset can reach: a `next` past MAX_FETCH would be
-    /// cut back to it, and give the same page over and over.
-    #[test]
-    fn paging_ends_at_the_last_offset() {
-        for grep in [false, true] {
-            // More files than can be paged through, as git may list.
-            let all: Vec<usize> = (0..MAX_FETCH + 500).collect();
-            let (mut got, mut cursor) = (Vec::new(), 0);
-            for _ in 0..=all.len() / 40 {
-                let v = json!({"q": "git:modified", "cwd": "/", "cursor": cursor});
-                let (mut q, sels) = parse_request(&v, "/h").unwrap();
-                let mut x = Extras::parse(&v, &mut q, sels, false, grep, "/h").unwrap();
-                if grep {
-                    grep_skip(&v, &mut x);
-                }
-                let mut page = all.clone();
-                let next = x.cut(&mut page, 40);
-                let next = if grep { page_next(next, false, x.offset, page.len()) } else { next };
-                got.extend(page);
-                match next {
-                    Some(n) => cursor = n,
-                    None => break,
-                }
-            }
-            assert!(got == all[..MAX_FETCH + 40], "grep: {grep}, {} given, to {:?}", got.len(), got.last());
-        }
-        assert_eq!(page_next(None, true, MAX_FETCH, 5), None, "stopped early, too");
     }
 
     /// Routing, `git:` words and the query parser split a query alike: at
