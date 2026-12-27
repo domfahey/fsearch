@@ -495,18 +495,20 @@ impl Segment {
         })
     }
 
-    /// Each block's entries lie in `dict`, their keys ascend and their lists
-    /// lie in `post`, each holding only own contents (a bitset has no bit
-    /// past them, see `Ic::fits` for the rest).
+    /// Each block's entries lie in `dict`, their keys ascend, also from one
+    /// block to the next, and their lists lie in `post`, each holding only
+    /// own contents (a bitset has no bit past them, see `Ic::fits` for the
+    /// rest).
     fn dict_ok(&self) -> bool {
         let (idx, dict, post) = (self.dict_idx(), self.dict(), self.post());
         (0..self.nblk).into_par_iter().with_min_len(1 << 8).all(|b| {
             let [mut key, at, p] = idx[b];
             let (mut at, mut p) = (at as usize, p as usize);
-            for _ in b * DICT..((b + 1) * DICT).min(self.ntri) {
+            for i in 0..(self.ntri - b * DICT).min(DICT) {
                 let Some((d, n)) = dict.get(at..).and_then(checked_varint) else { return false };
                 let Some((f, m)) = checked_varint(&dict[at + n..]) else { return false };
-                let Some(k) = key.checked_add(d) else { return false };
+                // (A block's first key is the one in `idx`.)
+                let Some(k) = key.checked_add(d).filter(|_| (d == 0) == (i == 0)) else { return false };
                 let Some(list) = post.get(p..).and_then(|l| l.get(..(f >> 2) as usize)) else { return false };
                 let ok = if f & 1 != 0 {
                     // (No bit set past the last content.)
@@ -520,7 +522,7 @@ impl Segment {
                 }
                 (key, at, p) = (k, at + n + m, p + list.len());
             }
-            true
+            idx.get(b + 1).is_none_or(|next| key < next[0])
         })
     }
 
@@ -5445,6 +5447,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(good.unwrap(), (vec![1, 2, 3], n + 2, true), "gids of their own");
         assert_eq!([last.ok(), shared.ok()], [Some((vec![], 0, false)), Some((vec![3], 1, false))], "None: panicked");
+    }
+
+    /// Keys that don't ascend, from one dictionary block to the next or
+    /// within one, are refused: a merge that drops a block's first key moves
+    /// the next's into it, where a key below the last one can't be written.
+    #[test]
+    fn dictionary_keys_out_of_order_are_refused() {
+        let d = std::env::temp_dir().join(format!("fsearch-dict-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // Two blocks of keys from 100 on: the first key is in content 0
+        // alone, which no doc holds, the others in content 1.
+        let (first, n) = (100, 2 * DICT as u32);
+        let mut post = Postings::default();
+        for key in first..first + n {
+            post.push(2, key, &[(key > first) as u32]);
+        }
+        let own = [(0, NONE), (1, 0)].map(|(gid, doc)| ContentMeta { gid, hash: gid as u64, bloom: &[], doc });
+        let docs = [DocMeta { path: b"/a".into(), size: 1, mtime: 1, rank: 0, gid: 1 }];
+        let seg = write_segment(&d, 1, &docs, &own, vec![post]).unwrap();
+        // The keys a merge of the segment leaves, if it loads.
+        let merged = || {
+            std::panic::catch_unwind(|| {
+                let mut s = Segment::load(&d, 1)?;
+                s.refs.add(1);
+                let m = merge(&d, 2, &[&s]).unwrap();
+                Some(m.entries_from(0).map(|e| e.0).collect::<Vec<_>>())
+            })
+        };
+        let good = merged();
+        let second = first + DICT as u32;
+        let mut bad = Vec::new();
+        // Below the first block's last key, that key, and below them all.
+        for key in [second - 12, second - 1, first - 1] {
+            corrupt(&d, &seg, &[(S::DictIdx, 3, key)]);
+            bad.push((format!("second block from {key}"), merged()));
+        }
+        // Each entry is two bytes here, the first how far its key is past
+        // the one before it (none for a block's first).
+        assert_eq!(seg.dict().len(), 2 * n as usize);
+        for (entry, step) in [(0, 1), (1, 0)] {
+            let mut b = seg.map.to_vec();
+            b[seg.off[S::Dict as usize] + 2 * entry] = step;
+            std::fs::remove_file(seg_path(&d, 1)).unwrap();
+            std::fs::write(seg_path(&d, 1), b).unwrap();
+            bad.push((format!("entry {entry} a step of {step}"), merged()));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(good.unwrap(), Some((first + 1..first + n).collect()), "a good one");
+        let kept: Vec<_> = bad.iter().filter(|(_, r)| !matches!(r, Ok(None))).map(|(what, r)| (what, r.is_err())).collect();
+        assert!(kept.is_empty(), "not refused (true: panicked): {kept:?}");
     }
 
     /// A bitset's bits past the last content name contents that aren't there,
