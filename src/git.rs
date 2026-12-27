@@ -599,27 +599,34 @@ impl Git {
                 Ok(())
             });
         }
-        c.process_group(0);
-        let mut child = c.spawn().ok()?;
-        RUNNING.store(child.id() as i32, Ordering::Relaxed);
-        let mut stdout = child.stdout.take()?;
-        // Read on another thread, so a git that hangs is killed through its
-        // handle before it is waited for (its pid can't have been reused).
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
-            let _ = tx.send(out);
-        });
-        let out = rx.recv_timeout(GIT_TIMEOUT).ok();
-        // Before it's waited for: a signal must never find a reaped pid here.
-        RUNNING.store(0, Ordering::Relaxed);
-        if out.is_none() {
-            let _ = child.kill();
-        }
-        let code = child.wait().ok()?.code();
-        Some((out?, code))
+        output(c, GIT_TIMEOUT)
     }
+}
+
+/// What `c`, in a process group of its own, printed, and its exit code;
+/// None if it (or what it started) hadn't closed its output by `timeout`.
+fn output(mut c: std::process::Command, timeout: Duration) -> Option<(Vec<u8>, Option<i32>)> {
+    c.process_group(0);
+    let mut child = c.spawn().ok()?;
+    RUNNING.store(child.id() as i32, Ordering::Relaxed);
+    let mut stdout = child.stdout.take()?;
+    // Read on another thread, so a git that hangs is killed, with whatever
+    // it started that holds the pipe too, before it is waited for (its pid
+    // can't have been reused).
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
+        let _ = tx.send(out);
+    });
+    let out = rx.recv_timeout(timeout).ok();
+    // Before it's waited for: a signal must never find a reaped pid here.
+    RUNNING.store(0, Ordering::Relaxed);
+    if out.is_none() {
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    }
+    let code = child.wait().ok()?.code();
+    Some((out?, code))
 }
 
 /// A pathspec covers `p` (a file, or a directory mark without its slash).
@@ -853,6 +860,25 @@ mod tests {
     /// The root folder changed, not all below it.
     fn root_changed() -> HashMap<Vec<u8>, bool> {
         HashMap::from([(Vec::new(), false)])
+    }
+
+    /// A command out of time goes with what it started: a helper left behind
+    /// would run on, holding the pipe and the thread reading it.
+    #[test]
+    fn timeout_kills_the_whole_group() {
+        let pid = std::env::temp_dir().join(format!("fsearch-git-group-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pid);
+        let mut c = std::process::Command::new("/bin/sh");
+        c.arg("-c").arg(format!("sleep 20 & echo $! > '{}'; wait", pid.display())).stdout(std::process::Stdio::piped());
+        assert!(output(c, Duration::from_secs(1)).is_none());
+        let helper: i32 = std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+        let _ = std::fs::remove_file(&pid);
+        // (Reaped by launchd, a moment after it dies.)
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            unsafe { libc::kill(helper, 0) != 0 }
+        });
+        assert!(gone, "the helper outlived the timeout");
     }
 
     /// An ordinary repo is read, whole and folder by folder.
