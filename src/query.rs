@@ -1146,8 +1146,14 @@ pub fn split_words(s: &str) -> Vec<String> {
     raw_words(s).map(|w| w.replace('"', "")).filter(|w| !w.is_empty()).collect()
 }
 
-fn range(v: &str, p: fn(&str) -> Option<u64>) -> Result<(u64, u64), String> {
+/// The whole numbers a range takes; `p` reads a bound, which may lie between
+/// two (1.5kb is whole, 1.5b isn't).
+fn range(v: &str, p: fn(&str) -> Option<f64>) -> Result<(u64, u64), String> {
     let bad = || format!("bad range {v}");
+    // The first at or above a bound (16.1 * 1000 is a hair above 16100).
+    let up = |x: f64| if x - x.floor() < x * 1e-12 { x as u64 } else { x.ceil() as u64 };
+    let below = |s: &str| p(s).map(|x| up(x).checked_sub(1));
+    let p = |s: &str| p(s).map(|x| x as u64);
     if let Some(r) = v.strip_prefix(">=") {
         return Ok((p(r).ok_or_else(bad)?, u64::MAX));
     }
@@ -1159,7 +1165,7 @@ fn range(v: &str, p: fn(&str) -> Option<u64>) -> Result<(u64, u64), String> {
         return Ok((0, p(r).ok_or_else(bad)?));
     }
     if let Some(r) = v.strip_prefix('<') {
-        return Ok(p(r).ok_or_else(bad)?.checked_sub(1).map_or((1, 0), |hi| (0, hi)));
+        return Ok(below(r).ok_or_else(bad)?.map_or((1, 0), |hi| (0, hi)));
     }
     if let Some((a, b)) = v.split_once("..") {
         return Ok((p(a).ok_or_else(bad)?, p(b).ok_or_else(bad)?));
@@ -1173,7 +1179,7 @@ fn split_unit(s: &str) -> (f64, String) {
     (s[..i].parse().unwrap_or(f64::NAN), s[i..].to_ascii_lowercase())
 }
 
-fn parse_size(s: &str) -> Option<u64> {
+fn parse_size(s: &str) -> Option<f64> {
     let (n, u) = split_unit(s);
     let m = match u.as_str() {
         "" | "b" => 1.0,
@@ -1183,10 +1189,10 @@ fn parse_size(s: &str) -> Option<u64> {
         "t" | "tb" => 1e12,
         _ => return None,
     };
-    (!n.is_nan()).then_some((n * m) as u64)
+    (!n.is_nan()).then_some(n * m)
 }
 
-fn parse_age(s: &str) -> Option<u64> {
+fn parse_age(s: &str) -> Option<f64> {
     let (n, u) = split_unit(s);
     let m = match u.as_str() {
         "s" => 1.0,
@@ -1198,7 +1204,7 @@ fn parse_age(s: &str) -> Option<u64> {
         "y" => 31536000.0,
         _ => return None,
     };
-    (!n.is_nan()).then_some((n * m) as u64)
+    (!n.is_nan()).then_some(n * m)
 }
 
 pub fn now_secs() -> u32 {
@@ -4178,6 +4184,11 @@ mod tests {
         let hit = |s: &str, size| Query::parse(s, "/h").unwrap().match_path(b"/f", KIND_FILE, size, 1).is_some();
         assert_eq!((hit("size:>0", 0), hit("size:>0", 1), hit("size:<100", 100), hit("size:<100", 99)), (false, true, false, true));
         assert!(!hit("size:<0", 0));
+        // A bound between two whole numbers: the one below it is below it.
+        assert_eq!((size("size:<1.5"), size("size:>1.5"), size("size:<0.5")), ((0, 1), (2, u64::MAX), (0, 0)));
+        assert_eq!((size("size:<1.5kb"), size("size:<0.0015kb"), size("size:<16.1kb")), ((0, 1499), (0, 1), (0, 16099)));
+        assert_eq!((range("<1.5s", parse_age), range(">1.5s", parse_age)), (Ok((0, 1)), Ok((2, u64::MAX))));
+        assert_eq!((size("size:<=1.5"), size("size:0.5..1.5")), ((0, 1), (0, 1)));
     }
 
     /// Eight words, the most kept, are all of a u8's bits: a name matching
