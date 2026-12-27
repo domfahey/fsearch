@@ -732,19 +732,17 @@ fn glob_regex(glob: &str, base: &[u8]) -> Result<Regex, String> {
     let g = glob.strip_prefix("./").unwrap_or(glob);
     let (body, dir) = g.strip_suffix('/').map_or((g, false), |b| (b, true));
     let mut re = String::from("(?is)^");
-    match body.strip_prefix('/') {
-        Some(abs) => {
-            re.push('/');
-            translate(abs, &mut re)?;
-        }
-        None => {
-            re += &regex::escape(&String::from_utf8_lossy(base));
-            re.push('/');
-            if dir || !body.contains('/') {
-                re += "(?:.*/)?";
-            }
-            translate(body, &mut re)?;
-        }
+    if let Some((at, rest)) = glob_split(g, base) {
+        re += &regex::escape(&String::from_utf8_lossy(&at));
+        re.push('/');
+        translate(rest, &mut re)?;
+    } else if let Some(abs) = body.strip_prefix('/') {
+        re.push('/');
+        translate(abs, &mut re)?;
+    } else {
+        re += &regex::escape(&String::from_utf8_lossy(base));
+        re += "/(?:.*/)?";
+        translate(body, &mut re)?;
     }
     re += if dir { "(?:/|$)" } else { "$" };
     Regex::new(&re).map_err(|e| format!("bad glob {glob}: {e}"))
@@ -806,6 +804,12 @@ fn translate(g: &str, re: &mut String) -> Result<(), String> {
 /// The folder an anchored glob's leading literal part names, as a real path
 /// (`src/ui/**/*.rs` in /p: /p/src/ui): nothing it matches is outside it.
 fn glob_dir(g: &str, base: &[u8]) -> Option<Vec<u8>> {
+    glob_split(g, base).map(|(dir, _)| dir).filter(|d| !d.is_empty())
+}
+
+/// An anchored glob as that folder (empty: `/`) and the rest of the glob,
+/// below it.
+fn glob_split<'a>(g: &'a str, base: &[u8]) -> Option<(Vec<u8>, &'a str)> {
     let g = g.strip_prefix("./").unwrap_or(g);
     if g.ends_with('/') || !g.contains('/') {
         return None;
@@ -813,16 +817,14 @@ fn glob_dir(g: &str, base: &[u8]) -> Option<Vec<u8>> {
     let (abs, body) = g.strip_prefix('/').map_or((false, g), |b| (true, b));
     let parts: Vec<&str> = body.split('/').collect();
     let lit: Vec<&str> = parts[..parts.len() - 1].iter().take_while(|p| !p.contains(['*', '?', '[', '{', '\\'])).copied().collect();
+    let rest = &body[lit.iter().map(|p| p.len() + 1).sum()..];
     let mut dir = if abs { Vec::new() } else { base.to_vec() };
     for p in lit {
         dir.push(b'/');
         dir.extend_from_slice(p.as_bytes());
     }
-    if dir.is_empty() {
-        return None;
-    }
     let real = std::fs::canonicalize(std::ffi::OsStr::from_bytes(&dir)).map_or(dir, |p| p.as_os_str().as_bytes().to_vec());
-    Some(real)
+    Some((real, rest))
 }
 
 /// The extensions a glob's name part allows, if it names them all (`*.rs`,
@@ -1259,6 +1261,39 @@ mod tests {
         for (got, want) in got {
             assert_eq!(got, want);
         }
+    }
+
+    /// A glob's literal folders are followed through symlinks, as the index
+    /// has them, and it stays anchored there.
+    #[test]
+    fn globs_follow_a_symlinked_folder() {
+        let d = std::env::temp_dir().join(format!("fsearch-globlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("real/ui")).unwrap();
+        std::fs::create_dir_all(d.join("p")).unwrap();
+        std::os::unix::fs::symlink("../real", d.join("p/src")).unwrap();
+        let d = d.canonicalize().unwrap();
+        let at = |p: &str| d.join(p).to_str().unwrap().to_string();
+        let kept = |globs: Value, path: &str| {
+            let v = json!({"q": "", "cwd": at("p"), "glob": globs});
+            let (mut q, sels) = parse_request(&v, "/h").unwrap();
+            let x = Extras::parse(&v, &mut q, sels, false, false, "/h").unwrap();
+            let p = at(path).into_bytes();
+            q.path_re.is_none_or(|re| re.is_match(&p)) && x.globs.iter().all(|(re, neg)| re.is_match(&p) != *neg)
+        };
+        let got = [
+            kept(json!("src/*.rs"), "real/a.rs"),
+            kept(json!("./src/**/*.rs"), "real/ui/a.rs"),
+            kept(json!(at("p/src/*.rs")), "real/a.rs"),
+            kept(json!(["*.rs", "src/ui/*"]), "real/ui/a.rs"),
+            // Not these.
+            kept(json!("src/*.rs"), "real/ui/a.rs"),
+            kept(json!("src/*.rs"), "p/a.rs"),
+            kept(json!("!src/*.rs"), "real/a.rs"),
+        ];
+        let _ = std::fs::remove_dir_all(&d);
+        // (`*.rs` is about the cwd: what is behind the link is not below it.)
+        assert_eq!(got, [true, true, true, false, false, false, false]);
     }
 
     /// A deleted path still matches `git:modified`. A missing modified path does not.
