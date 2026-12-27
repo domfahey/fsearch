@@ -447,17 +447,23 @@ impl Git {
         Some(s)
     }
 
-    /// Whether git can be run in the repo: not if its own config names a
-    /// filter (`git status` runs clean filters on changed files), which
-    /// would then run with the daemon's Full Disk Access. Such a repo gets
-    /// no status.
+    /// Whether git can be run in the repo: not if its own config (the
+    /// repo's, the worktree's, or a file either includes) names a filter
+    /// (`git status` runs clean filters on changed files), which would then
+    /// run with the daemon's Full Disk Access; nor if that can't be told.
+    /// Such a repo gets no status.
     fn trusted(&self, root: &[u8]) -> bool {
-        let filters = self.run(root, &["config", "--local", "--includes", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"], &[]);
-        if filters.as_ref().is_some_and(|f| !f.is_empty()) {
-            eprintln!("{} git: {} configures its own filters; not reading its status", fsearch::query::now_secs(), String::from_utf8_lossy(root));
-            return false;
-        }
-        true
+        let args = ["config", "--show-scope", "--includes", "-z", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"];
+        let why = match self.run_code(root, &args, &[]) {
+            // Each a scope, then the key and value; yours are fine.
+            Some((out, Some(0))) if out.split(|&b| b == 0).step_by(2).all(|s| matches!(s, b"system" | b"global" | b"command" | b"")) => return true,
+            Some((_, Some(0))) => "configures its own filters",
+            // No such key.
+            Some((_, Some(1))) => return true,
+            _ => "has a config git can't check",
+        };
+        eprintln!("{} git: {} {why}; not reading its status", fsearch::query::now_secs(), String::from_utf8_lossy(root));
+        false
     }
 
     /// The commit HEAD is at (empty before the first).
@@ -469,6 +475,10 @@ impl Git {
         if old.untrusted {
             // Until its config changes (`.git` did).
             return if head { self.read_all(r) } else { None };
+        }
+        // Every time: a file its config includes changes with no event here.
+        if !self.trusted(&r.root) {
+            return Some(Snap { untrusted: true, ..Snap::default() });
         }
         let mut s = old.clone();
         // A changed .gitignore re-decides everything below it.
@@ -510,9 +520,6 @@ impl Git {
         // again, `git add` after more edits, stays staged but its worktree
         // is no longer modified); your commits again if HEAD moved.
         if head {
-            if !self.trusted(&r.root) {
-                return Some(Snap { untrusted: true, ..Snap::default() });
-            }
             let cached = self.run(&r.root, &["diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv"], &[])?;
             let now: HashSet<&[u8]> = cached.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
             let was: HashSet<&[u8]> = s.files.iter().filter(|(_, b)| **b & STAGED != 0).map(|(p, _)| &p[..]).collect();
@@ -565,10 +572,15 @@ impl Git {
     }
 
     /// Run git in `root` (never taking its locks, nor running a program the
-    /// repo's config names: no fsmonitor hook, no signature checks; below
-    /// normal priority, killed after GIT_TIMEOUT); its output if it
-    /// succeeded.
+    /// repo's config names: no fsmonitor hook, no signature checks, nothing
+    /// fetched from a remote; below normal priority, killed after
+    /// GIT_TIMEOUT); its output if it succeeded.
     fn run(&self, root: &[u8], args: &[&str], specs: &[Vec<u8>]) -> Option<Vec<u8>> {
+        self.run_code(root, args, specs).filter(|(_, code)| *code == Some(0)).map(|(out, _)| out)
+    }
+
+    /// `run`, with git's exit code (None: a signal ended it).
+    fn run_code(&self, root: &[u8], args: &[&str], specs: &[Vec<u8>]) -> Option<(Vec<u8>, Option<i32>)> {
         let mut c = std::process::Command::new(self.bin.as_ref()?);
         c.arg("-C").arg(OsStr::from_bytes(root));
         let safe = ["-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
@@ -577,6 +589,9 @@ impl Git {
             c.arg("--").args(specs.iter().map(|s| OsStr::from_bytes(s)));
         }
         c.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0");
+        // A partial clone fetches the objects it lacks: not here. Older gits
+        // don't know the first, but no transport is allowed by the second.
+        c.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "none");
         c.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).stdout(std::process::Stdio::piped());
         unsafe {
             c.pre_exec(|| {
@@ -602,8 +617,8 @@ impl Git {
         if out.is_none() {
             let _ = child.kill();
         }
-        let ok = child.wait().is_ok_and(|s| s.success());
-        out.filter(|_| ok)
+        let code = child.wait().ok()?.code();
+        Some((out?, code))
     }
 }
 
@@ -804,5 +819,108 @@ mod tests {
         assert!(!s.dirs.contains_key(&b"newlib"[..]), "ancestor of a restaged path");
         assert_eq!(s.dirs.get(&b"other"[..]), Some(&UNTRACKED));
         assert_eq!(s.files.get(&b"newlib/b"[..]), Some(&UNTRACKED));
+    }
+
+    /// A repo in the temp folder with a changed file, and a runner of git in
+    /// it that takes nothing from the user's own config.
+    fn test_repo(name: &str) -> Option<(std::path::PathBuf, impl Fn(&[&str]) -> Vec<u8>)> {
+        let bin = git_bin()?;
+        let d = std::env::temp_dir().join(format!("fsearch-git-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let at = d.clone();
+        let git = move |args: &[&str]| {
+            let mut c = std::process::Command::new(&bin);
+            c.arg("-C").arg(&at).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args);
+            let o = c.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null").output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            o.stdout
+        };
+        git(&["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "one"]);
+        std::fs::write(d.join("a.txt"), "changed\n").unwrap();
+        Some((d, git))
+    }
+
+    /// A shell command that leaves `mark` behind, then passes its input on.
+    fn leaves(mark: &std::path::Path) -> String {
+        format!("touch '{}'; cat", mark.display())
+    }
+
+    /// The root folder changed, not all below it.
+    fn root_changed() -> HashMap<Vec<u8>, bool> {
+        HashMap::from([(Vec::new(), false)])
+    }
+
+    /// An ordinary repo is read, whole and folder by folder.
+    #[test]
+    fn plain_repo_is_read() {
+        let Some((d, _git)) = test_repo("plain") else { return };
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let s = g.read_all(&r).unwrap();
+        let again = g.update(&r, &s, root_changed(), false).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(!s.untrusted && s.status(b"a.txt") == MODIFIED);
+        assert!(!again.untrusted && again.status(b"a.txt") == MODIFIED);
+    }
+
+    /// A filter named only in the worktree's own config, or a file that
+    /// includes, runs in `git status` like one in `.git/config`.
+    #[test]
+    fn worktree_filters_are_untrusted() {
+        let Some((d, git)) = test_repo("worktree") else { return };
+        let (mark, inc) = (d.join(".git/ran"), d.join(".git/inc"));
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let before = g.read_all(&r).unwrap();
+        std::fs::write(d.join(".gitattributes"), "* filter=x\n").unwrap();
+        git(&["config", "-f", inc.to_str().unwrap(), "filter.x.clean", &leaves(&mark)]);
+        git(&["config", "extensions.worktreeConfig", "true"]);
+        git(&["config", "--worktree", "include.path", inc.to_str().unwrap()]);
+        let s = g.read_all(&r).unwrap();
+        // One folder's change checks too: an included file can change with
+        // no event in `.git`.
+        let after = g.update(&r, &before, root_changed(), false).unwrap();
+        let ran = mark.exists();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(!ran, "the repo's filter ran");
+        assert!(s.untrusted && after.untrusted);
+    }
+
+    /// A config that can't be checked hasn't passed.
+    #[test]
+    fn unreadable_config_is_untrusted() {
+        let Some((d, _git)) = test_repo("badconfig") else { return };
+        std::fs::write(d.join(".git/config"), "[core\n").unwrap();
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let s = g.read_all(&r);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(s.is_some_and(|s| s.untrusted));
+    }
+
+    /// An object missing from a partial clone isn't fetched: that would run
+    /// the program the repo names for its remote.
+    #[test]
+    fn missing_objects_are_not_fetched() {
+        let Some((d, git)) = test_repo("promisor") else { return };
+        let mark = d.join(".git/ran");
+        let tree = String::from_utf8(git(&["rev-parse", "HEAD^{tree}"])).unwrap();
+        std::fs::remove_file(d.join(".git/objects").join(&tree[..2]).join(tree[2..].trim())).unwrap();
+        git(&["config", "core.repositoryFormatVersion", "1"]);
+        git(&["config", "extensions.partialClone", "origin"]);
+        git(&["config", "remote.origin.promisor", "true"]);
+        git(&["config", "remote.origin.url", d.to_str().unwrap()]);
+        git(&["config", "remote.origin.uploadpack", &format!("touch '{}'; false", mark.display())]);
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let _ = g.read_all(&r);
+        let ran = mark.exists();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(!ran, "the repo's uploadpack ran");
     }
 }
