@@ -1147,13 +1147,12 @@ pub fn split_words(s: &str) -> Vec<String> {
 }
 
 /// The whole numbers a range takes; `p` reads a bound, which may lie between
-/// two (1.5kb is whole, 1.5b isn't).
-fn range(v: &str, p: fn(&str) -> Option<f64>) -> Result<(u64, u64), String> {
+/// two (1.5kb is whole, 1.5b isn't): the one at or below it, and whether it
+/// is that one.
+fn range(v: &str, p: fn(&str) -> Option<(u64, bool)>) -> Result<(u64, u64), String> {
     let bad = || format!("bad range {v}");
-    // The first at or above a bound (16.1 * 1000 is a hair above 16100).
-    let up = |x: f64| if x - x.floor() < x * 1e-12 { x as u64 } else { x.ceil() as u64 };
-    let below = |s: &str| p(s).map(|x| up(x).checked_sub(1));
-    let p = |s: &str| p(s).map(|x| x as u64);
+    let below = |s: &str| p(s).map(|(x, whole)| if whole { x.checked_sub(1) } else { Some(x) });
+    let p = |s: &str| p(s).map(|(x, _)| x);
     if let Some(r) = v.strip_prefix(">=") {
         return Ok((p(r).ok_or_else(bad)?, u64::MAX));
     }
@@ -1174,37 +1173,57 @@ fn range(v: &str, p: fn(&str) -> Option<f64>) -> Result<(u64, u64), String> {
     Ok((x, x))
 }
 
-fn split_unit(s: &str) -> (f64, String) {
+fn split_unit(s: &str) -> (&str, String) {
     let i = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
-    (s[..i].parse().unwrap_or(f64::NAN), s[i..].to_ascii_lowercase())
+    (&s[..i], s[i..].to_ascii_lowercase())
 }
 
-fn parse_size(s: &str) -> Option<f64> {
-    let (n, u) = split_unit(s);
-    let m = match u.as_str() {
-        "" | "b" => 1.0,
-        "k" | "kb" => 1e3,
-        "m" | "mb" => 1e6,
-        "g" | "gb" => 1e9,
-        "t" | "tb" => 1e12,
-        _ => return None,
-    };
-    (!n.is_nan()).then_some(n * m)
+/// The decimal `n` (digits, maybe a point) times `m`: the whole number at or
+/// below it (u64::MAX past that), and whether it is that number. In decimal,
+/// as typed: a float's 1.001 * 1000 is a hair below 1001.
+fn times(n: &str, m: u64) -> Option<(u64, bool)> {
+    let (int, frac) = n.split_once('.').unwrap_or((n, ""));
+    if int.len() + frac.len() == 0 || frac.contains('.') {
+        return None;
+    }
+    // The fraction, multiplied as by hand, last digit first: what is carried
+    // past the point (always less than `m`), and whether only zeros stay
+    // behind it. Exact however many digits there are.
+    let (carry, whole) = frac.bytes().rev().fold((0, true), |(carry, whole), b| {
+        let t = (b - b'0') as u64 * m + carry;
+        (t / 10, whole && t % 10 == 0)
+    });
+    let int = int.bytes().fold(0u128, |x, b| x.saturating_mul(10).saturating_add((b - b'0') as u128));
+    let x = int.saturating_mul(m as u128).saturating_add(carry as u128);
+    Some(u64::try_from(x).map_or((u64::MAX, false), |x| (x, whole)))
 }
 
-fn parse_age(s: &str) -> Option<f64> {
+fn parse_size(s: &str) -> Option<(u64, bool)> {
     let (n, u) = split_unit(s);
     let m = match u.as_str() {
-        "s" => 1.0,
-        "m" | "min" => 60.0,
-        "h" => 3600.0,
-        "" | "d" => 86400.0,
-        "w" => 604800.0,
-        "mo" => 2592000.0,
-        "y" => 31536000.0,
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "m" | "mb" => 1_000_000,
+        "g" | "gb" => 1_000_000_000,
+        "t" | "tb" => 1_000_000_000_000,
         _ => return None,
     };
-    (!n.is_nan()).then_some(n * m)
+    times(n, m)
+}
+
+fn parse_age(s: &str) -> Option<(u64, bool)> {
+    let (n, u) = split_unit(s);
+    let m = match u.as_str() {
+        "s" => 1,
+        "m" | "min" => 60,
+        "h" => 3600,
+        "" | "d" => 86400,
+        "w" => 604800,
+        "mo" => 2592000,
+        "y" => 31536000,
+        _ => return None,
+    };
+    times(n, m)
 }
 
 pub fn now_secs() -> u32 {
@@ -4189,6 +4208,35 @@ mod tests {
         assert_eq!((size("size:<1.5kb"), size("size:<0.0015kb"), size("size:<16.1kb")), ((0, 1499), (0, 1), (0, 16099)));
         assert_eq!((range("<1.5s", parse_age), range(">1.5s", parse_age)), (Ok((0, 1)), Ok((2, u64::MAX))));
         assert_eq!((size("size:<=1.5"), size("size:0.5..1.5")), ((0, 1), (0, 1)));
+    }
+
+    /// Bounds are the decimals typed, however long: as floats, some whole
+    /// ones are a hair off, and a digit far down can tip one past a whole.
+    #[test]
+    fn decimal_bounds_are_exact() {
+        let size = |s: &str| range(s, parse_size).unwrap();
+        for (s, n) in [("1.001kb", 1001), ("16.1kb", 16100), ("4.35kb", 4350), ("1.000001mb", 1_000_001), ("1.000000000001tb", 1_000_000_000_001)] {
+            let of = |op: &str| size(&format!("{op}{s}"));
+            assert_eq!((of(">"), of("<")), ((n + 1, u64::MAX), (0, n - 1)), "{s}");
+            assert_eq!((of(">="), of("<="), of("")), ((n, u64::MAX), (0, n), (n, n)), "{s}");
+        }
+        assert_eq!(Query::parse("size:>1.001kb", "/h").unwrap().size, (1002, u64::MAX));
+        let age = |s: &str| range(s, parse_age).unwrap();
+        assert_eq!((age(">2.05m"), age("<2.05m"), age("2.05m")), ((124, u64::MAX), (0, 122), (123, 123)));
+        // A sixtieth of a minute, rounded up and down: over a second, under it.
+        assert_eq!((age(">0.016666666666666666667m"), age("<0.016666666666666666667m")), ((2, u64::MAX), (0, 1)));
+        assert_eq!((age(">0.016666666666666666666m"), age("<0.016666666666666666666m")), ((1, u64::MAX), (0, 0)));
+        let sixes = "6".repeat(500);
+        assert_eq!((age(&format!(">0.01{sixes}7m")), age(&format!(">0.01{sixes}m"))), ((2, u64::MAX), (1, u64::MAX)));
+        let zeros = "0".repeat(500);
+        assert_eq!((size(&format!("<1.{zeros}")), size(&format!("<1.{zeros}1"))), ((0, 0), (0, 1)));
+        // Past what is counted: nothing is over it, everything under it.
+        assert_eq!((size(">99999999999tb"), size("<99999999999tb")), ((1, 0), (0, u64::MAX)));
+        assert_eq!((size(">18446744073709551614"), size("<18446744073709551615")), ((u64::MAX, u64::MAX), (0, u64::MAX - 1)));
+        assert_eq!((size("<.5kb"), size(">1.kb")), ((0, 499), (1001, u64::MAX)));
+        for s in ["", ".", "kb", "1.2.3", "-1", "1x"] {
+            assert!(range(s, parse_size).is_err() && range(&format!(">{s}"), parse_size).is_err(), "{s:?}");
+        }
     }
 
     /// Eight words, the most kept, are all of a u8's bits: a name matching
