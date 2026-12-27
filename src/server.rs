@@ -895,14 +895,16 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         paths.retain(|f| listed_text(f) && x.keep(&cx.git, f.path.as_os_str().as_bytes()));
         paths.sort_by_key(|f| std::cmp::Reverse(f.mtime));
         let paths: Vec<Vec<u8>> = paths.into_iter().map(|f| f.path.as_os_str().as_bytes().to_vec()).collect();
-        let mut r = fsearch::content::verify(&g, &paths, x.offset.saturating_add(q.limit).saturating_add(1));
-        let next = page_next(x.cut(&mut r.files, q.limit), !r.complete, x.offset, r.files.len());
+        let left = files_first(&mut g);
+        let r = fsearch::content::verify(&g, &paths, x.offset.saturating_add(q.limit).saturating_add(1));
+        let (r, next) = read_page(&mut g, &x, q.limit, r, left());
         (r, "scan", next)
     } else {
         x.ready(cx, &q)?;
         let limit = q.limit;
         let mut last = None;
-        let (mut files, cut) = fetch_kept(
+        let left = files_first(&mut g);
+        let (files, _) = fetch_kept(
             &x,
             x.offset.saturating_add(limit),
             MAX_GREP,
@@ -915,9 +917,9 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
                 Ok((files, cut))
             },
         )?;
-        let next = page_next(x.cut(&mut files, limit), cut, x.offset, files.len());
         let (mut r, indexed) = last.expect("page searched");
         r.files = files;
+        let (r, next) = read_page(&mut g, &x, limit, r, left());
         (r, source(indexed), next)
     };
     let files: Vec<Value> = r
@@ -958,6 +960,46 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         out["next"] = n.into();
     }
     Ok(out)
+}
+
+/// Have `g` only find which files match, in three quarters of its time: the
+/// rest is for `read_page`. Tells how much of the whole is left (None: no
+/// limit), from now on.
+fn files_first(g: &mut fsearch::Grep) -> impl Fn() -> Option<Duration> + use<> {
+    let (began, budget) = (Instant::now(), g.budget);
+    (g.files_only, g.budget) = (true, budget.map(|b| b * 3 / 4));
+    move || budget.map(|b| b.saturating_sub(began.elapsed()))
+}
+
+/// The page at the offset of `r`, every file so far that matches and passes
+/// the filters (found by `files_only`), now read for its lines; and where
+/// the next page starts. Only the page's own lines count toward `max_bytes`,
+/// so a page that fills it still leaves the rest to the pages after. Reading
+/// stops after `left`, what remains of the request's time (None: no limit),
+/// but not before the first file: an empty page would end the paging.
+fn read_page(
+    g: &mut fsearch::Grep,
+    x: &Extras,
+    limit: usize,
+    mut r: fsearch::GrepResult,
+    left: Option<Duration>,
+) -> (fsearch::GrepResult, Option<usize>) {
+    let next = x.cut(&mut r.files, limit);
+    let paths: Vec<Vec<u8>> = std::mem::take(&mut r.files).into_iter().map(|f| f.path).collect();
+    (g.files_only, g.budget) = (false, left);
+    let mut page = fsearch::content::verify(g, &paths, paths.len());
+    if page.next == Some(0) {
+        // Out of time before any was read.
+        g.budget = None;
+        page = fsearch::content::verify(g, &paths[..1], 1);
+        page.next = (paths.len() > 1).then_some(1);
+        page.complete &= paths.len() == 1;
+    }
+    // Stopped within the page, after it, or as the search ran out of time.
+    let next = page.next.map(|n| x.offset + n).or(next);
+    let next = page_next(next, !r.complete, x.offset, page.files.len());
+    (r.files, r.complete) = (page.files, r.complete && page.complete);
+    (r, next)
 }
 
 /// Is a file git lists one to grep: no larger than those read in repos (JSON
@@ -1196,6 +1238,128 @@ mod tests {
         assert_eq!(at(json!({"cursor": 10, "q": "git:modified"})), (0, 10));
         assert_eq!(at(json!({"cursor": u64::MAX, "git": true})), (0, MAX_FETCH));
         assert_eq!(at(json!({"cursor": 10, "offset": 20})), (0, 20), "the offset counts files too");
+    }
+
+    /// Run `f` on a folder holding `texts` (name and text, newest first), with
+    /// an engine that follows (it never lists the disk).
+    fn with_files(name: &str, texts: &[(String, String)], f: impl FnOnce(&Ctx, &str)) {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (files, data) = (d.join("files"), d.join("data"));
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        for (age, (name, text)) in texts.iter().enumerate() {
+            let f = std::fs::File::create(files.join(name)).unwrap();
+            (&f).write_all(text.as_bytes()).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(100 * age as u64)).unwrap();
+        }
+        let lock = std::fs::File::create(data.join("daemon.lock")).unwrap();
+        assert!(try_lock(&lock));
+        let home = "/nonexistent-fsearch-home";
+        let engine = Engine::start(Options { dir: data.clone(), home: home.into(), skip: Some(Vec::new()) }).unwrap();
+        let cx = Ctx { engine, git: Git::new(home), frecency: Frecency::load(data.join("frecency")) };
+        f(&cx, files.to_str().unwrap());
+        // (Held for good: the engine would take the index over.)
+        std::mem::forget(lock);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A filtered grep's pages go on past MAX_BYTES: neither the files of the
+    /// pages before nor those its filters leave out count toward it.
+    #[test]
+    fn filtered_grep_pages_past_the_byte_budget() {
+        // Some 5 MB each with what is around its matches: three to a page.
+        let text = format!("{}needle\n{}", format!("{}\n", "x".repeat(400)).repeat(1000), format!("needle {}\n", "y".repeat(400)).repeat(5));
+        let names = ["a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4"];
+        with_files("pages", &names.map(|n| (format!("{n}.txt"), text.clone())), |cx, dir| {
+            let pages = |extra: Value| {
+                let (mut got, mut cursor) = (Vec::new(), None);
+                for _ in 0..20 {
+                    let mut v = json!({"op": "grep", "pattern": "needle", "in": dir, "limit": 7, "context": 1000, "per_file": 100, "budget_ms": 0});
+                    v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                    if let Some(c) = cursor {
+                        v["cursor"] = c;
+                    }
+                    let r = grep(&v, cx).unwrap();
+                    let bytes = r["files"].to_string().len();
+                    assert!(bytes < MAX_BYTES + (1 << 20), "{bytes} bytes in a page");
+                    got.extend(r["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()[dir.len() + 1..][..2].to_string()));
+                    match r.get("next") {
+                        Some(n) => cursor = Some(n.clone()),
+                        None => break,
+                    }
+                }
+                got
+            };
+            assert_eq!(pages(json!({"ignored": false})), names);
+            assert_eq!(pages(json!({"glob": ["*.txt", "!a*"]})), names[5..]);
+        });
+    }
+
+    /// With no time left for its lines, a filtered grep's page still has a
+    /// file, whole, and says where to go on.
+    #[test]
+    fn filtered_grep_page_out_of_time_has_a_next() {
+        let texts = ["a", "b", "c", "d"].map(|n| (n.to_string(), "needle 1\nneedle 2\n".to_string()));
+        with_files("late", &texts, |_, dir| {
+            let v = json!({"op": "grep", "pattern": "needle", "in": dir, "ignored": false, "offset": 1});
+            let (mut q, sels) = parse_request(&v, "/h").unwrap();
+            let x = Extras::parse(&v, &mut q, sels, false, true, "/h").unwrap();
+            let paths: Vec<String> = texts.iter().map(|(n, _)| format!("{dir}/{n}")).collect();
+            let page = |of: usize, left: Option<Duration>| {
+                let mut g = fsearch::Grep::with_case("needle", GrepMode::Literal, fsearch::Case::Smart).unwrap();
+                g.budget = None;
+                let _ = files_first(&mut g);
+                let r = fsearch::content::verify(&g, &paths[..of], of);
+                assert!(r.files.len() == of && r.files.iter().all(|f| f.lines.len() == 1));
+                let (r, next) = read_page(&mut g, &x, 2, r, left);
+                assert!(r.files.iter().all(|f| f.lines.len() == 2));
+                (r.files.iter().map(|f| f.path.last().copied().unwrap() as char).collect::<String>(), next, r.complete)
+            };
+            assert_eq!(page(4, None), ("bc".into(), Some(3), true));
+            assert_eq!(page(4, Some(Duration::ZERO)), ("b".into(), Some(2), false));
+            assert_eq!(page(2, Some(Duration::ZERO)), ("b".into(), None, true), "it was the last");
+            assert_eq!(page(1, Some(Duration::ZERO)), ("".into(), None, true), "past the last");
+        });
+    }
+
+    /// Reading a filtered grep's page for its lines stops at the request's
+    /// `budget_ms` too, and the next page goes on from there.
+    #[test]
+    fn filtered_grep_page_keeps_to_the_time_budget() {
+        // The first match is found at once; looking for more is slow (it
+        // takes too many states for a DFA).
+        let mut x = 1u32;
+        let mut letter = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            if x & 1 == 0 { 'a' } else { 'b' }
+        };
+        let slow: String = (0..1000).map(|_| (0..99).map(|_| letter()).chain(['\n']).collect::<String>()).collect();
+        let texts: Vec<_> = (0..60).map(|i| (format!("f{i:02}.txt"), format!("needle\n{slow}"))).collect();
+        with_files("budget", &texts, |cx, dir| {
+            let ask = |budget: Duration, cursor: usize| {
+                let v = json!({
+                    "op": "grep", "pattern": "needle|a[ab]{60}c", "mode": "regex", "in": dir, "ignored": false,
+                    "limit": 60, "budget_ms": budget.as_millis() as u64, "cursor": cursor,
+                });
+                let t = Instant::now();
+                (grep(&v, cx).unwrap(), t.elapsed())
+            };
+            // (The first lists the folder too.)
+            ask(Duration::from_millis(1), 0);
+            let (all, whole) = ask(Duration::ZERO, 0);
+            let all = all["files"].as_array().unwrap();
+            assert_eq!(all.len(), 60);
+            let budget = whole / 4;
+            let (r, took) = ask(budget, 0);
+            let n = r["files"].as_array().unwrap().len();
+            assert!((1..60).contains(&n) && took < whole * 2 / 3, "{n} files in {took:?}, given {budget:?}; all in {whole:?}");
+            assert_eq!((&r["complete"], &r["next"]), (&json!(false), &json!(n)));
+            let (rest, _) = ask(Duration::ZERO, n);
+            assert_eq!(rest["files"].as_array().unwrap()[..], all[n..]);
+        });
     }
 
     /// Routing, `git:` words and the query parser split a query alike: at
