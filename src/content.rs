@@ -18,7 +18,7 @@
 //! knows about with the docs we hold, reindex what changed, tombstone what
 //! went away. The first build is just a sync of $HOME.
 
-use crate::index::{HDR, as_bytes, fields, header, layout, sec};
+use crate::index::{HDR, as_bytes, checked_layout, fields, header, sec};
 use crate::live::{Live, join};
 use crate::query::{GrepMode, Query, fold};
 use crate::walk::{KIND_DIR, KIND_FILE};
@@ -173,10 +173,14 @@ enum S {
 }
 const NS: usize = 20;
 
+/// Section lengths; None if they overflow (a corrupt header).
 #[rustfmt::skip]
-fn lens(ndocs: usize, ntri: usize, plen: usize, paths_len: usize, nwords: usize, nown: usize, dict_len: usize) -> [usize; NS] {
-    let (d, c) = (ndocs * 4, nown * 4);
-    [ntri.div_ceil(DICT) * 12, dict_len, plen, ndocs.div_ceil(PATHS) * 4, paths_len, d, d, d, ndocs, d, d, d, d, d, c, c, c * 2, c, c + 4, nwords * 8]
+fn lens(ndocs: usize, ntri: usize, plen: usize, paths_len: usize, nwords: usize, nown: usize, dict_len: usize) -> Option<[usize; NS]> {
+    let (d, c) = (ndocs.checked_mul(4)?, nown.checked_mul(4)?);
+    Some([
+        ntri.div_ceil(DICT).checked_mul(12)?, dict_len, plen, ndocs.div_ceil(PATHS) * 4, paths_len, d, d, d, ndocs, d, d, d, d, d,
+        c, c, c.checked_mul(2)?, c, c.checked_add(4)?, nwords.checked_mul(8)?,
+    ])
 }
 
 impl Segment {
@@ -409,7 +413,7 @@ impl Segment {
         let f = std::fs::File::open(seg_path(dir, id)).ok()?;
         let map = std::sync::Arc::new(unsafe { Mmap::map(&f) }.ok()?);
         let [ndocs, ntri, plen, paths_len, nwords, nown, dict_len] = fields(&map, MAGIC)?.map(|v| v as usize);
-        let (off, total) = layout(&lens(ndocs, ntri, plen, paths_len, nwords, nown, dict_len));
+        let (off, total) = checked_layout(&lens(ndocs, ntri, plen, paths_len, nwords, nown, dict_len)?)?;
         if map.len() < total {
             return None;
         }
@@ -429,6 +433,9 @@ impl Segment {
             map, id, ndocs, ngroups: ndocs.div_ceil(PATHS), ntri, nblk: ntri.div_ceil(DICT), dict_len, plen, paths_len, nwords, nown, nown1: nown + 1,
             off, dead, live_docs, refs: Counts::new(nown), runs: Vec::new(), ends: Default::default(),
         };
+        if !s.valid() {
+            return None;
+        }
         let mut runs: Vec<(u32, u32, u32)> = Vec::new();
         for (c, &g) in s.own_gid().iter().enumerate() {
             match runs.last_mut() {
@@ -443,6 +450,63 @@ impl Segment {
             _ => Default::default(),
         };
         Some(s)
+    }
+
+    /// Whether every id and offset in the sections is in range, and the
+    /// paths and the posting lists' dictionary decode within theirs, which
+    /// the readers trust. (What a list holds is not decoded here.)
+    fn valid(&self) -> bool {
+        let below = |ids: &[u32], n: usize| ids.par_iter().with_min_len(1 << 14).all(|&i| (i as usize) < n);
+        let ids_ok = [self.by_path(), self.by_rank(), self.by_gid()].into_iter().all(|ids| below(ids, self.ndocs))
+            && below(self.by_hash(), self.nown)
+            && self.own_doc().iter().all(|&d| d == NONE || (d as usize) < self.ndocs)
+            && self.own_gid().iter().all(|&g| g != NONE);
+        let bloom = self.bloom_off();
+        let bloom_ok = bloom.is_sorted() && bloom[self.nown] as usize <= self.nwords;
+        ids_ok && bloom_ok && self.paths_ok() && self.dict_ok()
+    }
+
+    /// Each group's paths lie one after another up to the next group's.
+    fn paths_ok(&self) -> bool {
+        let (off, paths) = (self.path_off(), self.paths());
+        (0..self.ngroups).into_par_iter().with_min_len(1 << 8).all(|g| {
+            let end = off.get(g + 1).map_or(paths.len(), |&o| o as usize);
+            let Some(mut b) = paths.get(off[g] as usize..end).filter(|_| g > 0 || off[0] == 0) else { return false };
+            let mut had = 0;
+            for i in 0..(self.ndocs - g * PATHS).min(PATHS) {
+                let Some((shared, k)) = checked_varint(b) else { return false };
+                let Some((len, m)) = checked_varint(&b[k..]) else { return false };
+                let (shared, len) = (shared as usize, len as usize);
+                let Some(rest) = b.get(k + m + len..) else { return false };
+                if shared > if i == 0 { 0 } else { had } {
+                    return false;
+                }
+                (b, had) = (rest, shared + len);
+            }
+            b.is_empty()
+        })
+    }
+
+    /// Each block's entries lie in `dict`, their keys ascend and their lists
+    /// lie in `post`, each with room for the count it starts with.
+    fn dict_ok(&self) -> bool {
+        let (idx, dict, post) = (self.dict_idx(), self.dict(), self.post());
+        (0..self.nblk).into_par_iter().with_min_len(1 << 8).all(|b| {
+            let [mut key, at, p] = idx[b];
+            let (mut at, mut p) = (at as usize, p as usize);
+            for _ in b * DICT..((b + 1) * DICT).min(self.ntri) {
+                let Some((d, n)) = dict.get(at..).and_then(checked_varint) else { return false };
+                let Some((f, m)) = checked_varint(&dict[at + n..]) else { return false };
+                let Some(k) = key.checked_add(d) else { return false };
+                let Some(list) = post.get(p..).and_then(|l| l.get(..(f >> 2) as usize)) else { return false };
+                let ok = if f & 1 != 0 { list.len() == self.nown.div_ceil(8) } else { Ic::fits(list, f & 2 != 0, self.nown) };
+                if !ok {
+                    return false;
+                }
+                (key, at, p) = (k, at + n + m, p + list.len());
+            }
+            true
+        })
     }
 
     fn save_dead(&self, dir: &Path) {
@@ -471,6 +535,11 @@ fn varint(b: &[u8]) -> (u32, usize) {
         }
     }
     (v, b.len().min(5))
+}
+
+/// `varint`, if one ends within `b` (and in five bytes).
+fn checked_varint(b: &[u8]) -> Option<(u32, usize)> {
+    b.iter().take(5).any(|x| x & 0x80 == 0).then(|| varint(b))
 }
 
 fn put_varint(out: &mut Vec<u8>, mut v: u32) {
@@ -1295,7 +1364,7 @@ fn write_segment(dir: &Path, id: u64, docs: &[DocMeta<'_>], own: &[ContentMeta<'
         bloom_off.push(blooms.len() as u32);
     }
 
-    let (off, _) = layout(&lens(ndocs, ntri, post.len(), paths.len(), blooms.len(), nown, dict.len()));
+    let (off, _) = checked_layout(&lens(ndocs, ntri, post.len(), paths.len(), blooms.len(), nown, dict.len())?)?;
     let fields = [ndocs, ntri, post.len(), paths.len(), blooms.len(), nown, dict.len()].map(|v| v as u64);
     let hdr = header(MAGIC, &fields);
     let sections: [&[u8]; NS] = [
@@ -4181,6 +4250,22 @@ impl<'a> Ic<'a> {
         Ic { len, n, skips: &[], bits: bytes, start: 2 * z as usize + 1 }
     }
 
+    /// Whether `bytes` starts with a count `new` can read, of 1 to `n`
+    /// contents, and holds the skip entries that many need.
+    fn fits(bytes: &[u8], skips: bool, n: usize) -> bool {
+        let len = if skips {
+            let Some(c) = bytes.first_chunk::<4>() else { return false };
+            u32::from_le_bytes(*c) as usize
+        } else {
+            let z = get_bits(bytes, 0, 32).trailing_zeros();
+            if z >= 31 {
+                return false;
+            }
+            (1 << z | get_bits(bytes, z as usize + 1, z)) as usize
+        };
+        (1..=n).contains(&len) && if skips { 4 + 8 * (len.div_ceil(BLOCK) - 1) <= bytes.len() } else { len <= BLOCK }
+    }
+
     fn blocks(&self) -> usize {
         self.len.div_ceil(BLOCK)
     }
@@ -4946,6 +5031,61 @@ mod tests {
         assert!(paths.iter().any(|p| p.ends_with(b"good.txt")));
         assert!(paths.iter().any(|p| p.ends_with(b"bin.dat")), "a read that is not text was dropped");
         assert!(paths.iter().all(|p| !p.ends_with(b"bad.txt")), "a failed read was stored");
+    }
+
+    /// A corrupt segment is refused when it is opened: sizes that wrap
+    /// around, ids and offsets out of range, paths and lists cut short.
+    #[test]
+    fn corrupt_segment_is_refused() {
+        let d = std::env::temp_dir().join(format!("fsearch-segment-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let mut docs = Docs::default();
+        for i in 0..40 {
+            let (p, text) = (d.join(format!("f{i:02}.txt")), format!("common words, and number {i}\n"));
+            std::fs::write(&p, &text).unwrap();
+            docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+        }
+        docs.sort();
+        let seg = build_segment(&d, 1, &docs, 0..docs.len()).unwrap();
+        let good = seg.map.to_vec();
+        let load = |edit: &dyn Fn(&mut [u8])| {
+            let mut b = good.clone();
+            edit(&mut b);
+            std::fs::write(seg_path(&d, 2), b).unwrap();
+            std::panic::catch_unwind(|| Segment::load(&d, 2).map(|s| s.all_paths().count()))
+        };
+        // Bytes `at` of section `s` set to `v`.
+        let set = |s: S, at: usize, v: &[u8]| {
+            let at = seg.off[s as usize] + at;
+            load(&|b: &mut [u8]| b[at..at + v.len()].copy_from_slice(v))
+        };
+        let mut bad = Vec::new();
+        for f in 0..7 {
+            // Its section's length wraps to nearly nothing.
+            for v in [u64::MAX - 40, 1 << 62] {
+                bad.push((format!("field {f} {v:x}"), load(&|b: &mut [u8]| b[8 + 8 * f..16 + 8 * f].copy_from_slice(&v.to_le_bytes()))));
+            }
+        }
+        let (over, top) = (40u32.to_le_bytes(), 0xFFFF_FFF0u32.to_le_bytes());
+        for (name, s) in [("by_path", S::ByPath), ("by_rank", S::ByRank), ("by_gid", S::ByGid), ("own_doc", S::OwnDoc), ("by_hash", S::ByHash)] {
+            bad.push((name.into(), set(s, 0, &over)));
+        }
+        bad.push(("path_off".into(), set(S::PathOff, 4, &top)));
+        let short = (seg.paths_len as u64 - 1).to_le_bytes();
+        bad.push(("paths cut short".into(), load(&|b: &mut [u8]| b[8 + 8 * 3..16 + 8 * 3].copy_from_slice(&short))));
+        bad.push(("path length".into(), set(S::Paths, 1, &[0xFF, 0xFF, 0x7F])));
+        bad.push(("dict offset".into(), set(S::DictIdx, 4, &top)));
+        bad.push(("list offset".into(), set(S::DictIdx, 8, &top)));
+        bad.push(("dict".into(), set(S::Dict, 1, &[0xFF, 0xFF, 0x7F])));
+        bad.push(("bloom_off".into(), set(S::BloomOff, 4, &top)));
+        bad.push(("own_gid".into(), set(S::OwnGid, 0, &[0xFF; 4])));
+        let whole = load(&|_| {});
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(whole.unwrap(), Some(40), "a good one");
+        let kept: Vec<_> = bad.iter().filter(|(_, r)| !matches!(r, Ok(None))).map(|(n, r)| (n, r.is_err())).collect();
+        assert!(kept.is_empty(), "not refused (true: panicked): {kept:?}");
     }
 
     /// Bits past the last doc in a `.dead` file (it is only ever written
