@@ -897,16 +897,14 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         paths.retain(|f| listed_text(f) && x.keep(&cx.git, f.path.as_os_str().as_bytes()));
         paths.sort_by_key(|f| std::cmp::Reverse(f.mtime));
         let paths: Vec<Vec<u8>> = paths.into_iter().map(|f| f.path.as_os_str().as_bytes().to_vec()).collect();
-        g.files_only = true;
-        let r = fsearch::content::verify(&g, &paths, x.offset.saturating_add(q.limit).saturating_add(1));
-        let (r, next) = read_page(&mut g, &x, q.limit, r);
+        let mut r = fsearch::content::verify(&g, &paths, x.offset.saturating_add(q.limit).saturating_add(1));
+        let next = page_next(x.cut(&mut r.files, q.limit), !r.complete, x.offset, r.files.len());
         (r, "scan", next)
     } else {
         x.ready(cx, &q)?;
         let limit = q.limit;
         let mut last = None;
-        g.files_only = true;
-        let (files, _) = fetch_kept(
+        let (mut files, cut) = fetch_kept(
             &x,
             x.offset.saturating_add(limit),
             MAX_GREP,
@@ -919,9 +917,9 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
                 Ok((files, cut))
             },
         )?;
+        let next = page_next(x.cut(&mut files, limit), cut, x.offset, files.len());
         let (mut r, indexed) = last.expect("page searched");
         r.files = files;
-        let (r, next) = read_page(&mut g, &x, limit, r);
         (r, source(indexed), next)
     };
     let files: Vec<Value> = r
@@ -962,23 +960,6 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         out["next"] = n.into();
     }
     Ok(out)
-}
-
-/// The page at the offset of `r`, every file so far that matches and passes
-/// the filters (found by `files_only`), now read for its lines; and where
-/// the next page starts. Only the page's own lines count toward `max_bytes`,
-/// so a page that fills it still leaves the rest to the pages after. (Its
-/// files were just read: reading them again needs no time limit.)
-fn read_page(g: &mut fsearch::Grep, x: &Extras, limit: usize, mut r: fsearch::GrepResult) -> (fsearch::GrepResult, Option<usize>) {
-    let next = x.cut(&mut r.files, limit);
-    let paths: Vec<Vec<u8>> = std::mem::take(&mut r.files).into_iter().map(|f| f.path).collect();
-    (g.files_only, g.budget) = (false, None);
-    let page = fsearch::content::verify(g, &paths, paths.len());
-    // Stopped within the page, after it, or as the search ran out of time.
-    let next = page.next.map(|n| x.offset + n).or(next);
-    let next = page_next(next, !r.complete, x.offset, page.files.len());
-    (r.files, r.complete) = (page.files, r.complete && page.complete);
-    (r, next)
 }
 
 /// Is a file git lists one to grep: no larger than those read in repos (JSON
@@ -1217,56 +1198,6 @@ mod tests {
         assert_eq!(at(json!({"cursor": 10, "q": "git:modified"})), (0, 10));
         assert_eq!(at(json!({"cursor": u64::MAX, "git": true})), (0, MAX_FETCH));
         assert_eq!(at(json!({"cursor": 10, "offset": 20})), (0, 20), "the offset counts files too");
-    }
-
-    /// A filtered grep's pages go on past MAX_BYTES: neither the files of the
-    /// pages before nor those its filters leave out count toward it.
-    #[test]
-    fn filtered_grep_pages_past_the_byte_budget() {
-        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-pages-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        let (files, data) = (d.join("files"), d.join("data"));
-        std::fs::create_dir_all(&files).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        // Some 5 MB each with what is around its matches: three to a page.
-        // Newest first: every a, then every b.
-        let text = format!("{}needle\n{}", format!("{}\n", "x".repeat(400)).repeat(1000), format!("needle {}\n", "y".repeat(400)).repeat(5));
-        for (age, name) in ["a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4"].iter().enumerate() {
-            let f = std::fs::File::create(files.join(format!("{name}.txt"))).unwrap();
-            (&f).write_all(text.as_bytes()).unwrap();
-            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(100 * age as u64)).unwrap();
-        }
-        // (An engine that follows: it never lists the disk.)
-        let lock = std::fs::File::create(data.join("daemon.lock")).unwrap();
-        assert!(try_lock(&lock));
-        let home = "/nonexistent-fsearch-home";
-        let engine = Engine::start(Options { dir: data.clone(), home: home.into(), skip: Some(Vec::new()) }).unwrap();
-        let cx = Ctx { engine, git: Git::new(home), frecency: Frecency::load(data.join("frecency")) };
-        let pages = |extra: Value| {
-            let (mut got, mut most, mut cursor) = (Vec::new(), 0, None);
-            for _ in 0..20 {
-                let mut v = json!({"op": "grep", "pattern": "needle", "in": files.to_str().unwrap(), "limit": 7, "context": 1000, "per_file": 100, "budget_ms": 0});
-                v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-                if let Some(c) = cursor {
-                    v["cursor"] = c;
-                }
-                let r = grep(&v, &cx).unwrap();
-                most = most.max(r["files"].to_string().len());
-                got.extend(r["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()[files.as_os_str().len() + 1..][..2].to_string()));
-                match r.get("next") {
-                    Some(n) => cursor = Some(n.clone()),
-                    None => break,
-                }
-            }
-            (got, most)
-        };
-        let all = pages(json!({"ignored": false}));
-        let some = pages(json!({"glob": ["*.txt", "!a*"]}));
-        drop(lock);
-        let _ = std::fs::remove_dir_all(&d);
-        assert_eq!(all.0, ["a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4"]);
-        assert_eq!(some.0, ["b0", "b1", "b2", "b3", "b4"]);
-        assert!(all.1.max(some.1) < MAX_BYTES + (1 << 20), "{} and {} bytes in a page", all.1, some.1);
     }
 
     /// Pages end where an offset can reach: a `next` past MAX_FETCH would be
