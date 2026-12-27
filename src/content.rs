@@ -4831,40 +4831,62 @@ fn regex_plan(h: &Hir) -> TQ {
 /// Files to grep where the content index does not reach (e.g. `in:/etc`),
 /// picked from the name index instead of crawling, newest first. `q` is the
 /// name query restricted to the files worth reading.
-pub fn scan_paths(live: &Live, mut q: Query) -> Vec<Vec<u8>> {
+pub fn scan_paths(live: &Live, q: Query) -> Vec<Vec<u8>> {
+    scan_best(live, q, 200_000)
+}
+
+/// `scan_paths` among the best `limit` files (and as many large ones).
+fn scan_best(live: &Live, mut q: Query, limit: usize) -> Vec<Vec<u8>> {
     q.kind = Some(KIND_FILE);
-    q.limit = 200_000;
+    q.limit = limit;
     q.size = (q.size.0, q.size.1.min(MAX_REPO_FILE));
+    let mut hits = crate::query::Searcher { live }.search(&q);
+    let size_of = |h: &crate::query::Hit| h.over.as_ref().map_or_else(|| live.base.size_of(h.idx as usize), |p| live.over[p].size);
+    if hits.len() >= limit && q.size.1 > MAX_FILE {
+        // Large files, most of them not to be read (below), may have taken
+        // the place of others: the best of those by themselves.
+        hits.retain(|h| size_of(h) > MAX_FILE);
+        q.size.1 = MAX_FILE;
+        hits.extend(crate::query::Searcher { live }.search(&q));
+    }
     let mut repos = HashMap::new();
-    let mut files: Vec<(Vec<u8>, u32)> = (crate::query::Searcher { live }.search(&q).into_iter())
-        .map(|h| match h.over {
-            Some(path) => {
-                let o = &live.over[&path];
-                let (m, size) = (o.mtime, o.size);
-                (path, m, size)
-            }
-            None => {
-                let (i, mut p) = (h.idx as usize, Vec::new());
-                live.base.path(i, &mut p);
-                (p, live.base.mtime(i), live.base.size_of(i))
+    let mut files: Vec<(Vec<u8>, u32)> = (hits.into_iter())
+        .map(|h| {
+            let size = size_of(&h);
+            match h.over {
+                Some(path) => {
+                    let m = live.over[&path].mtime;
+                    (path, m, size)
+                }
+                None => {
+                    let (i, mut p) = (h.idx as usize, Vec::new());
+                    live.base.path(i, &mut p);
+                    (p, live.base.mtime(i), size)
+                }
             }
         })
-        .filter(|(p, _, size)| *size <= MAX_FILE || large_ok(live, p, &mut repos))
+        .filter(|(p, _, size)| *size <= MAX_FILE || large_ok(live, p, *size, &mut repos))
         .map(|(p, m, _)| (p, m))
         .collect();
     files.sort_by_key(|(_, m)| std::cmp::Reverse(*m));
     files.into_iter().map(|(p, _)| p).collect()
 }
 
-/// Is a file over MAX_FILE one the index would hold: in a git repo, and not
-/// JSON or binary by name? `repos`: the folders asked about so far. (A
-/// folder listed alone has no `.git` above it in `live`: the disk does.)
-fn large_ok(live: &Live, path: &[u8], repos: &mut HashMap<Vec<u8>, bool>) -> bool {
-    let cut = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-    let (dir, name) = (&path[..cut], &path[cut + 1..]);
-    if json_ext(name) || binary_ext(name) {
+/// Is a file in a git repo no larger than a grep reads there? Past MAX_FILE,
+/// not one the index leaves out by name: JSON, binary or generated.
+pub fn repo_size_ok(path: &[u8], size: u64) -> bool {
+    let name = &path[path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1)..];
+    size <= MAX_FILE || size <= MAX_REPO_FILE && !json_ext(name) && !binary_ext(name) && !generated(name, size)
+}
+
+/// Is a file over MAX_FILE one the index would hold: in a git repo, and by
+/// its name and size? `repos`: the folders asked about so far. (A folder
+/// listed alone has no `.git` above it in `live`: the disk does.)
+fn large_ok(live: &Live, path: &[u8], size: u64, repos: &mut HashMap<Vec<u8>, bool>) -> bool {
+    if !repo_size_ok(path, size) {
         return false;
     }
+    let dir = &path[..path.iter().rposition(|&b| b == b'/').unwrap_or(0)];
     if let Some(&r) = repos.get(dir) {
         return r;
     }
@@ -4983,7 +5005,15 @@ mod tests {
                 list(1, &[("out.txt", KIND_FILE, big, NONE), ("r", KIND_DIR, 0, 2), ("small.txt", KIND_FILE, small, NONE)]),
                 list(2, &[(".git", KIND_DIR, 0, 3), ("a.txt", KIND_FILE, big, NONE), ("log.jsonl", KIND_FILE, big, NONE), ("sub", KIND_DIR, 0, 4)]),
                 list(3, &[]),
-                list(4, &[("b.txt", KIND_FILE, big, NONE), ("huge.txt", KIND_FILE, MAX_REPO_FILE + 1, NONE)]),
+                list(
+                    4,
+                    &[
+                        ("app.min.js", KIND_FILE, big, NONE),
+                        ("b.txt", KIND_FILE, big, NONE),
+                        ("huge.txt", KIND_FILE, MAX_REPO_FILE + 1, NONE),
+                        ("yarn.lock", KIND_FILE, big, NONE),
+                    ],
+                ),
             ],
             0,
             0,
@@ -4997,6 +5027,12 @@ mod tests {
         let live = Live::new(idx);
         assert_eq!(picked(&live, ""), ["/t/r/a.txt", "/t/r/sub/b.txt", "/t/small.txt"]);
         assert_eq!(picked(&live, "size:<1mb"), ["/t/small.txt"], "the query's own bound holds");
+        assert_eq!(picked(&live, "size:>1.5mb"), ["/t/r/a.txt", "/t/r/sub/b.txt"], "at either end");
+        // Large files that aren't read don't take the place of ones that
+        // are: here the only place there is.
+        let mut first = scan_best(&live, Query::parse("ext:txt in:/t", "/h").unwrap(), 1);
+        first.retain(|p| !p.starts_with(b"/t/r/"));
+        assert_eq!(first, [b"/t/small.txt"]);
     }
 
     /// A file recorded as empty isn't opened for indexing, so whatever it
