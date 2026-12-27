@@ -1130,24 +1130,20 @@ fn normalized(s: &str, form: isize) -> Option<String> {
     }
 }
 
-/// Split on spaces, keeping "double quoted" runs together.
-fn split_words(s: &str) -> Vec<String> {
-    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
-    for c in s.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            ' ' if !quoted => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
+/// A query's words as written, quotes and all: split at (ASCII) whitespace,
+/// "double quoted" runs kept together.
+pub fn raw_words(s: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    s.split(move |c: char| {
+        quoted ^= c == '"';
+        !quoted && c.is_ascii_whitespace()
+    })
+    .filter(|w| !w.is_empty())
+}
+
+/// `raw_words`, unquoted.
+pub fn split_words(s: &str) -> Vec<String> {
+    raw_words(s).map(|w| w.replace('"', "")).filter(|w| !w.is_empty()).collect()
 }
 
 fn range(v: &str, p: fn(&str) -> Option<u64>) -> Result<(u64, u64), String> {

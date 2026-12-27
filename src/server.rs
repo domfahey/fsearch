@@ -599,7 +599,7 @@ fn is_content_query(op: &str, v: &Value) -> bool {
         return true;
     }
     let q = v.get("q").and_then(Value::as_str).unwrap_or("");
-    q.split_whitespace().any(|tok| {
+    fsearch::query::split_words(q).iter().any(|tok| {
         let t = tok.strip_prefix('!').unwrap_or(tok);
         ["grep:", "regex:", "sym:", "content:", "symbol:"].iter().any(|k| t.starts_with(k))
     })
@@ -1002,8 +1002,9 @@ fn take_git(q: &str) -> Result<(std::borrow::Cow<'_, str>, Vec<(git::Sel, bool)>
         return Ok((q.into(), Vec::new()));
     }
     let (mut rest, mut sels) = (Vec::new(), Vec::new());
-    for w in q.split(' ') {
-        let (neg, b) = w.strip_prefix('!').map_or((false, w), |b| (true, b));
+    for w in fsearch::query::raw_words(q) {
+        let word = w.replace('"', "");
+        let (neg, b) = word.strip_prefix('!').map_or((false, &word[..]), |b| (true, b));
         match b.strip_prefix("git:") {
             Some(v) => {
                 let sel =
@@ -1149,6 +1150,23 @@ mod tests {
         assert!(is_content_query("search", &json!({"q": "main content:foo"})));
         assert!(is_content_query("grep", &json!({"q": "main"})));
         assert!(!is_content_query("search", &json!({"q": "main"})));
+    }
+
+    /// Routing, `git:` words and the query parser split a query alike: at
+    /// whitespace outside quotes.
+    #[test]
+    fn quoted_words_stay_whole() {
+        let (rest, sels) = take_git(r#"grep:"TODO git:xyz" main git:m"#).unwrap();
+        assert_eq!((rest.as_ref(), sels), (r#"grep:"TODO git:xyz" main"#, vec![(git::Sel::Modified, false)]));
+        assert_eq!(take_git("a\tgit:m").unwrap().1.len(), 1);
+        assert_eq!(take_git(r#""git:m" !git:i"#).unwrap().1, [(git::Sel::Modified, false), (git::Sel::Ignored, true)]);
+        let grep = |q: &str| is_content_query("search", &json!({"q": q}));
+        assert!(!grep(r#""foo content:bar""#) && !grep(r#"path:"a grep:b""#));
+        assert!(grep(r#""grep:fn main""#) && grep(r#"grep:"a b""#));
+        // What is routed to a grep has its pattern found by the parser.
+        let q = "src\tgrep:\"a\tb\"";
+        assert!(grep(q));
+        assert_eq!(parse_request(&json!({"q": q}), "/h").unwrap().0.grep.as_deref(), Some("a\tb"));
     }
 
     /// `file`, `open`, `near`, and `cwd` join a relative path to the request cwd, else home.
