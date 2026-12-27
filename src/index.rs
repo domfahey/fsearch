@@ -649,8 +649,19 @@ impl Index {
         out
     }
 
-    /// Resolve an absolute path to its entry.
+    /// Resolve an absolute path to its entry, each name in any (ASCII) case
+    /// if none is spelled just so: for paths people type.
     pub fn lookup(&self, path: &[u8]) -> Option<u32> {
+        self.resolve(path, true)
+    }
+
+    /// `lookup` by the exact names only: for paths from the disk, where
+    /// `foo` and `Foo` may be two entries.
+    pub fn lookup_exact(&self, path: &[u8]) -> Option<u32> {
+        self.resolve(path, false)
+    }
+
+    fn resolve(&self, path: &[u8], any_case: bool) -> Option<u32> {
         let mut e = 0u32;
         for comp in path.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
             let r = self.children(self.dir_of(e)?);
@@ -661,6 +672,8 @@ impl Index {
             }
             e = if lo < r.end && *self.name(lo) == *comp {
                 lo as u32
+            } else if !any_case {
+                return None;
             } else {
                 // APFS is case-insensitive by default; callers may not be.
                 r.clone().find(|&c| self.name(c).eq_ignore_ascii_case(comp))? as u32

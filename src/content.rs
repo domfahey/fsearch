@@ -1525,7 +1525,7 @@ fn in_index(live: &Live, path: &[u8]) -> Option<(u8, u64, u32)> {
     if let Some(o) = live.over.get(path) {
         return Some((o.kind, o.size, o.mtime));
     }
-    let i = live.base.lookup(path).filter(|&e| !live.is_dead(e))? as usize;
+    let i = live.base.lookup_exact(path).filter(|&e| !live.is_dead(e))? as usize;
     Some((live.base.kind(i), live.base.size_of(i), live.base.mtime(i)))
 }
 
@@ -1722,7 +1722,7 @@ impl<'a> Scope<'a> {
         // grown a push at a time, a big list's freed buffers stay in the
         // process's footprint (macOS malloc), a new copy each sync.
         let (mut p, mut picked, mut bytes) = (Vec::new(), Vec::new(), 0);
-        if let Some(d) = idx.lookup(dir).filter(|&e| !live.is_dead(e)).and_then(|e| idx.dir_of(e)) {
+        if let Some(d) = idx.lookup_exact(dir).filter(|&e| !live.is_dead(e)).and_then(|e| idx.dir_of(e)) {
             let range = if recursive { idx.dir_start(d as usize) as usize..idx.dir_end(d as usize) as usize } else { idx.children(d) };
             picked.reserve_exact(range.len());
             for i in range {

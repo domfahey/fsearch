@@ -135,7 +135,7 @@ impl Live {
                 let mut up = &path[..cut];
                 let mut prior = 0;
                 while !up.is_empty() {
-                    if let Some(d) = self.base.lookup(up).and_then(|e| self.base.dir_of(e)) {
+                    if let Some(d) = self.base.lookup_exact(up).and_then(|e| self.base.dir_of(e)) {
                         prior = self.base.dir_prior()[d as usize];
                         break;
                     }
@@ -193,7 +193,7 @@ impl Live {
 
     /// Alive base entry for a path, if the base has one.
     fn base_alive(&self, path: &[u8]) -> Option<u32> {
-        self.base.lookup(path).filter(|&e| !self.is_dead(e))
+        self.base.lookup_exact(path).filter(|&e| !self.is_dead(e))
     }
 
     fn remove_path(&mut self, path: &[u8]) {
@@ -668,6 +668,25 @@ mod tests {
         assert_eq!(live.over.keys().filter(|k| k.starts_with(&root)).map(rel).collect::<Vec<_>>(), ["/swap"]);
         live.trees.sort();
         assert_eq!(live.trees.iter().map(rel).collect::<Vec<_>>(), ["/sub", "/swap"]);
+    }
+
+    /// `foo` gone says nothing of `Foo` beside it (two names, where the
+    /// volume tells case apart): neither is it or what it holds removed.
+    #[test]
+    fn removal_goes_by_exact_name() {
+        let ent = |len, kind, child| RawEnt { name_off: 0, name_len: len, kind, size: 1, mtime: 1, child };
+        let one = |id, name: &[u8], kind, child| Listing { id, names: name.to_vec(), ents: vec![ent(name.len() as u16, kind, child)], failed: false };
+        let ls = || vec![one(0, b"dir", KIND_DIR, 1), one(1, b"Foo", KIND_DIR, 2), one(2, b"keep.txt", walk::KIND_FILE, NONE)];
+        let found = |live: &Live, q: &str| crate::query::Searcher { live }.search(&crate::query::Query::parse(q, "/h").unwrap()).len();
+        let mut live = Live::new(Index::build(ls(), 0, 0, b"/h"));
+        live.remove_path(b"/dir/foo");
+        assert_eq!((found(&live, "keep"), found(&live, "Foo kind:dir")), (1, 1));
+        let saved = Live::new(Index::build(live.to_listings(), 0, 0, b"/h"));
+        assert_eq!((found(&saved, "keep"), found(&saved, "Foo kind:dir")), (1, 1), "after a compaction");
+        // Searches may still spell a folder in any case.
+        assert_eq!(found(&live, "in:/DIR/foo keep"), 1);
+        live.remove_path(b"/dir/Foo");
+        assert_eq!((found(&live, "keep"), found(&live, "Foo kind:dir")), (0, 0));
     }
 
     /// A recursive event on a mount point (/dev here) doesn't crawl the
