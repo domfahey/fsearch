@@ -644,6 +644,9 @@ const MAX_GREP: usize = 2_000;
 /// The most matching lines a grep gives per file, and lines around each.
 const MAX_PER_FILE: usize = 10_000;
 const MAX_CONTEXT: usize = 1_000;
+/// About the most an answer's lines hold, over all its files: the two above
+/// alone allow gigabytes, each line around many matches given with each.
+const MAX_BYTES: usize = 16 << 20;
 
 /// Results passing `keep`, best first, more than `want` of them unless
 /// the search runs dry, stops early (out of time: then true) or reaches
@@ -977,13 +980,14 @@ fn grep_skip(v: &Value, x: &mut Extras) -> usize {
 }
 
 /// How many lines a file (`one`: the one the request names), and how many
-/// around each, a grep's request asks for.
+/// around each, a grep's request asks for; and how much it gets in all.
 fn set_sizes(v: &Value, one: bool, g: &mut fsearch::Grep) {
     let num = |k: &str, max: usize| v.get(k).and_then(Value::as_u64).map(|n| n.min(max as u64) as usize);
     // One file: its matching lines, up to 200 unless told.
     g.max_per_file = num("per_file", MAX_PER_FILE).unwrap_or(if one { 200 } else { g.max_per_file });
     let around = |k: &str| num(k, MAX_CONTEXT).or(num("context", MAX_CONTEXT)).unwrap_or(0);
     (g.before, g.after) = (around("before"), around("after"));
+    g.max_bytes = MAX_BYTES;
 }
 
 /// `q` is the query language; any filter key may also be given as its own
@@ -1101,6 +1105,7 @@ mod tests {
         let sizes = |v: Value| {
             let mut g = fsearch::Grep::with_case("x", GrepMode::Literal, fsearch::Case::Smart).unwrap();
             set_sizes(&v, true, &mut g);
+            assert_eq!(g.max_bytes, MAX_BYTES);
             (g.max_per_file, g.before, g.after)
         };
         assert_eq!(sizes(json!({"per_file": u64::MAX, "context": u64::MAX})), (MAX_PER_FILE, MAX_CONTEXT, MAX_CONTEXT));
