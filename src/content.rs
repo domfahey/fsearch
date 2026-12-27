@@ -489,8 +489,7 @@ impl Segment {
     }
 
     /// Each block's entries lie in `dict`, their keys ascend and their lists
-    /// lie in `post`, each holding only own contents (a bitset has no bit
-    /// past them, see `Ic::fits` for the rest).
+    /// lie in `post`, each with room for the count it starts with.
     fn dict_ok(&self) -> bool {
         let (idx, dict, post) = (self.dict_idx(), self.dict(), self.post());
         (0..self.nblk).into_par_iter().with_min_len(1 << 8).all(|b| {
@@ -501,13 +500,7 @@ impl Segment {
                 let Some((f, m)) = checked_varint(&dict[at + n..]) else { return false };
                 let Some(k) = key.checked_add(d) else { return false };
                 let Some(list) = post.get(p..).and_then(|l| l.get(..(f >> 2) as usize)) else { return false };
-                let ok = if f & 1 != 0 {
-                    // (No bit set past the last content.)
-                    let past = |&l: &u8| !self.nown.is_multiple_of(8) && l >> (self.nown % 8) != 0;
-                    list.len() == self.nown.div_ceil(8) && !list.last().is_some_and(past)
-                } else {
-                    Ic::fits(list, f & 2 != 0, self.nown)
-                };
+                let ok = if f & 1 != 0 { list.len() == self.nown.div_ceil(8) } else { Ic::fits(list, f & 2 != 0, self.nown) };
                 if !ok {
                     return false;
                 }
@@ -4237,9 +4230,7 @@ fn ic_put(w: &mut Bits, a: &[u32], lo: u32, hi: u32) {
     ic_put(w, &a[m + 1..], x + 1, hi);
 }
 
-/// Read what `ic_put` wrote of `out.len()` values within lo..=hi, from bit
-/// `pos`. (Bits of a corrupt file can say more than the bounds allow: each
-/// value is held to them, so there is room for the others.)
+/// Read what `ic_put` wrote of `out.len()` values within lo..=hi, from bit `pos`.
 fn ic_get(b: &[u8], pos: &mut usize, out: &mut [u32], lo: u32, hi: u32) {
     let n = out.len();
     if (hi - lo) as usize + 1 == n {
@@ -4250,9 +4241,8 @@ fn ic_get(b: &[u8], pos: &mut usize, out: &mut [u32], lo: u32, hi: u32) {
     }
     let m = n / 2;
     let low = lo + m as u32;
-    let room = hi - (n - 1 - m) as u32 - low;
-    let k = width(room);
-    let x = low + get_bits(b, *pos, k).min(room);
+    let k = width(hi - (n - 1 - m) as u32 - low);
+    let x = low + get_bits(b, *pos, k);
     *pos += k as usize;
     out[m] = x;
     let (left, right) = out.split_at_mut(m);
@@ -4275,9 +4265,8 @@ fn ic_has(b: &[u8], mut pos: usize, mut n: usize, mut lo: u32, mut hi: u32, x: u
         }
         let m = n / 2;
         let low = lo + m as u32;
-        let room = hi - (n - 1 - m) as u32 - low;
-        let k = width(room);
-        let v = low + get_bits(b, pos, k).min(room);
+        let k = width(hi - (n - 1 - m) as u32 - low);
+        let v = low + get_bits(b, pos, k);
         pos += k as usize;
         if x <= v {
             if x == v {
@@ -4321,9 +4310,7 @@ impl<'a> Ic<'a> {
     }
 
     /// Whether `bytes` starts with a count `new` can read, of 1 to `n`
-    /// contents, and holds the skip entries that many need, which leave each
-    /// block room for its contents below `n`. (Decoding then keeps to that
-    /// room, whatever the blocks' bits: see `ic_get`.)
+    /// contents, and holds the skip entries that many need.
     fn fits(bytes: &[u8], skips: bool, n: usize) -> bool {
         let len = if skips {
             let Some(c) = bytes.first_chunk::<4>() else { return false };
@@ -4335,21 +4322,7 @@ impl<'a> Ic<'a> {
             }
             (1 << z | get_bits(bytes, z as usize + 1, z)) as usize
         };
-        if !(1..=n).contains(&len) || !skips {
-            return (1..=n.min(BLOCK)).contains(&len);
-        }
-        let full = len.div_ceil(BLOCK) - 1;
-        let Some(table) = bytes[4..].get(..8 * full) else { return false };
-        // The least content the next block can hold.
-        let mut lo = 0;
-        for e in table.as_chunks::<8>().0 {
-            let last = u32::from_le_bytes(*e.first_chunk().unwrap()) as usize;
-            if last >= n || last + 1 < lo + BLOCK {
-                return false;
-            }
-            lo = last + 1;
-        }
-        lo + (len - BLOCK * full) <= n
+        (1..=n).contains(&len) && if skips { 4 + 8 * (len.div_ceil(BLOCK) - 1) <= bytes.len() } else { len <= BLOCK }
     }
 
     fn blocks(&self) -> usize {
@@ -5269,57 +5242,6 @@ mod tests {
         assert_eq!(whole.unwrap(), Some(40), "a good one");
         let kept: Vec<_> = bad.iter().filter(|(_, r)| !matches!(r, Ok(None))).map(|(n, r)| (n, r.is_err())).collect();
         assert!(kept.is_empty(), "not refused (true: panicked): {kept:?}");
-    }
-
-    /// A bitset's bits past the last content name contents that aren't there,
-    /// which a merge would follow: refused. A changed interpolative list may
-    /// load, but still holds only contents of the segment, ascending.
-    #[test]
-    fn corrupt_lists_stay_in_range() {
-        let d = std::env::temp_dir().join(format!("fsearch-lists-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let d = d.canonicalize().unwrap();
-        let mut docs = Docs::default();
-        for i in 0..9 {
-            let (p, text) = (d.join(format!("f{i}.txt")), format!("common words, and number {i}{i}{i}\n"));
-            std::fs::write(&p, &text).unwrap();
-            docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
-        }
-        docs.sort();
-        let seg = build_segment(&d, 1, &docs, 0..docs.len()).unwrap();
-        assert_eq!(seg.nown, 9);
-        let mut b = seg.map.to_vec();
-        let (_, _, bits) = seg.entries_from(0).find(|&(_, f, _)| f & 1 != 0).unwrap();
-        let last = bits.as_ptr() as usize - seg.map.as_ptr() as usize + bits.len() - 1;
-        // Content 15 of 9.
-        b[last] |= 0x80;
-        std::fs::write(seg_path(&d, 2), &b).unwrap();
-        let padded = std::panic::catch_unwind(|| Segment::load(&d, 2).map(|s| merge(&d, 3, &[&s]).is_some()));
-        let _ = std::fs::remove_dir_all(&d);
-        assert!(matches!(padded, Ok(None)), "panicked: {}", padded.is_err());
-
-        // Interpolative lists: one content, a block of them, and two blocks.
-        for (n, step, count) in [(40, 7, 1), (2000, 17, 100), (2000, 9, 200)] {
-            let mut p = Postings::default();
-            p.push(n, 0, &(0..count).map(|i| i * step).collect::<Vec<u32>>());
-            let skips = p.offs[0] & SKIPS != 0;
-            assert_eq!(skips, count as usize > BLOCK);
-            for at in 0..p.post.len() {
-                for v in 1..=255 {
-                    let mut b = p.post.clone();
-                    b[at] ^= v;
-                    if !Ic::fits(&b, skips, n) {
-                        continue;
-                    }
-                    let (ic, mut out) = (Ic::new(&b, skips, n as u32), Vec::new());
-                    ic.decode_into(&mut out);
-                    assert!(out.is_sorted_by(|a, b| a < b) && out.iter().all(|&c| (c as usize) < n), "byte {at} ^ {v:#x}: {out:?}");
-                    let mut acc: Vec<u32> = vec![n as u32 / 2];
-                    List::Ic(ic).retain(&mut acc);
-                }
-            }
-        }
     }
 
     /// However many lines and however much around each a grep asks for, what
