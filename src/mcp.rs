@@ -730,7 +730,11 @@ impl View {
             }
         }
         if taken > 0 && (r["next"].as_u64().is_some() || taken < ranked.len()) {
-            out.push(format!("cursor: {}", offset + taken));
+            // The daemon's pages end at MAX_FETCH, whatever is left.
+            out.push(match offset + taken {
+                n if n <= crate::server::MAX_FETCH => format!("cursor: {n}"),
+                _ => "(no pages past this one: narrow it down to see the rest)".into(),
+            });
         }
         if r["complete"] == false {
             out.push("(stopped early: more files may match; narrow it down)".into());
@@ -1375,6 +1379,25 @@ mod tests {
         let r = json!({"files": [], "next": 5});
         let out = View { base: "/p".into(), head: None }.list_matches(&r, "x", false, None, Out::Content, 10, 0, 5, None);
         assert!(out.lines().all(|l| !l.starts_with("cursor:")), "{out}");
+    }
+
+    /// A page that shows only some of the daemon's files gives no cursor past
+    /// the last offset the daemon takes (it would give nothing), and says so.
+    #[test]
+    fn no_cursor_past_the_last_offset() {
+        let last = crate::server::MAX_FETCH;
+        let lines: Vec<Value> = (1..=5).map(|n| json!({"line": n, "text": "x"})).collect();
+        let fs: Vec<Value> = (0..11).map(|i| json!({"path": format!("/p/{i}.rs"), "matches": lines})).collect();
+        let v = View { base: "/p".into(), head: None };
+        let page = |offset: usize| v.list_matches(&json!({"files": fs}), "x", false, None, Out::Content, 20, 0, offset, None);
+        let cursor = |out: &str| out.lines().find_map(|l| l.strip_prefix("cursor: ")).map(str::to_string);
+        // Four files of five lines fill the twenty.
+        assert_eq!(cursor(&page(last - 4)), Some(last.to_string()));
+        for offset in [last - 3, last] {
+            let out = page(offset);
+            assert_eq!(cursor(&out), None, "{out}");
+            assert!(out.contains("no pages past this one"), "{out}");
+        }
     }
 
     #[test]

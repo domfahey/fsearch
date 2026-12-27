@@ -324,7 +324,7 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
             if reranks {
                 rerank(cx, &mut found, x.boost, x.near.as_deref());
             }
-            let next = x.cut(&mut found, limit).or(cut.then_some(x.offset + found.len()));
+            let next = page_next(x.cut(&mut found, limit), cut, x.offset, found.len());
             Ok(Reply::Hits(found, t.elapsed().as_micros() as u64, next, x.annotate))
         }
         _ => Err(format!("unknown op {op}")),
@@ -389,8 +389,8 @@ impl Extras {
             near,
         };
         if let Some(o) = at {
-            // Past what a page can be fetched from, every page is empty.
-            x.offset = (o.as_u64().or_else(|| o.as_str()?.parse().ok()).ok_or("offset must be a number")?).min(MAX_FETCH as u64) as usize;
+            // Past the last offset every page is empty (see `cut`).
+            x.offset = (o.as_u64().or_else(|| o.as_str()?.parse().ok()).ok_or("offset must be a number")?).min(MAX_FETCH as u64 + 1) as usize;
         }
         let mut globs: Vec<&str> = match v.get("glob") {
             None => Vec::new(),
@@ -479,8 +479,13 @@ impl Extras {
     }
 
     /// Cut `v` (every result so far, best first) to the page at the
-    /// offset; where the next page starts, if one does.
+    /// offset (past MAX_FETCH, an empty one); where the next page starts, if
+    /// one does (`page_next` has the last word).
     fn cut<T>(&self, v: &mut Vec<T>, limit: usize) -> Option<usize> {
+        if self.offset > MAX_FETCH {
+            v.clear();
+            return None;
+        }
         let want = self.offset.saturating_add(limit);
         let more = v.len() > want;
         v.truncate(want);
@@ -580,9 +585,10 @@ fn git_root(dir: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Where the next page starts. An empty page does not repeat the cursor.
+/// Where the next page starts. An empty page does not repeat the cursor, and
+/// none starts past MAX_FETCH.
 fn page_next(explicit: Option<usize>, early: bool, offset: usize, shown: usize) -> Option<usize> {
-    explicit.or(early.then_some(offset + shown)).filter(|&n| shown > 0 && n > offset)
+    explicit.or(early.then_some(offset + shown)).filter(|&n| shown > 0 && n > offset && n <= MAX_FETCH)
 }
 
 /// `op: grep`, a content field, or a content token. A `path:` value that
@@ -637,8 +643,9 @@ fn found_git(q: &Query, path: &[u8], bits: u8) -> Option<Found> {
     Some(Found { path: PathBuf::from(std::ffi::OsStr::from_bytes(path)), kind: KIND_FILE, size: 0, mtime: 0, score })
 }
 
-/// The most hits a search looks through for a page that passes its globs.
-const MAX_FETCH: usize = 20_000;
+/// The most hits a search looks through for a page that passes its globs,
+/// and the last offset a page can start at.
+pub const MAX_FETCH: usize = 20_000;
 /// The most files a grep looks through for a page that passes its globs.
 const MAX_GREP: usize = 2_000;
 /// The most matching lines a grep gives per file, and lines around each.
@@ -1196,6 +1203,60 @@ mod tests {
         assert_eq!(at(json!({"cursor": 10, "q": "git:modified"})), (0, 10));
         assert_eq!(at(json!({"cursor": u64::MAX, "git": true})), (0, MAX_FETCH));
         assert_eq!(at(json!({"cursor": 10, "offset": 20})), (0, 20), "the offset counts files too");
+    }
+
+    /// Pages end where an offset can reach: a `next` past MAX_FETCH would be
+    /// cut back to it, and give the same page over and over.
+    #[test]
+    fn no_next_past_the_last_offset() {
+        assert_eq!(page_next(Some(MAX_FETCH), false, MAX_FETCH - 5, 5), Some(MAX_FETCH));
+        assert_eq!(page_next(Some(MAX_FETCH + 1), false, MAX_FETCH - 5, 6), None);
+        assert_eq!(page_next(None, true, MAX_FETCH, 5), None, "stopped early, too");
+    }
+
+    /// Requests answered from more files than can be paged through: every
+    /// page is new, up to the last offset; past it there are none.
+    #[test]
+    fn paging_ends_at_the_last_offset() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-last-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (repo, data) = (d.join("repo"), d.join("data"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let git = |args: &[&str], input: &str| {
+            let mut c = std::process::Command::new("git");
+            c.arg("-C").arg(&repo).args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null());
+            let mut c = c.spawn().unwrap();
+            c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            assert!(c.wait().unwrap().success(), "git {args:?}");
+        };
+        // Files git lists as deleted: hits, with none to make on disk.
+        let entry = |i: usize| format!("100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\tf{i:05}.rs\n");
+        git(&["init", "-q"], "");
+        git(&["hash-object", "-w", "--stdin"], "");
+        git(&["update-index", "--index-info"], &(0..MAX_FETCH + 50).map(entry).collect::<String>());
+        // (An engine that follows: it never lists the disk.)
+        let lock = std::fs::File::create(data.join("daemon.lock")).unwrap();
+        assert!(try_lock(&lock));
+        let home = "/nonexistent-fsearch-home";
+        let engine = Engine::start(Options { dir: data.clone(), home: home.into(), skip: Some(Vec::new()) }).unwrap();
+        let cx = Ctx { engine, git: Git::new(home), frecency: Frecency::load(data.join("frecency")) };
+        let page = |offset: usize, limit: usize| {
+            let v = json!({"q": "git:staged", "in": repo.to_str().unwrap(), "offset": offset, "limit": limit});
+            match run(&v, &cx).unwrap() {
+                Reply::Hits(h, _, next, _) => (h.into_iter().map(|f| f.path).collect::<Vec<_>>(), next),
+                Reply::Value(v) => panic!("{v}"),
+            }
+        };
+        let (before, last, past) = (page(MAX_FETCH - 10, 10), page(MAX_FETCH, 10), page(MAX_FETCH + 4, 10));
+        let (none, none_later) = (page(0, 0), page(20, 0));
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!((none, none_later), ((vec![], None), (vec![], None)), "limit 0 gets nowhere");
+        assert_eq!((before.0.len(), before.1), (10, Some(MAX_FETCH)));
+        assert_eq!((last.0.len(), last.1), (10, None), "the last page");
+        assert!(last.0.iter().all(|p| !before.0.contains(p)));
+        assert_eq!(past, (vec![], None), "not the last page again");
     }
 
     /// Routing, `git:` words and the query parser split a query alike: at

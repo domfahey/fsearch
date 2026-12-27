@@ -98,6 +98,7 @@ JSON lines over `~/Library/Application Support/FSearch/fsearch.sock`, or
 `open` tells it what you opened; `"boost": true` ranks those higher for a
 while, `near` favors files close to the one you're in, and `recent` lists
 what you worked on lately. `"git": true` adds each hit's git status.
+Pages start at an `offset` of 20,000 at most: past that, narrow the query.
 
 For coding agents, `fsearch mcp` is an MCP server on stdio with
 `find_files`, `grep` and `multi_grep`.
