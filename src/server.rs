@@ -51,10 +51,43 @@ pub fn serve(dir: PathBuf, home: String) {
             return;
         }
     };
-    for conn in listener.incoming().flatten() {
-        let cx = cx.clone();
-        std::thread::spawn(move || handle(conn, &cx));
+    accept(&listener, MAX_CONNS, move |conn| handle(conn, &cx));
+}
+
+/// Connections served at once: each holds a thread, and a session (an
+/// editor, an agent) keeps its own open.
+const MAX_CONNS: usize = 256;
+/// The longest request line.
+const MAX_LINE: usize = 1 << 20;
+
+/// Hand each connection to `serve` on a thread of its own, at most `max` at
+/// a time: one more is told so and closed.
+fn accept(listener: &UnixListener, max: usize, serve: impl Fn(UnixStream) + Clone + Send + 'static) {
+    // Held by each connection's thread, until it ends however it does.
+    let open = Arc::new(());
+    for mut conn in listener.incoming().flatten() {
+        if Arc::strong_count(&open) > max {
+            let _ = conn.write_all(b"{\"error\":\"too many connections\",\"ok\":false}\n");
+            continue;
+        }
+        let (serve, held) = (serve.clone(), open.clone());
+        // (No thread to be had: the connection closes.)
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _held = held;
+            serve(conn)
+        });
     }
+}
+
+/// The next request line, empty at the end of them; an error once it is
+/// longer than MAX_LINE.
+fn read_request(r: &mut impl BufRead) -> std::io::Result<String> {
+    let mut line = Vec::new();
+    std::io::Read::take(&mut *r, MAX_LINE as u64 + 1).read_until(b'\n', &mut line)?;
+    if line.len() > MAX_LINE {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("request longer than {MAX_LINE} bytes")));
+    }
+    String::from_utf8(line).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// What requests reach: the engine, the git status of what it finds, and
@@ -102,9 +135,18 @@ fn handle(mut conn: UnixStream, cx: &Ctx) {
     // Content searches run on this thread: keep them on performance cores.
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
     let Ok(r) = conn.try_clone() else { return };
-    let mut out = Vec::new();
-    for line in BufReader::new(r).lines() {
-        let Ok(line) = line else { return };
+    let (mut r, mut out) = (BufReader::new(r), Vec::new());
+    loop {
+        let line = match read_request(&mut r) {
+            Ok(line) if line.is_empty() => return,
+            Ok(line) => line,
+            Err(e) => {
+                out.clear();
+                put(&mut out, &json!({"ok": false, "error": e.to_string()}));
+                let _ = conn.write_all(&out);
+                return;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -599,6 +641,9 @@ fn found_git(q: &Query, path: &[u8], bits: u8) -> Option<Found> {
 const MAX_FETCH: usize = 20_000;
 /// The most files a grep looks through for a page that passes its globs.
 const MAX_GREP: usize = 2_000;
+/// The most matching lines a grep gives per file, and lines around each.
+const MAX_PER_FILE: usize = 10_000;
+const MAX_CONTEXT: usize = 1_000;
 
 /// Results passing `keep`, best first, more than `want` of them unless
 /// the search runs dry, stops early (out of time: then true) or reaches
@@ -823,12 +868,10 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
     };
     let file = v.get("file").and_then(Value::as_str).map(|f| String::from_utf8_lossy(&resolve(f, engine.home(), x.cwd.as_deref())).into_owned());
     let num = |k: &str| v.get(k).and_then(Value::as_u64).map(|n| n as usize);
-    // One file: its matching lines, up to 200 unless told.
-    g.max_per_file = num("per_file").unwrap_or(if file.is_some() { 200 } else { g.max_per_file });
+    set_sizes(v, file.is_some(), &mut g);
     if let Some(ms) = v.get("budget_ms").and_then(Value::as_u64) {
         g.budget = (ms > 0).then(|| Duration::from_millis(ms));
     }
-    (g.before, g.after) = (num("before").or(num("context")).unwrap_or(0), num("after").or(num("context")).unwrap_or(0));
     g.defs = v.get("defs").and_then(Value::as_bool).unwrap_or(false);
     g.skip = num("cursor").unwrap_or(0);
     let t = Instant::now();
@@ -913,6 +956,16 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
     Ok(out)
 }
 
+/// How many lines a file (`one`: the one the request names), and how many
+/// around each, a grep's request asks for.
+fn set_sizes(v: &Value, one: bool, g: &mut fsearch::Grep) {
+    let num = |k: &str, max: usize| v.get(k).and_then(Value::as_u64).map(|n| n.min(max as u64) as usize);
+    // One file: its matching lines, up to 200 unless told.
+    g.max_per_file = num("per_file", MAX_PER_FILE).unwrap_or(if one { 200 } else { g.max_per_file });
+    let around = |k: &str| num(k, MAX_CONTEXT).or(num("context", MAX_CONTEXT)).unwrap_or(0);
+    (g.before, g.after) = (around("before"), around("after"));
+}
+
 /// `q` is the query language; any filter key may also be given as its own
 /// JSON field (`{"q": "main", "ext": "rs", "in": "~/Developer"}`). Its
 /// `git:` filters come back apart (see `Extras`).
@@ -935,6 +988,8 @@ fn parse_request(v: &Value, home: &str) -> Result<(Query, Vec<(git::Sel, bool)>)
             }
         }
     }
+    // However it was given: a page fetched past it would be empty anyway.
+    q.limit = q.limit.min(MAX_FETCH);
     Ok((q, sels))
 }
 
@@ -1003,12 +1058,76 @@ pub fn connect(dir: &Path) -> std::io::Result<UnixStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn near() {
         let n = |a: &str, b: &str| nearness(a.as_bytes(), b.as_bytes());
         assert_eq!((n("/p/src/a.rs", "/p/src/b.rs"), n("/p/src/a.rs", "/p/src/a.rs")), (12, -20));
         assert_eq!((n("/p/src/a.rs", "/p/src/ui/c.rs"), n("/p/src/a.rs", "/p/docs/x.md"), n("/p/a/b/c/d.rs", "/q/e.rs")), (9, 6, 0));
+    }
+
+    /// Every search gets at most MAX_FETCH results, however it asks, and a
+    /// grep a bounded number of lines.
+    #[test]
+    fn request_sizes_are_bounded() {
+        let limit = |v: Value| parse_request(&v, "/h").unwrap().0.limit;
+        assert_eq!(limit(json!({"q": "a", "limit": 5_000_000})), MAX_FETCH);
+        assert_eq!(limit(json!({"q": "a limit:5000000"})), MAX_FETCH);
+        assert_eq!((limit(json!({"q": "a limit:7"})), limit(json!({"q": "a", "limit": 20}))), (7, 20));
+        let sizes = |v: Value| {
+            let mut g = fsearch::Grep::with_case("x", GrepMode::Literal, fsearch::Case::Smart).unwrap();
+            set_sizes(&v, true, &mut g);
+            (g.max_per_file, g.before, g.after)
+        };
+        assert_eq!(sizes(json!({"per_file": u64::MAX, "context": u64::MAX})), (MAX_PER_FILE, MAX_CONTEXT, MAX_CONTEXT));
+        assert_eq!(sizes(json!({"per_file": 1000, "before": 2, "after": u64::MAX})), (1000, 2, MAX_CONTEXT));
+        assert_eq!(sizes(json!({})), (200, 0, 0));
+    }
+
+    /// A line past MAX_LINE is an error, not read to its end.
+    #[test]
+    fn long_request_lines_are_refused() {
+        let mut long = std::io::repeat(b'x').take(4 * MAX_LINE as u64);
+        let r = read_request(&mut BufReader::new(&mut long));
+        assert!(r.is_err() && long.limit() > 2 * MAX_LINE as u64, "{} bytes left", long.limit());
+        let mut two = BufReader::new(&b"{\"a\":1}\n{}"[..]);
+        let lines: Vec<String> = std::iter::repeat_with(|| read_request(&mut two).unwrap()).take(3).collect();
+        assert_eq!(lines, ["{\"a\":1}\n", "{}", ""]);
+    }
+
+    /// Past the most connections, one more is turned away with an error;
+    /// once one closes, the next is served.
+    #[test]
+    fn connections_are_bounded() {
+        let sock = std::env::temp_dir().join(format!("fs-conns-{}", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            accept(&listener, 2, |mut c| {
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                while read_request(&mut r).is_ok_and(|l| !l.is_empty()) && c.write_all(b"served\n").is_ok() {}
+            })
+        });
+        let ask = || {
+            let mut c = UnixStream::connect(&sock).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // (One turned away may be closed before this is written.)
+            let _ = c.write_all(b"{}\n");
+            let mut line = String::new();
+            BufReader::new(&c).read_line(&mut line).unwrap();
+            (c, line)
+        };
+        let (a, b, over) = (ask(), ask(), ask());
+        assert_eq!((a.1.as_str(), b.1.as_str()), ("served\n", "served\n"));
+        assert!(over.1.contains("too many connections"), "{}", over.1);
+        drop(a);
+        let again = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            ask().1 == "served\n"
+        });
+        let _ = std::fs::remove_file(&sock);
+        assert!(again);
     }
 
     /// An empty page does not hand back the cursor the client already sent.
