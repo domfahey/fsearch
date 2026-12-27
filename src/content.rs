@@ -4770,22 +4770,47 @@ fn regex_plan(h: &Hir) -> TQ {
 pub fn scan_paths(live: &Live, mut q: Query) -> Vec<Vec<u8>> {
     q.kind = Some(KIND_FILE);
     q.limit = 200_000;
-    q.size = (q.size.0, q.size.1.min(MAX_FILE));
+    q.size = (q.size.0, q.size.1.min(MAX_REPO_FILE));
+    let mut repos = HashMap::new();
     let mut files: Vec<(Vec<u8>, u32)> = (crate::query::Searcher { live }.search(&q).into_iter())
         .map(|h| match h.over {
             Some(path) => {
-                let m = live.over[&path].mtime;
-                (path, m)
+                let o = &live.over[&path];
+                let (m, size) = (o.mtime, o.size);
+                (path, m, size)
             }
             None => {
-                let mut p = Vec::new();
-                live.base.path(h.idx as usize, &mut p);
-                (p, live.base.mtime(h.idx as usize))
+                let (i, mut p) = (h.idx as usize, Vec::new());
+                live.base.path(i, &mut p);
+                (p, live.base.mtime(i), live.base.size_of(i))
             }
         })
+        .filter(|(p, _, size)| *size <= MAX_FILE || large_ok(live, p, &mut repos))
+        .map(|(p, m, _)| (p, m))
         .collect();
     files.sort_by_key(|(_, m)| std::cmp::Reverse(*m));
     files.into_iter().map(|(p, _)| p).collect()
+}
+
+/// Is a file over MAX_FILE one the index would hold: in a git repo, and not
+/// JSON or binary by name? `repos`: the folders asked about so far. (A
+/// folder listed alone has no `.git` above it in `live`: the disk does.)
+fn large_ok(live: &Live, path: &[u8], repos: &mut HashMap<Vec<u8>, bool>) -> bool {
+    let cut = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+    let (dir, name) = (&path[..cut], &path[cut + 1..]);
+    if json_ext(name) || binary_ext(name) {
+        return false;
+    }
+    if let Some(&r) = repos.get(dir) {
+        return r;
+    }
+    let has_git = |d: &Path| {
+        let git = join(d.as_os_str().as_bytes(), b".git");
+        in_index(live, &git).is_some() || crate::live::lstat(&git).is_some()
+    };
+    let r = Path::new(OsStr::from_bytes(dir)).ancestors().any(has_git);
+    repos.insert(dir.to_vec(), r);
+    r
 }
 
 /// `open_sized` once fewer than OPENING of a search's read threads (`at`
@@ -4872,6 +4897,42 @@ mod tests {
         };
         assert_eq!(want_for(0), want_for(3));
         assert_eq!(want_for(0), vec![b"/t/d/empty.txt".to_vec(), b"/t/d/full.txt".to_vec()]);
+    }
+
+    /// A grep that reads files directly picks those the index would hold by
+    /// size: up to 10 MB in a repo (JSON lines 1 MB), 1 MB elsewhere.
+    #[test]
+    fn scans_pick_large_files_in_repos() {
+        const NONE: u32 = crate::walk::NONE;
+        let list = |id: u32, ents: &[(&str, u8, u64, u32)]| {
+            let mut l = Listing { id, names: Vec::new(), ents: Vec::new(), failed: false };
+            for &(name, kind, size, child) in ents {
+                l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind, size, mtime: 1, child });
+                l.names.extend_from_slice(name.as_bytes());
+            }
+            l
+        };
+        let (big, small) = (2 << 20, 10);
+        let idx = crate::index::Index::build(
+            vec![
+                list(0, &[("t", KIND_DIR, 0, 1)]),
+                list(1, &[("out.txt", KIND_FILE, big, NONE), ("r", KIND_DIR, 0, 2), ("small.txt", KIND_FILE, small, NONE)]),
+                list(2, &[(".git", KIND_DIR, 0, 3), ("a.txt", KIND_FILE, big, NONE), ("log.jsonl", KIND_FILE, big, NONE), ("sub", KIND_DIR, 0, 4)]),
+                list(3, &[]),
+                list(4, &[("b.txt", KIND_FILE, big, NONE), ("huge.txt", KIND_FILE, MAX_REPO_FILE + 1, NONE)]),
+            ],
+            0,
+            0,
+            b"/h",
+        );
+        let picked = |live: &Live, q: &str| {
+            let mut p: Vec<String> = scan_paths(live, Query::parse(q, "/h").unwrap()).into_iter().map(|p| String::from_utf8(p).unwrap()).collect();
+            p.sort();
+            p
+        };
+        let live = Live::new(idx);
+        assert_eq!(picked(&live, ""), ["/t/r/a.txt", "/t/r/sub/b.txt", "/t/small.txt"]);
+        assert_eq!(picked(&live, "size:<1mb"), ["/t/small.txt"], "the query's own bound holds");
     }
 
     /// A file recorded as empty isn't opened for indexing, so whatever it
