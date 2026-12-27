@@ -1139,8 +1139,8 @@ mod tests {
         });
         let ask = || {
             let mut c = UnixStream::connect(&sock).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            // (One turned away may be closed before this is written.)
+            // (One turned away may be closed before either of these.)
+            let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = c.write_all(b"{}\n");
             let mut line = String::new();
             BufReader::new(&c).read_line(&mut line).unwrap();
