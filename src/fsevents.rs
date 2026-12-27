@@ -130,8 +130,8 @@ extern "C" fn on_events(_s: *mut c_void, info: *mut c_void, n: usize, paths: *mu
     }
 }
 
-// A stream's hold on its `Info` (an `Arc`'s), taken as it is created and let
-// go of with it.
+// A stream's hold on its `Info` (an `Arc`'s, by its `into_raw`), taken as it
+// is created and let go of with it.
 extern "C" fn retain_info(info: *const c_void) -> *const c_void {
     unsafe { Arc::increment_strong_count(info as *const Info) };
     info
@@ -184,12 +184,12 @@ fn watch_by(a: &'static Api, since: u64, tx: Sender<Vec<Event>>, stream: u32, ou
     unsafe {
         let root = (a.string)(std::ptr::null(), c"/".as_ptr(), 0x0800_0100);
         let arr = (a.array)(std::ptr::null(), &root, 1, a.array_callbacks);
-        // Held here until the stream has its own hold; without a stream, it
-        // goes on return.
-        let info = Arc::new(Info { tx, stream, ours: ours.to_vec() });
+        // Held here until the stream has its own hold, or there is none. (By
+        // `into_raw`: what `retain_info` and `release_info` must be given.)
+        let info = Arc::into_raw(Arc::new(Info { tx, stream, ours: ours.to_vec() }));
         let ctx = Context {
             version: 0,
-            info: Arc::as_ptr(&info) as *mut c_void,
+            info: info as *mut c_void,
             retain: retain_info,
             release: release_info,
             copy_description: std::ptr::null(),
@@ -199,6 +199,7 @@ fn watch_by(a: &'static Api, since: u64, tx: Sender<Vec<Event>>, stream: u32, ou
         let s = (a.create)(std::ptr::null(), on_events, &ctx, arr, since, LATENCY, CREATE_FLAG_NO_DEFER);
         (a.cf_release)(arr);
         (a.cf_release)(root);
+        drop(Arc::from_raw(info));
         if s.is_null() {
             return None;
         }
