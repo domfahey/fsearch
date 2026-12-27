@@ -18,7 +18,7 @@
 //! knows about with the docs we hold, reindex what changed, tombstone what
 //! went away. The first build is just a sync of $HOME.
 
-use crate::index::{HDR, as_bytes, fields, header, layout, sec};
+use crate::index::{HDR, as_bytes, checked_layout, fields, header, sec};
 use crate::live::{Live, join};
 use crate::query::{GrepMode, Query, fold};
 use crate::walk::{KIND_DIR, KIND_FILE};
@@ -174,10 +174,14 @@ enum S {
 }
 const NS: usize = 20;
 
+/// Section lengths; None if they overflow (a corrupt header).
 #[rustfmt::skip]
-fn lens(ndocs: usize, ntri: usize, plen: usize, paths_len: usize, nwords: usize, nown: usize, dict_len: usize) -> [usize; NS] {
-    let (d, c) = (ndocs * 4, nown * 4);
-    [ntri.div_ceil(DICT) * 12, dict_len, plen, ndocs.div_ceil(PATHS) * 4, paths_len, d, d, d, ndocs, d, d, d, d, d, c, c, c * 2, c, c + 4, nwords * 8]
+fn lens(ndocs: usize, ntri: usize, plen: usize, paths_len: usize, nwords: usize, nown: usize, dict_len: usize) -> Option<[usize; NS]> {
+    let (d, c) = (ndocs.checked_mul(4)?, nown.checked_mul(4)?);
+    Some([
+        ntri.div_ceil(DICT).checked_mul(12)?, dict_len, plen, ndocs.div_ceil(PATHS) * 4, paths_len, d, d, d, ndocs, d, d, d, d, d,
+        c, c, c.checked_mul(2)?, c, c.checked_add(4)?, nwords.checked_mul(8)?,
+    ])
 }
 
 impl Segment {
@@ -410,7 +414,7 @@ impl Segment {
         let f = std::fs::File::open(seg_path(dir, id)).ok()?;
         let map = std::sync::Arc::new(unsafe { Mmap::map(&f) }.ok()?);
         let [ndocs, ntri, plen, paths_len, nwords, nown, dict_len] = fields(&map, MAGIC)?.map(|v| v as usize);
-        let (off, total) = layout(&lens(ndocs, ntri, plen, paths_len, nwords, nown, dict_len));
+        let (off, total) = checked_layout(&lens(ndocs, ntri, plen, paths_len, nwords, nown, dict_len)?)?;
         if map.len() < total {
             return None;
         }
@@ -430,12 +434,19 @@ impl Segment {
             map, id, ndocs, ngroups: ndocs.div_ceil(PATHS), ntri, nblk: ntri.div_ceil(DICT), dict_len, plen, paths_len, nwords, nown, nown1: nown + 1,
             off, dead, live_docs, refs: Counts::new(nown), runs: Vec::new(), ends: Default::default(),
         };
+        if !s.valid() {
+            return None;
+        }
         let mut runs: Vec<(u32, u32, u32)> = Vec::new();
         for (c, &g) in s.own_gid().iter().enumerate() {
             match runs.last_mut() {
                 Some((_, g0, n)) if *g0 + *n == g => *n += 1,
                 _ => runs.push((c as u32, g, 1)),
             }
+        }
+        // (Each content has a gid of its own.)
+        if !sharing(runs.iter().map(|&(_, g, n)| (g, n, 0)).collect()).is_empty() {
+            return None;
         }
         s.runs = runs;
         let bp = s.by_path();
@@ -444,6 +455,73 @@ impl Segment {
             _ => Default::default(),
         };
         Some(s)
+    }
+
+    /// Whether every id and offset in the sections is in range, the docs'
+    /// gids are in order, and the paths, the posting lists' dictionary and
+    /// the lists decode within theirs, which the readers trust. (The lists
+    /// take ~3 ms a MB of one thread's time; all share it.)
+    fn valid(&self) -> bool {
+        let below = |ids: &[u32], n: usize| ids.par_iter().with_min_len(1 << 14).all(|&i| (i as usize) < n);
+        let ids_ok = [self.by_path(), self.by_rank(), self.by_gid()].into_iter().all(|ids| below(ids, self.ndocs))
+            && below(self.by_hash(), self.nown)
+            && self.own_doc().iter().all(|&d| d == NONE || (d as usize) < self.ndocs)
+            && self.own_gid().iter().all(|&g| g != NONE)
+            && self.gid_sorted().is_sorted();
+        let bloom = self.bloom_off();
+        let bloom_ok = bloom.is_sorted() && bloom[self.nown] as usize <= self.nwords;
+        ids_ok && bloom_ok && self.paths_ok() && self.dict_ok()
+    }
+
+    /// Each group's paths lie one after another up to the next group's, all
+    /// from the root (so none empty).
+    fn paths_ok(&self) -> bool {
+        let (off, paths) = (self.path_off(), self.paths());
+        (0..self.ngroups).into_par_iter().with_min_len(1 << 8).all(|g| {
+            let end = off.get(g + 1).map_or(paths.len(), |&o| o as usize);
+            let Some(mut b) = paths.get(off[g] as usize..end).filter(|_| g > 0 || off[0] == 0) else { return false };
+            let mut had = 0;
+            for i in 0..(self.ndocs - g * PATHS).min(PATHS) {
+                let Some((shared, k)) = checked_varint(b) else { return false };
+                let Some((len, m)) = checked_varint(&b[k..]) else { return false };
+                let (shared, len) = (shared as usize, len as usize);
+                let Some(rest) = b.get(k + m + len..) else { return false };
+                if shared > if i == 0 { 0 } else { had } || (shared == 0 && (len == 0 || b[k + m] != b'/')) {
+                    return false;
+                }
+                (b, had) = (rest, shared + len);
+            }
+            b.is_empty()
+        })
+    }
+
+    /// Each block's entries lie in `dict`, their keys ascend and their lists
+    /// lie in `post`, each holding only own contents (a bitset has no bit
+    /// past them, see `Ic::fits` for the rest).
+    fn dict_ok(&self) -> bool {
+        let (idx, dict, post) = (self.dict_idx(), self.dict(), self.post());
+        (0..self.nblk).into_par_iter().with_min_len(1 << 8).all(|b| {
+            let [mut key, at, p] = idx[b];
+            let (mut at, mut p) = (at as usize, p as usize);
+            for _ in b * DICT..((b + 1) * DICT).min(self.ntri) {
+                let Some((d, n)) = dict.get(at..).and_then(checked_varint) else { return false };
+                let Some((f, m)) = checked_varint(&dict[at + n..]) else { return false };
+                let Some(k) = key.checked_add(d) else { return false };
+                let Some(list) = post.get(p..).and_then(|l| l.get(..(f >> 2) as usize)) else { return false };
+                let ok = if f & 1 != 0 {
+                    // (No bit set past the last content.)
+                    let past = |&l: &u8| !self.nown.is_multiple_of(8) && l >> (self.nown % 8) != 0;
+                    list.len() == self.nown.div_ceil(8) && !list.last().is_some_and(past)
+                } else {
+                    Ic::fits(list, f & 2 != 0, self.nown)
+                };
+                if !ok {
+                    return false;
+                }
+                (key, at, p) = (k, at + n + m, p + list.len());
+            }
+            true
+        })
     }
 
     fn save_dead(&self, dir: &Path) {
@@ -472,6 +550,11 @@ fn varint(b: &[u8]) -> (u32, usize) {
         }
     }
     (v, b.len().min(5))
+}
+
+/// `varint`, if one ends within `b` (and in five bytes).
+fn checked_varint(b: &[u8]) -> Option<(u32, usize)> {
+    b.iter().take(5).any(|x| x & 0x80 == 0).then(|| varint(b))
 }
 
 fn put_varint(out: &mut Vec<u8>, mut v: u32) {
@@ -1296,7 +1379,7 @@ fn write_segment(dir: &Path, id: u64, docs: &[DocMeta<'_>], own: &[ContentMeta<'
         bloom_off.push(blooms.len() as u32);
     }
 
-    let (off, _) = layout(&lens(ndocs, ntri, post.len(), paths.len(), blooms.len(), nown, dict.len()));
+    let (off, _) = checked_layout(&lens(ndocs, ntri, post.len(), paths.len(), blooms.len(), nown, dict.len())?)?;
     let fields = [ndocs, ntri, post.len(), paths.len(), blooms.len(), nown, dict.len()].map(|v| v as u64);
     let hdr = header(MAGIC, &fields);
     let sections: [&[u8]; NS] = [
@@ -2091,6 +2174,22 @@ impl Counts {
     }
 }
 
+/// The owners of runs of gids (first gid, length, owner) that hold a gid
+/// another run holds too.
+fn sharing(mut runs: Vec<(u32, u32, u32)>) -> Vec<u32> {
+    runs.sort_unstable();
+    let mut out = Vec::new();
+    // The furthest end of the runs so far, and whose it is.
+    let mut last = (0, 0);
+    for (g, n, s) in runs {
+        if g < last.0 {
+            out.extend([last.1, s]);
+        }
+        last = last.max((g + n, s));
+    }
+    out
+}
+
 /// The segment and own content of gid `g`, by the table in `Content::gids`.
 fn content_of(gids: &[(u32, u32, u32, u32)], g: u32) -> Option<(usize, u32)> {
     let i = gids.partition_point(|r| r.0 <= g).checked_sub(1)?;
@@ -2104,7 +2203,12 @@ impl Content {
     pub fn open_shared(dir: PathBuf) -> Content {
         let manifest: Vec<u64> =
             std::fs::read_to_string(dir.join("manifest")).unwrap_or_default().split_whitespace().filter_map(|s| s.parse().ok()).collect();
-        let segs: Vec<Segment> = manifest.iter().filter_map(|&id| Segment::load(&dir, id)).collect();
+        let mut segs: Vec<Segment> = manifest.iter().filter_map(|&id| Segment::load(&dir, id)).collect();
+        // Segments owning the same gid: one is corrupt, and which can't be
+        // told, so none is kept (their docs are indexed again).
+        let shared = sharing(segs.iter().zip(0..).flat_map(|(s, si)| s.runs.iter().map(move |&(_, g, n)| (g, n, si))).collect());
+        let mut si = 0..;
+        segs.retain(|_| !shared.contains(&si.next().unwrap()));
         let next_id = segs.iter().map(|s| s.id + 1).max().unwrap_or(1);
         #[rustfmt::skip]
         let mut c = Content { dir, segs, next_id, gids: Vec::new(), base: Vec::new(), blocks: Vec::new(), copies: Vec::new(), users: Vec::new(), sources: Vec::new() };
@@ -2171,7 +2275,7 @@ impl Content {
                     };
                     run = self.gids[i];
                 }
-                let (a, c) = (run.2 as usize, run.3 + g - run.0);
+                let (a, c) = (run.2 as usize, run.3 + (g - run.0));
                 refs[a].add(c as usize);
                 weight[a] += 1;
                 if !(a == b && self.segs[a].own_doc()[c as usize] == d as u32) {
@@ -2608,7 +2712,7 @@ impl Content {
                     for &(c0, g0, m) in &s.runs {
                         let lo = gs.partition_point(|&x| x < g0);
                         let at = lo..lo + gs[lo..].partition_point(|&x| x < g0 + m);
-                        need.extend(at.filter(|&i| !t.is_dead(by_gid[i])).map(|i| (c0 + gs[i] - g0, b as u32, by_gid[i])));
+                        need.extend(at.filter(|&i| !t.is_dead(by_gid[i])).map(|i| (c0 + (gs[i] - g0), b as u32, by_gid[i])));
                     }
                     if need.len() > 4096 {
                         break;
@@ -2633,8 +2737,10 @@ impl Content {
             match sel {
                 Ok(sel) => give(a, sel, top),
                 Err((bits, k)) => {
-                    let max_gid = self.gids.last().map_or(0, |r| r.0 + r.1) as usize;
-                    let dense = dense.get_or_init(|| (0..max_gid.div_ceil(64)).map(|_| Default::default()).collect());
+                    let dense = dense.get_or_init(|| {
+                        let end = self.gids.iter().map(|r| r.0 + r.1).max().unwrap_or(0) as usize;
+                        (0..end.div_ceil(64)).map(|_| Default::default()).collect()
+                    });
                     for &(c, g, m) in &s.runs {
                         or_bits(dense, g as usize, &bits, c as usize, m as usize);
                     }
@@ -2685,7 +2791,7 @@ impl Content {
                 for &(c0, g0, m) in &self.segs[a as usize].runs {
                     let lo = gs.partition_point(|&x| x < g0);
                     for i in lo..lo + gs[lo..].partition_point(|&x| x < g0 + m) {
-                        if has(bits, c0 + gs[i] - g0) && !t.is_dead(by_gid[i]) {
+                        if has(bits, c0 + (gs[i] - g0)) && !t.is_dead(by_gid[i]) {
                             top.push(ranked(t, b, by_gid[i]));
                         }
                     }
@@ -4161,7 +4267,9 @@ fn ic_put(w: &mut Bits, a: &[u32], lo: u32, hi: u32) {
     ic_put(w, &a[m + 1..], x + 1, hi);
 }
 
-/// Read what `ic_put` wrote of `out.len()` values within lo..=hi, from bit `pos`.
+/// Read what `ic_put` wrote of `out.len()` values within lo..=hi, from bit
+/// `pos`. (Bits of a corrupt file can say more than the bounds allow: each
+/// value is held to them, so there is room for the others.)
 fn ic_get(b: &[u8], pos: &mut usize, out: &mut [u32], lo: u32, hi: u32) {
     let n = out.len();
     if (hi - lo) as usize + 1 == n {
@@ -4172,8 +4280,9 @@ fn ic_get(b: &[u8], pos: &mut usize, out: &mut [u32], lo: u32, hi: u32) {
     }
     let m = n / 2;
     let low = lo + m as u32;
-    let k = width(hi - (n - 1 - m) as u32 - low);
-    let x = low + get_bits(b, *pos, k);
+    let room = hi - (n - 1 - m) as u32 - low;
+    let k = width(room);
+    let x = low + get_bits(b, *pos, k).min(room);
     *pos += k as usize;
     out[m] = x;
     let (left, right) = out.split_at_mut(m);
@@ -4183,6 +4292,25 @@ fn ic_get(b: &[u8], pos: &mut usize, out: &mut [u32], lo: u32, hi: u32) {
     if m + 1 < n {
         ic_get(b, pos, &mut right[1..], x + 1, hi);
     }
+}
+
+/// Whether `b` holds, from bit `pos` (moved past them), `n` values within
+/// lo..=hi as `ic_put` writes them: none past the end of `b`, nor past the
+/// room its bounds leave it.
+fn ic_ok(b: &[u8], pos: &mut usize, mut n: usize, mut lo: u32, hi: u32) -> bool {
+    while n > 0 && (hi - lo) as usize + 1 != n {
+        let m = n / 2;
+        let low = lo + m as u32;
+        let room = hi - (n - 1 - m) as u32 - low;
+        let k = width(room);
+        let v = get_bits(b, *pos, k);
+        *pos += k as usize;
+        if v > room || *pos > 8 * b.len() || (m > 0 && !ic_ok(b, pos, m, lo, low + v - 1)) {
+            return false;
+        }
+        (n, lo) = (n - 1 - m, low + v + 1);
+    }
+    true
 }
 
 /// Whether what `ic_put` wrote of `n` values within lo..=hi, from bit `pos`,
@@ -4196,8 +4324,9 @@ fn ic_has(b: &[u8], mut pos: usize, mut n: usize, mut lo: u32, mut hi: u32, x: u
         }
         let m = n / 2;
         let low = lo + m as u32;
-        let k = width(hi - (n - 1 - m) as u32 - low);
-        let v = low + get_bits(b, pos, k);
+        let room = hi - (n - 1 - m) as u32 - low;
+        let k = width(room);
+        let v = low + get_bits(b, pos, k).min(room);
         pos += k as usize;
         if x <= v {
             if x == v {
@@ -4238,6 +4367,57 @@ impl<'a> Ic<'a> {
         let z = get_bits(bytes, 0, 32).trailing_zeros();
         let len = (1 << z | get_bits(bytes, z as usize + 1, z)) as usize;
         Ic { len, n, skips: &[], bits: bytes, start: 2 * z as usize + 1 }
+    }
+
+    /// Whether `bytes` is a list `Postings::push` writes, of contents below
+    /// `n`: a count `new` can read, the skip entries that many need, and the
+    /// blocks, one after another to the last byte.
+    fn fits(bytes: &[u8], skips: bool, n: usize) -> bool {
+        if !Ic::shaped(bytes, skips, n) {
+            return false;
+        }
+        let ic = Ic::new(bytes, skips, n as u32);
+        let mut pos = ic.start;
+        for j in 0..ic.blocks() {
+            let (lo, at) = ic.start_of(j);
+            let (len, hi) = if j + 1 < ic.blocks() { (BLOCK - 1, ic.skip(j).0 - 1) } else { (ic.len - BLOCK * j, ic.n - 1) };
+            if at != pos || !ic_ok(ic.bits, &mut pos, len, lo, hi) {
+                return false;
+            }
+        }
+        // (No bit set past the last content's.)
+        pos.div_ceil(8) == ic.bits.len() && (pos.is_multiple_of(8) || ic.bits[pos / 8] >> (pos % 8) == 0)
+    }
+
+    /// Whether `bytes` starts with a count `new` can read, of 1 to `n`
+    /// contents, and holds the skip entries that many need, which leave each
+    /// block room for its contents below `n`.
+    fn shaped(bytes: &[u8], skips: bool, n: usize) -> bool {
+        let len = if skips {
+            let Some(c) = bytes.first_chunk::<4>() else { return false };
+            u32::from_le_bytes(*c) as usize
+        } else {
+            let z = get_bits(bytes, 0, 32).trailing_zeros();
+            if z >= 31 {
+                return false;
+            }
+            (1 << z | get_bits(bytes, z as usize + 1, z)) as usize
+        };
+        if !(1..=n).contains(&len) || !skips {
+            return (1..=n.min(BLOCK)).contains(&len);
+        }
+        let full = len.div_ceil(BLOCK) - 1;
+        let Some(table) = bytes[4..].get(..8 * full) else { return false };
+        // The least content the next block can hold.
+        let mut lo = 0;
+        for e in table.as_chunks::<8>().0 {
+            let last = u32::from_le_bytes(*e.first_chunk().unwrap()) as usize;
+            if last >= n || last + 1 < lo + BLOCK {
+                return false;
+            }
+            lo = last + 1;
+        }
+        lo + (len - BLOCK * full) <= n
     }
 
     fn blocks(&self) -> usize {
@@ -5102,6 +5282,231 @@ mod tests {
         assert!(paths.iter().any(|p| p.ends_with(b"good.txt")));
         assert!(paths.iter().any(|p| p.ends_with(b"bin.dat")), "a read that is not text was dropped");
         assert!(paths.iter().all(|p| !p.ends_with(b"bad.txt")), "a failed read was stored");
+    }
+
+    /// A corrupt segment is refused when it is opened: sizes that wrap
+    /// around, ids and offsets out of range, paths and lists cut short.
+    #[test]
+    fn corrupt_segment_is_refused() {
+        let d = std::env::temp_dir().join(format!("fsearch-segment-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let mut docs = Docs::default();
+        for i in 0..40 {
+            let (p, text) = (d.join(format!("f{i:02}.txt")), format!("common words, and number {i}\n"));
+            std::fs::write(&p, &text).unwrap();
+            docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+        }
+        docs.sort();
+        let seg = build_segment(&d, 1, &docs, 0..docs.len()).unwrap();
+        let good = seg.map.to_vec();
+        let load = |edit: &dyn Fn(&mut [u8])| {
+            let mut b = good.clone();
+            edit(&mut b);
+            std::fs::write(seg_path(&d, 2), b).unwrap();
+            std::panic::catch_unwind(|| Segment::load(&d, 2).map(|s| s.all_paths().count()))
+        };
+        // Bytes `at` of section `s` set to `v`.
+        let set = |s: S, at: usize, v: &[u8]| {
+            let at = seg.off[s as usize] + at;
+            load(&|b: &mut [u8]| b[at..at + v.len()].copy_from_slice(v))
+        };
+        let mut bad = Vec::new();
+        for f in 0..7 {
+            // Its section's length wraps to nearly nothing.
+            for v in [u64::MAX - 40, 1 << 62] {
+                bad.push((format!("field {f} {v:x}"), load(&|b: &mut [u8]| b[8 + 8 * f..16 + 8 * f].copy_from_slice(&v.to_le_bytes()))));
+            }
+        }
+        let (over, top) = (40u32.to_le_bytes(), 0xFFFF_FFF0u32.to_le_bytes());
+        for (name, s) in [("by_path", S::ByPath), ("by_rank", S::ByRank), ("by_gid", S::ByGid), ("own_doc", S::OwnDoc), ("by_hash", S::ByHash)] {
+            bad.push((name.into(), set(s, 0, &over)));
+        }
+        bad.push(("path_off".into(), set(S::PathOff, 4, &top)));
+        let short = (seg.paths_len as u64 - 1).to_le_bytes();
+        bad.push(("paths cut short".into(), load(&|b: &mut [u8]| b[8 + 8 * 3..16 + 8 * 3].copy_from_slice(&short))));
+        bad.push(("path length".into(), set(S::Paths, 1, &[0xFF, 0xFF, 0x7F])));
+        // The first path empty, the second taking its bytes too: all still
+        // decode, but one isn't a path.
+        let (at, first) = (seg.off[S::Paths as usize], seg.path(0).len());
+        let second = first + good[at + 2 + first + 1] as usize;
+        assert!((2..128).contains(&first) && second < 128 && good[at..at + 2] == [0, first as u8]);
+        bad.push(("empty path".into(), set(S::Paths, 0, &[0, 0, 0, second as u8, b'/'])));
+        bad.push(("path without a root".into(), set(S::Paths, 2, b"x")));
+        bad.push(("dict offset".into(), set(S::DictIdx, 4, &top)));
+        bad.push(("list offset".into(), set(S::DictIdx, 8, &top)));
+        bad.push(("dict".into(), set(S::Dict, 1, &[0xFF, 0xFF, 0x7F])));
+        bad.push(("bloom_off".into(), set(S::BloomOff, 4, &top)));
+        bad.push(("own_gid".into(), set(S::OwnGid, 0, &[0xFF; 4])));
+        let whole = load(&|_| {});
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(whole.unwrap(), Some(40), "a good one");
+        let kept: Vec<_> = bad.iter().filter(|(_, r)| !matches!(r, Ok(None))).map(|(n, r)| (n, r.is_err())).collect();
+        assert!(kept.is_empty(), "not refused (true: panicked): {kept:?}");
+    }
+
+    /// `n` files of distinct texts, all with "common" in them, as segment
+    /// `id` of `dir`.
+    fn common_segment(dir: &Path, id: u64, n: usize) -> Segment {
+        let files = dir.join(format!("files{id}"));
+        std::fs::create_dir_all(&files).unwrap();
+        let mut docs = Docs::default();
+        for i in 0..n {
+            let (p, text) = (files.join(format!("f{i:03}.txt")), format!("common words, {id} and number {i}\n"));
+            std::fs::write(&p, &text).unwrap();
+            docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+        }
+        docs.sort();
+        let seg = build_segment(dir, id, &docs, 0..n).unwrap();
+        assert!(seg.own_gid().iter().copied().eq(0..n as u32));
+        seg
+    }
+
+    /// Set entries of a segment file's u32 sections: (section, entry, value).
+    fn corrupt(dir: &Path, seg: &Segment, set: &[(S, usize, u32)]) {
+        let mut b = seg.map.to_vec();
+        for &(s, k, v) in set {
+            let at = seg.off[s as usize] + 4 * k;
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // (A new file: the old one is still mapped.)
+        std::fs::remove_file(seg_path(dir, seg.id)).unwrap();
+        std::fs::write(seg_path(dir, seg.id), b).unwrap();
+    }
+
+    /// Open the index as a reader does and find "common" in bulk: the
+    /// segments loaded, the candidates, and whether they were found in bulk.
+    fn dense_search(dir: &Path) -> std::thread::Result<(Vec<u64>, usize, bool)> {
+        std::panic::catch_unwind(|| {
+            let c = Content::open_shared(dir.to_path_buf());
+            let g = Grep::new("common", GrepMode::Literal).unwrap();
+            let found = c.candidates(&g.plan(), &Query::parse("", "/h").unwrap());
+            (c.segs.iter().map(|s| s.id).collect(), found.total, !found.dense.is_empty())
+        })
+    }
+
+    /// Two contents of a segment with one gid, which a dense search would
+    /// size its bits by: the segment is refused, and the search is safe. So
+    /// is one whose gids in order aren't, or are near the last there is.
+    #[test]
+    fn duplicate_gids_in_a_segment_are_refused() {
+        let d = std::env::temp_dir().join(format!("fsearch-dup-gids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let n = FIRST + 2;
+        let seg = common_segment(&d, 1, n);
+        std::fs::write(d.join("manifest"), "1\n").unwrap();
+        let good = dense_search(&d);
+        let mut bad = Vec::new();
+        // The last content's gid again a lone one, within the run before it,
+        // and the first's; then one that starts a run in the middle.
+        for (k, g) in [(n - 1, 1), (n - 1, 0), (n - 1, n as u32 - 2), (0, 1), (n / 2, 1)] {
+            corrupt(&d, &seg, &[(S::OwnGid, k, g)]);
+            bad.push((format!("content {k} has gid {g}"), dense_search(&d)));
+        }
+        corrupt(&d, &seg, &[(S::GidSorted, 0, n as u32)]);
+        bad.push(("gids out of order".into(), dense_search(&d)));
+        // Distinct, so it may load, but its sums must not wrap around.
+        let top = NONE - 1;
+        corrupt(&d, &seg, &[(S::OwnGid, n - 1, top), (S::DocGid, n - 1, top), (S::GidSorted, n - 1, top)]);
+        let high = std::panic::catch_unwind(|| Content::open_shared(d.clone()).segs.len());
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(good.unwrap(), (vec![1], n, true), "a good one, searched in bulk");
+        let kept: Vec<_> = bad.iter().filter(|(_, r)| !matches!(r, Ok((s, 0, false)) if s.is_empty())).map(|(what, r)| (what, r.is_err())).collect();
+        assert!(kept.is_empty(), "not refused (true: panicked): {kept:?}");
+        assert_eq!(high.ok(), Some(1), "a gid near the last");
+    }
+
+    /// Segments that own the same gids are all refused, as any of them may be
+    /// the corrupt one: a doc naming such a gid is indexed again, not taken
+    /// to hold another's text. The segments beside them stay.
+    #[test]
+    fn segments_sharing_gids_are_refused() {
+        let d = std::env::temp_dir().join(format!("fsearch-shared-gids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let n = FIRST + 2;
+        common_segment(&d, 1, n);
+        let (two, three) = (common_segment(&d, 2, 1), common_segment(&d, 3, 1));
+        // Gid `g` for the one doc of `seg` and its content.
+        let own = |seg: &Segment, g: u32| corrupt(&d, seg, &[S::OwnGid, S::DocGid, S::RankGid, S::GidSorted].map(|s| (s, 0, g)));
+        std::fs::write(d.join("manifest"), "1\n2\n3\n").unwrap();
+        own(&two, n as u32);
+        own(&three, n as u32 + 1);
+        let good = dense_search(&d);
+        own(&two, 1);
+        let shared = dense_search(&d);
+        // The shared gid in the last run, which the bits were sized by.
+        std::fs::write(d.join("manifest"), "1\n2\n").unwrap();
+        let last = dense_search(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(good.unwrap(), (vec![1, 2, 3], n + 2, true), "gids of their own");
+        assert_eq!([last.ok(), shared.ok()], [Some((vec![], 0, false)), Some((vec![3], 1, false))], "None: panicked");
+    }
+
+    /// A bitset's bits past the last content name contents that aren't there,
+    /// which a merge would follow: refused. So is an interpolative list cut
+    /// short, or changed to anything but another list, whole.
+    #[test]
+    fn corrupt_lists_stay_in_range() {
+        let d = std::env::temp_dir().join(format!("fsearch-lists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let mut docs = Docs::default();
+        for i in 0..9 {
+            let (p, text) = (d.join(format!("f{i}.txt")), format!("common words, and number {i}{i}{i}\n"));
+            std::fs::write(&p, &text).unwrap();
+            docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+        }
+        docs.sort();
+        let seg = build_segment(&d, 1, &docs, 0..docs.len()).unwrap();
+        assert_eq!(seg.nown, 9);
+        let mut b = seg.map.to_vec();
+        let (_, _, bits) = seg.entries_from(0).find(|&(_, f, _)| f & 1 != 0).unwrap();
+        let last = bits.as_ptr() as usize - seg.map.as_ptr() as usize + bits.len() - 1;
+        // Content 15 of 9.
+        b[last] |= 0x80;
+        std::fs::write(seg_path(&d, 2), &b).unwrap();
+        let padded = std::panic::catch_unwind(|| Segment::load(&d, 2).map(|s| merge(&d, 3, &[&s]).is_some()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(matches!(padded, Ok(None)), "panicked: {}", padded.is_err());
+
+        // One content of 256, without the 8 bits that say which.
+        assert!(!Ic::fits(&[0x01], false, 256));
+        // Interpolative lists: one content, a block of them, and two blocks.
+        for (n, step, count) in [(40, 7, 1), (2000, 17, 100), (2000, 9, 200)] {
+            let mut p = Postings::default();
+            p.push(n, 0, &(0..count).map(|i| i * step).collect::<Vec<u32>>());
+            let skips = p.offs[0] & SKIPS != 0;
+            assert_eq!(skips, count as usize > BLOCK);
+            assert!(Ic::fits(&p.post, skips, n));
+            for end in 0..p.post.len() {
+                assert!(!Ic::fits(&p.post[..end], skips, n), "{end} bytes of {}", p.post.len());
+            }
+            assert!(!Ic::fits(&[&p.post[..], &[0]].concat(), skips, n), "a byte too many");
+            for at in 0..p.post.len() {
+                for v in 1..=255 {
+                    let mut b = p.post.clone();
+                    b[at] ^= v;
+                    if !Ic::fits(&b, skips, n) {
+                        continue;
+                    }
+                    let (ic, mut out) = (Ic::new(&b, skips, n as u32), Vec::new());
+                    ic.decode_into(&mut out);
+                    assert!(out.is_sorted_by(|a, b| a < b) && out.iter().all(|&c| (c as usize) < n), "byte {at} ^ {v:#x}: {out:?}");
+                    let mut again = Postings::default();
+                    again.push(n, 0, &out);
+                    // (One too long for this form is a bitset when written.)
+                    assert!(again.offs[0] & BITSET != 0 || again.post == b, "byte {at} ^ {v:#x} is no list: {out:?}");
+                    let mut acc: Vec<u32> = vec![n as u32 / 2];
+                    List::Ic(ic).retain(&mut acc);
+                }
+            }
+        }
     }
 
     /// However many lines and however much around each a grep asks for, what
