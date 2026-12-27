@@ -1152,11 +1152,18 @@ fn split_words(s: &str) -> Vec<String> {
 
 fn range(v: &str, p: fn(&str) -> Option<u64>) -> Result<(u64, u64), String> {
     let bad = || format!("bad range {v}");
-    if let Some(r) = v.strip_prefix(">=").or(v.strip_prefix('>')) {
+    if let Some(r) = v.strip_prefix(">=") {
         return Ok((p(r).ok_or_else(bad)?, u64::MAX));
     }
-    if let Some(r) = v.strip_prefix("<=").or(v.strip_prefix('<')) {
+    // Strict bounds past the ends are empty, (1, 0).
+    if let Some(r) = v.strip_prefix('>') {
+        return Ok(p(r).ok_or_else(bad)?.checked_add(1).map_or((1, 0), |lo| (lo, u64::MAX)));
+    }
+    if let Some(r) = v.strip_prefix("<=") {
         return Ok((0, p(r).ok_or_else(bad)?));
+    }
+    if let Some(r) = v.strip_prefix('<') {
+        return Ok(p(r).ok_or_else(bad)?.checked_sub(1).map_or((1, 0), |hi| (0, hi)));
     }
     if let Some((a, b)) = v.split_once("..") {
         return Ok((p(a).ok_or_else(bad)?, p(b).ok_or_else(bad)?));
@@ -4163,6 +4170,18 @@ mod tests {
         let l = live();
         let q = Query::parse(&format!("limit:{} ab", usize::MAX), "/h").unwrap();
         assert_eq!(Searcher { live: &l }.search(&q).len(), 2);
+    }
+
+    /// Strict bounds leave the bound out: size:>5 and size:<5 don't take 5.
+    #[test]
+    fn strict_bounds() {
+        let size = |s| Query::parse(s, "/h").unwrap().size;
+        assert_eq!((size("size:>5"), size("size:<5")), ((6, u64::MAX), (0, 4)));
+        assert_eq!((size("size:>=5"), size("size:<=5")), ((5, u64::MAX), (0, 5)));
+        assert_eq!((range(">1h", parse_age), range("<1h", parse_age)), (Ok((3601, u64::MAX)), Ok((0, 3599))));
+        let hit = |s: &str, size| Query::parse(s, "/h").unwrap().match_path(b"/f", KIND_FILE, size, 1).is_some();
+        assert_eq!((hit("size:>0", 0), hit("size:>0", 1), hit("size:<100", 100), hit("size:<100", 99)), (false, true, false, true));
+        assert!(!hit("size:<0", 0));
     }
 
     /// Eight words, the most kept, are all of a u8's bits: a name matching
