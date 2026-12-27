@@ -3312,7 +3312,7 @@ impl Searcher<'_> {
             slots.iter().enumerate().fold(0, |m, (i, &s)| m | (allow[s as usize / 64] >> (s % 64) & 1) << i)
         };
         let (dot, app) = (idx.bitmap(crate::index::BM_DOT), idx.bitmap(crate::index::BM_APP));
-        let (joined, all) = (q.joined(), (1u8 << pos.len().min(8)).wrapping_sub(1));
+        let (joined, all) = (q.joined(), ((1u16 << pos.len().min(8)) - 1) as u8);
         // Name k is bit i of lane j of `per` (each token's
         // `TokenBits::words`). `re` is the task's own copy of `name_re`:
         // sharing one regex's cache pool across threads costs more than the
@@ -4163,6 +4163,24 @@ mod tests {
         let l = live();
         let q = Query::parse(&format!("limit:{} ab", usize::MAX), "/h").unwrap();
         assert_eq!(Searcher { live: &l }.search(&q).len(), 2);
+    }
+
+    /// Eight words, the most kept, are all of a u8's bits: a name matching
+    /// them all is seen to (and gets what spelling them out adds).
+    #[test]
+    fn eight_words_fill_the_mask() {
+        let names = b"ab_cd_ef_gh_ij_kl_mn_op.rs";
+        let ent = RawEnt { name_off: 0, name_len: names.len() as u16, kind: KIND_FILE, size: 1, mtime: 1, child: NONE };
+        let l = Live::new(Index::build(vec![Listing { id: 0, names: names.to_vec(), ents: vec![ent], failed: false }], 0, 0, b"/h"));
+        let score = |s: &str| {
+            let q = Query::parse(s, "/h").unwrap();
+            let pos: Vec<&Token> = q.tokens.iter().collect();
+            let table = Searcher { live: &l }.score_names(&q, &pos, &[], None, None);
+            (0..l.base.u as u32).filter_map(|k| table.get(k)).map(|h| (h.bits, h.score)).max().unwrap()
+        };
+        let (in_order, shuffled) = (score("ab cd ef gh ij kl mn op"), score("cd ab ef gh ij kl mn op"));
+        assert_eq!((in_order.0, shuffled.0), (0xFF, 0xFF));
+        assert_eq!(in_order.1 - shuffled.1, 100);
     }
 
     /// An age past what a u32 of seconds holds (136 years) is older than
