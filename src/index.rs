@@ -238,8 +238,7 @@ fn unpack(p: &[u8]) -> Name<'static> {
         i += 1;
         let (k, digits, uuid) = match h {
             0..=0x7F => {
-                let Some(lit) = p.get(i..i + h) else { break };
-                v.extend_from_slice(lit);
+                v.extend_from_slice(&p[i..i + h]);
                 i += h;
                 continue;
             }
@@ -247,13 +246,11 @@ fn unpack(p: &[u8]) -> Name<'static> {
             0xC0..=0xFD => (h - 0xBF, UPPER, false),
             _ => (32, if h == 0xFE { LOWER } else { UPPER }, true),
         };
-        // A corrupt name may end early: what is there.
-        let Some(bytes) = p.get(i..i + k.div_ceil(2)) else { break };
         for j in 0..k {
             if uuid && matches!(j, 8 | 12 | 16 | 20) {
                 v.push(b'-');
             }
-            let b = bytes[j / 2];
+            let b = p[i + j / 2];
             v.push(digits[(if j % 2 == 0 { b >> 4 } else { b & 15 }) as usize]);
         }
         i += k.div_ceil(2);
@@ -441,7 +438,7 @@ impl Index {
     /// in the table (names with such an extension have to be read).
     pub fn ext_slot(&self, e: &[u8]) -> u8 {
         let t = self.ext_table();
-        (1..255).find(|&i| t[i][0] as usize == e.len() && t[i].get(1..1 + e.len()) == Some(e)).unwrap_or(255) as u8
+        (1..255).find(|&i| t[i][0] as usize == e.len() && &t[i][1..1 + e.len()] == e).unwrap_or(255) as u8
     }
     // Per ZONE entries: what a filter on size, mtime or kind can skip.
     sec!(zones, Sec::Zones, Zone, zones_len);
@@ -907,24 +904,19 @@ impl Index {
         let f: Vec<u64> =
             [n, d, u, stored.len(), event_id as usize, synced_at as usize, nblocks, shift].into_iter().chain(run_words).map(|v| v as u64).collect();
         m[..HDR].copy_from_slice(&header(MAGIC, &f));
-        Index::from_map(m.make_read_only().unwrap(), false).unwrap()
+        Index::from_map(m.make_read_only().unwrap()).unwrap()
     }
 
-    /// The index in `map`; `check`: whether to check its sections too (see
-    /// `valid`), which a just-built one needs not.
-    fn from_map(map: Mmap, check: bool) -> Option<Index> {
+    fn from_map(map: Mmap) -> Option<Index> {
         let f = fields::<15>(&map, MAGIC)?.map(|v| v as usize);
         let [n, d, u, names_len, event_id, synced_at, blocks, name_shift, ..] = f;
-        if n == 0 || d == 0 || u == 0 || name_shift >= 32 || blocks == 0 {
-            return None;
-        }
         let run_words: [usize; 7] = f[8..].try_into().unwrap();
-        let (off, total) = checked_layout(&checked_section_lens(n, d, u, names_len, blocks, name_shift, run_words)?)?;
+        let (off, total) = layout(&section_lens(n, d, u, names_len, blocks, name_shift, run_words));
         let words = u.div_ceil(64);
         if map.len() < total {
             return None;
         }
-        let idx = Index {
+        Some(Index {
             n,
             d,
             u,
@@ -947,79 +939,7 @@ impl Index {
             counts: std::sync::OnceLock::new(),
             top_prior: std::sync::OnceLock::new(),
             by_key: std::sync::OnceLock::new(),
-        };
-        (!check || idx.valid()).then_some(idx)
-    }
-
-    /// Whether every id in the sections is in range and the tree has the
-    /// shape every build gives it, which the readers trust: no read goes out
-    /// of bounds, and no walk up, `path` or `memo_plan` can loop.
-    fn valid(&self) -> bool {
-        let (n, d, u) = (self.n, self.d, self.u);
-        // Runs: word offsets ascending from past the header, at most 32 bits
-        // a value, ending where the header says.
-        let runs = [(Sec::Size, n), (Sec::Mtime, n), (Sec::DirEntry, d), (Sec::DirStart, d), (Sec::DirLen, d), (Sec::DirEnd, d), (Sec::DirParent, d)];
-        let runs_ok = runs.into_iter().zip(self.run_words).all(|((s, len), words)| {
-            let (p, nr) = (&self.map[self.off[s as usize]..], len.div_ceil(64));
-            let at = |r: usize| (word(p, r * 8) >> 32) as usize;
-            at(0) == nr + 1 && at(nr) == nr + 1 + words && (0..nr).all(|r| at(r) <= at(r + 1) && at(r + 1) - at(r) <= 32)
-        });
-        // Parent: entry 0 starts a block, ranks count the starts before
-        // each word, `blocks` in all, none past n.
-        let (bits, rank) = (self.parent_bits(), self.parent_rank());
-        let parents_ok = bits[0] & 1 == 1
-            && (n % 64 == 0 || bits[n / 64] >> (n % 64) == 0)
-            && rank[0] == 0
-            && (1..self.n64).into_par_iter().with_min_len(1 << 12).all(|w| rank[w] as u64 == rank[w - 1] as u64 + bits[w - 1].count_ones() as u64)
-            && rank[self.n64 - 1] as usize + bits[self.n64 - 1].count_ones() as usize == self.blocks;
-        let (en, eo, ne) = (self.ent_names(), self.bits(Sec::NameEntsOff, width(n + 1)), self.bits(Sec::NameEnts, width(n)));
-        let names_ok =
-            (0..u).into_par_iter().with_min_len(1 << 12).all(|k| matches!(self.name_span(k as u32), (a, b) if a <= b && b <= self.names_len))
-                && (0..n).into_par_iter().with_min_len(1 << 12).all(|i| (en.get(i) as usize) < u)
-                && eo.get(0) == 0
-                && eo.get(u) as usize == n
-                && (0..u).into_par_iter().with_min_len(1 << 12).all(|k| eo.get(k) <= eo.get(k + 1))
-                && (0..n).into_par_iter().with_min_len(1 << 12).all(|j| (ne.get(j) as usize) < n);
-        if !(runs_ok && parents_ok && names_ok) {
-            return false;
-        }
-        // The tree: folder 0 is entry 0, its block right after it and its
-        // subtree everything; each folder's entry is in its parent's block
-        // (so parents come first), folders ascend by entry, and each
-        // subtree is its block, then its child folders' subtrees in order.
-        let (de, ds, dl, dend, dp) =
-            (self.dir_entries(), self.runs(Sec::DirStart), self.runs(Sec::DirLen), self.runs(Sec::DirEnd), self.dir_parents());
-        let (map, bit) = (self.bits(Sec::ParentMap, width(d)), |i: usize| bits[i / 64] >> (i % 64) & 1 == 1);
-        let dir_ok = |k: usize| {
-            let (e, s, l, end) = (de.get(k) as u64, ds.get(k) as u64, dl.get(k) as u64, dend.get(k) as u64);
-            if !(e < s && s + l <= end && end <= n as u64) {
-                return false;
-            }
-            // A block of children is exactly one Parent block, mapped to k.
-            let (s, l) = (s as usize, l as usize);
-            if l > 0
-                && !(bit(s) && map.get(self.block_of(s)) as usize == k && self.block_of(s + l - 1) == self.block_of(s) && (s + l == n || bit(s + l)))
-            {
-                return false;
-            }
-            if k == 0 {
-                return e == 0 && s == 1 && end == n as u64 && dp.get(0) == 0 && (l > 0 || n == 1);
-            }
-            let p = dp.get(k) as usize;
-            if !(p < k && de.get(k - 1) < de.get(k)) {
-                return false;
-            }
-            let (ps, pe) = (ds.get(p) as usize, ds.get(p) as usize + dl.get(p) as usize);
-            let first = k == 1 || dp.get(k - 1) as usize != p;
-            let last = k + 1 == d || dp.get(k + 1) as usize != p;
-            (ps..pe).contains(&(e as usize)) && s == if first { pe } else { dend.get(k - 1) as usize } && (!last || end == dend.get(p) as u64)
-        };
-        // Every block but the root's own is one folder's, so blocks tile
-        // 1..n, and the tiling above leaves childless folders no room past
-        // their own block.
-        map.get(0) == 0
-            && (0..d).into_par_iter().with_min_len(1 << 12).map(|k| dir_ok(k).then_some((dl.get(k) > 0) as usize)).sum::<Option<usize>>()
-                == Some(self.blocks - 1)
+        })
     }
 
     /// Write atomically (tmp + rename), stamping the current event id.
@@ -1045,7 +965,7 @@ impl Index {
 
     pub fn load(path: &Path) -> Option<Index> {
         let f = std::fs::File::open(path).ok()?;
-        Index::from_map(unsafe { Mmap::map(&f) }.ok()?, true)
+        Index::from_map(unsafe { Mmap::map(&f) }.ok()?)
     }
 
     pub fn bytes(&self) -> usize {
@@ -1093,18 +1013,13 @@ pub(crate) fn fields<const N: usize>(b: &[u8], magic: &[u8; 8]) -> Option<[u64; 
 
 /// Section offsets for these lengths, and the file size.
 pub(crate) fn layout<const N: usize>(lens: &[usize; N]) -> ([usize; N], usize) {
-    checked_layout(lens).expect("layout overflow")
-}
-
-/// `layout` for lengths read from a file: None if they overflow.
-pub(crate) fn checked_layout<const N: usize>(lens: &[usize; N]) -> Option<([usize; N], usize)> {
     let mut off = [0usize; N];
     let mut at = HDR;
     for (k, &l) in lens.iter().enumerate() {
         off[k] = at;
-        at = at.checked_add(l)?.checked_add(63)? & !63;
+        at = (at + l + 63) & !63;
     }
-    Some((off, at))
+    (off, at)
 }
 
 pub(crate) fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
@@ -1184,44 +1099,16 @@ impl NameInfo {
 
 /// Section lengths: `blocks` entries in ParentMap, 2^`shift` names per
 /// NameBase entry, `w` words in the `Runs` (see `Index::run_words`).
+#[rustfmt::skip]
 fn section_lens(n: usize, d: usize, u: usize, names_len: usize, blocks: usize, shift: usize, w: [usize; 7]) -> [usize; NSEC] {
-    checked_section_lens(n, d, u, names_len, blocks, shift, w).expect("section_lens overflow")
-}
-
-/// `section_lens` for a header read from a file: None if they overflow.
-fn checked_section_lens(n: usize, d: usize, u: usize, names_len: usize, blocks: usize, shift: usize, w: [usize; 7]) -> Option<[usize; NSEC]> {
     let n64 = n.div_ceil(64);
-    let u1 = u.checked_add(1)?;
-    let n1 = n.checked_add(1)?;
-    let step = 1usize.checked_shl(u32::try_from(shift).ok()?)?;
-    let runs = |len: usize, words: usize| len.div_ceil(64).checked_add(1)?.checked_add(words)?.checked_mul(8)?.checked_add(8);
-    let z = n.div_ceil(ZONE).checked_mul(std::mem::size_of::<Zone>())?;
-    Some([
-        u.div_ceil(64).checked_mul(NBITMAPS)?.checked_mul(8)?,
-        u1.div_ceil(step).checked_mul(4)?,
-        u1.checked_mul(2)?,
-        names_len,
-        checked_bits_len(n, width(u))?,
-        checked_bits_len(n, 4)?,
-        n64.checked_mul(8)?,
-        n64.checked_mul(4)?,
-        checked_bits_len(blocks, width(d))?,
-        runs(n, w[0])?,
-        runs(n, w[1])?,
-        runs(d, w[2])?,
-        runs(d, w[3])?,
-        runs(d, w[4])?,
-        runs(d, w[5])?,
-        d,
-        runs(d, w[6])?,
-        checked_bits_len(u1, width(n1))?,
-        checked_bits_len(n, width(n))?,
-        u,
-        u.checked_mul(4)?,
-        u,
-        256 * 16,
-        z,
-    ])
+    let runs = |len: usize, words: usize| (len.div_ceil(64) + 1 + words) * 8 + 8;
+    let z = n.div_ceil(ZONE) * std::mem::size_of::<Zone>();
+    [
+        u.div_ceil(64) * NBITMAPS * 8, (u + 1).div_ceil(1 << shift) * 4, (u + 1) * 2, names_len, bits_len(n, width(u)), bits_len(n, 4),
+        n64 * 8, n64 * 4, bits_len(blocks, width(d)), runs(n, w[0]), runs(n, w[1]), runs(d, w[2]), runs(d, w[3]), runs(d, w[4]),
+        runs(d, w[5]), d, runs(d, w[6]), bits_len(u + 1, width(n + 1)), bits_len(n, width(n)), u, u * 4, u, 256 * 16, z,
+    ]
 }
 
 /// The first i below `n` where `before(i)` is false (it holds up to some i).
@@ -1270,8 +1157,8 @@ fn read(p: &[u8], b: usize, w: u32) -> u32 {
     ((word(p, b / 8) >> (b % 8)) & ((1 << w) - 1)) as u32
 }
 
-fn checked_bits_len(len: usize, w: u32) -> Option<usize> {
-    len.checked_mul(w as usize)?.div_ceil(8).checked_add(8)
+fn bits_len(len: usize, w: u32) -> usize {
+    (len * w as usize).div_ceil(8) + 8
 }
 
 /// Write `v` into zeroed `out` as `Bits` of width `w`.
@@ -1294,8 +1181,7 @@ impl Runs<'_> {
     #[inline(always)]
     pub fn get(self, i: usize) -> u32 {
         let (lo, s, w) = self.run(i / 64);
-        // (Wraps only in a corrupt file, which `valid` then refuses.)
-        lo.wrapping_add(read(self.0, s * 64 + i % 64 * w as usize, w))
+        lo + read(self.0, s * 64 + i % 64 * w as usize, w)
     }
 
     /// Run `r`'s minimum.
@@ -1548,80 +1434,5 @@ mod tests {
         let mut p = Vec::new();
         idx.path(idx.n - 1, &mut p);
         assert_eq!(p, b"/d".repeat(301));
-    }
-
-    /// Two files under `/`, one header field replaced.
-    fn with_field(field: usize, v: u64) -> Option<Index> {
-        let ent = |off| RawEnt { name_off: off, name_len: 1, kind: 0, size: 0, mtime: 0, child: NONE };
-        let idx = Index::build(vec![Listing { id: 0, names: b"ab".to_vec(), ents: vec![ent(0), ent(1)], failed: false }], 0, 0, b"/h");
-        let path = std::env::temp_dir().join(format!("fsearch-header-{}-{field}-{v}.bin", std::process::id()));
-        let mut b = idx.map.to_vec();
-        b[8 + field * 8..][..8].copy_from_slice(&v.to_le_bytes());
-        std::fs::write(&path, b).unwrap();
-        let got = std::panic::catch_unwind(|| Index::load(&path));
-        let _ = std::fs::remove_file(&path);
-        got.expect("loading panicked")
-    }
-
-    /// A header whose section sizes wrap around, or can't be, is refused.
-    #[test]
-    fn corrupt_header_is_refused() {
-        // Fields: n, d, u, names_len, .., blocks (6), name_shift, run words.
-        for f in [0, 1, 2, 3, 6, 8, 14] {
-            assert!(with_field(f, u64::MAX - 40).is_none(), "field {f} near the top");
-        }
-        for f in [0, 1, 2, 6] {
-            assert!(with_field(f, 0).is_none(), "field {f} zero");
-        }
-        assert!(with_field(7, 64).is_none(), "shift");
-        assert!(with_field(4, 7).is_some_and(|i| i.event_id == 7), "a good one");
-    }
-
-    /// Any one byte of a small index changed: it is refused, or loads and
-    /// can be walked, never a panic.
-    #[test]
-    fn corrupt_sections_never_panic() {
-        // / holds a, c, f; /a holds b, g; /a/b holds h; /c holds i.
-        let lst = |id, names: &[(&str, u32)]| {
-            let mut l = Listing { id, ..Default::default() };
-            for &(nm, child) in names {
-                let kind = if child == NONE { KIND_FILE } else { KIND_DIR };
-                l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: nm.len() as u16, kind, size: 0, mtime: 0, child });
-                l.names.extend_from_slice(nm.as_bytes());
-            }
-            l
-        };
-        let (h, i) = ("0123456789abcdef0123456789abcdef.txt", "i.rs");
-        let ls =
-            vec![lst(0, &[("a", 1), ("c", 3), ("f", NONE)]), lst(1, &[("b", 2), ("g", NONE)]), lst(2, &[(h, NONE)]), lst(3, &[(i, NONE)])];
-        let idx = Index::build(ls, 0, 0, b"/h");
-        let reload = |edit: &dyn Fn(&mut [u8])| {
-            let mut m = MmapMut::map_anon(idx.map.len()).unwrap();
-            m.copy_from_slice(&idx.map);
-            edit(&mut m);
-            Index::from_map(m.make_read_only().unwrap(), true)
-        };
-        let walk = |x: &Index| {
-            let mut p = Vec::new();
-            (0..x.n).for_each(|e| x.path(e, &mut p));
-            (0..x.u as u32).for_each(|k| assert!(x.ents(k).all(|e| (e as usize) < x.n)));
-            (x.memo_plan(), x.lookup(b"/a/b"), x.ext_slot(b"rs"), x.ext_slot(b"01234567890123456789"));
-        };
-        walk(&reload(&|_| {}).expect("a good one"));
-        // The ids and offsets readers follow: all but the bitmaps, extension
-        // slots and zones.
-        let (from, to) = (idx.off[Sec::NameBase as usize], idx.off[Sec::NamePrior as usize]);
-        let mut refused = 0;
-        for at in from..to {
-            for v in [0xFF, 0x01, 0x80] {
-                match reload(&|m: &mut [u8]| m[at] ^= v) {
-                    Some(x) => walk(&x),
-                    None => refused += 1,
-                }
-            }
-        }
-        assert!(refused > 100, "{refused}");
-        // An extension longer than its slot.
-        walk(&reload(&|m: &mut [u8]| m[idx.off[Sec::Exts as usize] + 16] = 20).unwrap());
     }
 }
