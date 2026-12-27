@@ -31,6 +31,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 /// Largest file indexed outside git repos.
@@ -2832,7 +2833,7 @@ impl Content {
             let (a, c) = self.content_of(s.doc_gid()[d as usize])?;
             self.segs[a].may_contain(c, &probes).then(|| s.path(d)).filter(|p| read.is_empty() || !read.contains(p.as_slice())).map(Into::into)
         };
-        let t = std::time::Instant::now();
+        let (t, held) = (std::time::Instant::now(), AtomicUsize::new(0));
         let limit = filt.limit;
         // A later page passes over the candidates the pages before read.
         let mut skip = g.skip;
@@ -2843,7 +2844,7 @@ impl Content {
         };
         let (mut r, done) = match fresh.len() {
             0 => (GrepResult { complete: true, ..Default::default() }, 0),
-            n => verify_from(g, from(n), n, limit, Reading::Fresh, t, |i| Some(fresh[i].as_slice().into())),
+            n => verify_from(g, from(n), n, limit, Reading::Fresh, t, &held, |i| Some(fresh[i].as_slice().into())),
         };
         // Then most searches are done within the best few hundred
         // candidates: rank those first, and the rest only if reading gets
@@ -2856,7 +2857,7 @@ impl Content {
         };
         if r.files.len() < limit && done == fresh.len() && r.complete {
             let best = take_best(&mut per);
-            let (more, done) = verify_from(g, from(best.len()), best.len(), limit - r.files.len(), Reading::Index, t, |i| path(&best[i]));
+            let (more, done) = verify_from(g, from(best.len()), best.len(), limit - r.files.len(), Reading::Index, t, &held, |i| path(&best[i]));
             add(&mut r, more, fresh.len());
             if r.files.len() < limit && done == best.len() && r.complete && best.len() < total {
                 // Then the next best few thousand, and the others only if
@@ -2876,7 +2877,7 @@ impl Content {
                         rest[at..].par_sort_unstable();
                     }
                     let f = at + from(end - at);
-                    let (more, done) = verify_from(g, f, end, limit - r.files.len(), Reading::Index, t, |i| path(&rest[i]));
+                    let (more, done) = verify_from(g, f, end, limit - r.files.len(), Reading::Index, t, &held, |i| path(&rest[i]));
                     add(&mut r, more, fresh.len() + best.len());
                     if r.files.len() >= limit || done < end || !r.complete {
                         break;
@@ -3360,8 +3361,8 @@ pub fn grep_unindexed(g: &Grep, mut docs: Docs, filt: &Query) -> GrepResult {
         .collect();
     order.sort_unstable();
     let n = order.len();
-    let mut r =
-        verify_from(g, g.skip.min(n), n, filt.limit, Reading::Scan, std::time::Instant::now(), |k| Some(docs.path(order[k].1 as usize).into())).0;
+    let (t, held) = (std::time::Instant::now(), AtomicUsize::new(0));
+    let mut r = verify_from(g, g.skip.min(n), n, filt.limit, Reading::Scan, t, &held, |k| Some(docs.path(order[k].1 as usize).into())).0;
     r.next = r.next.filter(|&x| x < n);
     r
 }
@@ -3662,10 +3663,11 @@ impl FileMatches {
     }
 }
 
+/// What a line takes besides its text (a String), or a range, about.
+const EACH: usize = 32;
+
 /// One matched line's part of `FileMatches::bytes`.
 fn line_bytes(text: &str, h: &Hit) -> usize {
-    // (An empty line takes room too: a String, or a range.)
-    const EACH: usize = 32;
     let around: usize = h.before.iter().chain(&h.after).map(|l| l.len() + EACH).sum();
     text.len() + EACH + around + h.ranges.len() * EACH
 }
@@ -3702,7 +3704,8 @@ pub fn grep_file(g: &Grep, path: &[u8]) -> GrepResult {
 }
 
 fn verify_as(g: &Grep, paths: &[impl AsRef<[u8]> + Sync], limit: usize, how: Reading) -> GrepResult {
-    let mut r = verify_from(g, g.skip.min(paths.len()), paths.len(), limit, how, std::time::Instant::now(), |i| Some(paths[i].as_ref().into())).0;
+    let (t, held) = (std::time::Instant::now(), AtomicUsize::new(0));
+    let mut r = verify_from(g, g.skip.min(paths.len()), paths.len(), limit, how, t, &held, |i| Some(paths[i].as_ref().into())).0;
     r.next = r.next.filter(|&x| x < paths.len());
     r
 }
@@ -3734,8 +3737,11 @@ impl Reading {
 }
 
 /// `verify` over candidates `from..n`, `path(i)` giving the i-th, or None
-/// if the index already rules it out; the budget counts from `t`. Also
-/// returns how far it got through them.
+/// if the index already rules it out; the budget counts from `t`. `held`:
+/// what the matches of the whole search hold so far, over its stages (see
+/// `Grep::max_bytes`); files taken by when that is full are still read, for
+/// their first line at least. Also returns how far it got through them.
+#[allow(clippy::too_many_arguments)]
 fn verify_from<'a>(
     g: &Grep,
     from: usize,
@@ -3743,14 +3749,12 @@ fn verify_from<'a>(
     limit: usize,
     how: Reading,
     t: std::time::Instant,
+    held: &AtomicUsize,
     path: impl Fn(usize) -> Option<std::borrow::Cow<'a, [u8]>> + Sync,
 ) -> (GrepResult, usize) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let (scan, text) = (how.scan(), how.text_test());
     let (next, found, read, opening) = (AtomicUsize::new(from), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-    // What the matches so far hold (see `Grep::max_bytes`). Files taken by
-    // then are still read, for their first line at least.
-    let held = AtomicUsize::new(0);
     let hits = std::sync::Mutex::new(Vec::new());
     let work = || {
         // Files taken, each read before the thread stops (so all before
@@ -3779,13 +3783,11 @@ fn verify_from<'a>(
             let Some((i, p, f)) = taken.pop_front() else { break };
             read.fetch_add(1, Relaxed);
             mine += 1;
-            let left = g.max_bytes.saturating_sub(held.load(Relaxed));
             let m = match f {
-                Some(f) => f.and_then(|(file, size)| match_open(g, &p, file, size, text, left)),
-                None => match_file(g, &p, (!scan).then_some(&opening), text, left),
+                Some(f) => f.and_then(|(file, size)| match_open(g, &p, file, size, text, held)),
+                None => match_file(g, &p, (!scan).then_some(&opening), text, held),
             };
             if let Some(m) = m {
-                held.fetch_add(m.bytes(), Relaxed);
                 found.fetch_add(1, Relaxed);
                 hits.lock().unwrap().push((i, m));
             }
@@ -3813,7 +3815,7 @@ fn verify_from<'a>(
     hits.sort_unstable_by_key(|h| h.0);
     hits.truncate(limit);
     let done = next.into_inner().min(n);
-    let full = held.into_inner() >= g.max_bytes;
+    let full = held.load(Relaxed) >= g.max_bytes;
     let complete = (done == n || hits.len() >= limit) && !full;
     // The next page: past the last file shown, or where reading stopped.
     let more = if hits.len() >= limit { hits.last().map(|h| h.0 + 1) } else { (done < n || full).then_some(done) };
@@ -3830,16 +3832,16 @@ thread_local! {
 const READ_BUF_MAX: u64 = 1 << 20;
 
 /// A file's matches (see `matches_in`).
-fn match_file(g: &Grep, path: &[u8], opening: Option<&std::sync::atomic::AtomicUsize>, text: bool, left: usize) -> Option<FileMatches> {
+fn match_file(g: &Grep, path: &[u8], opening: Option<&AtomicUsize>, text: bool, held: &AtomicUsize) -> Option<FileMatches> {
     let (file, size) = match opening {
         Some(at) => open_gated(path, at),
         None => open_sized(path),
     }?;
-    match_open(g, path, file, size, text, left)
+    match_open(g, path, file, size, text, held)
 }
 
 /// `match_file` on a file opened at `size` bytes.
-fn match_open(g: &Grep, path: &[u8], mut file: std::fs::File, size: u64, text: bool, left: usize) -> Option<FileMatches> {
+fn match_open(g: &Grep, path: &[u8], mut file: std::fs::File, size: u64, text: bool, held: &AtomicUsize) -> Option<FileMatches> {
     use std::io::{Read, Seek};
     if size > MAX_REPO_FILE {
         return None;
@@ -3859,53 +3861,61 @@ fn match_open(g: &Grep, path: &[u8], mut file: std::fs::File, size: u64, text: b
             }
         }
         if n <= size as usize {
-            return matches_in(g, path, &map[..n], text, left);
+            return matches_in(g, path, &map[..n], text, held);
         }
         file.rewind().ok()?;
     }
     READ_BUF.with_borrow_mut(|buf| {
         buf.clear();
         file.take(MAX_REPO_FILE + 1).read_to_end(buf).ok()?;
-        matches_in(g, path, buf, text, left)
+        matches_in(g, path, buf, text, held)
     })
 }
 
 /// The matching lines of a file's text (None if it's past the size limit,
 /// or not text: a NUL byte in its first 8 KB, or with `text`, the content
-/// build's whole test, decided only for a file that matched). `left`: see
+/// build's whole test, decided only for a file that matched). `held`: see
 /// `lines_at`.
-fn matches_in(g: &Grep, path: &[u8], buf: &[u8], text: bool, left: usize) -> Option<FileMatches> {
+fn matches_in(g: &Grep, path: &[u8], buf: &[u8], text: bool, held: &AtomicUsize) -> Option<FileMatches> {
     if buf.len() as u64 > MAX_REPO_FILE || memchr::memchr(0, &buf[..buf.len().min(8192)]).is_some() {
         return None;
     }
     let (lines, hits) = match g.literal.as_ref().filter(|l| !l.needs_regex(buf)) {
-        Some(l) => lines_at(g, buf, left, l.starts(buf).map(|p| (p, p + l.len()))),
-        None => lines_at(g, buf, left, on_lines(g.re(), buf)),
-    };
-    (!lines.is_empty() && (!text || is_text(buf))).then(|| FileMatches { path: path.to_vec(), lines, hits })
+        Some(l) => lines_at(g, buf, text, held, l.starts(buf).map(|p| (p, p + l.len()))),
+        None => lines_at(g, buf, text, held, on_lines(g.re(), buf)),
+    }?;
+    (!lines.is_empty()).then(|| FileMatches { path: path.to_vec(), lines, hits })
 }
 
 /// The first `max_per_file` lines holding a match (by where matches start),
-/// numbered, as shown, and where the matches on them are; no more lines once
-/// they hold `left` bytes (`FileMatches::bytes`), but always the first, with
-/// nothing around it if none are left.
-fn lines_at(g: &Grep, buf: &[u8], left: usize, found: impl Iterator<Item = (usize, usize)>) -> (Vec<(usize, String)>, Vec<Hit>) {
+/// numbered, as shown, and where the matches on them are (None if there are
+/// none, or with `text`, `buf` isn't). Each line is counted in `held`, what
+/// the whole search's lines hold so far (`FileMatches::bytes`), as it is
+/// made: past `max_bytes` there are no more, but always the first, with
+/// nothing around it.
+#[allow(clippy::type_complexity)]
+fn lines_at(
+    g: &Grep,
+    buf: &[u8],
+    text: bool,
+    held: &AtomicUsize,
+    found: impl Iterator<Item = (usize, usize)>,
+) -> Option<(Vec<(usize, String)>, Vec<Hit>)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut found = found.peekable();
+    // (Told before any line is counted.)
+    if found.peek().is_none() || (text && !is_text(buf)) {
+        return None;
+    }
     let (mut lines, mut hits) = (Vec::<(usize, String)>::new(), Vec::<Hit>::new());
-    let (around, mut held) = (if left > 0 { (g.before, g.after) } else { (0, 0) }, 0);
     let (mut line_no, mut counted) = (1usize, 0usize);
     // The current line, as it is shown.
     let (mut ls, mut le, mut raw, mut utf8) = (0, 0, &buf[..0], true);
     for (start, end) in found {
         if hits.is_empty() || start > le {
-            if lines.len() >= g.max_per_file {
+            let full = held.load(Relaxed) >= g.max_bytes;
+            if lines.len() >= g.max_per_file || (full && !lines.is_empty()) {
                 break;
-            }
-            // (The line before is whole now.)
-            if let (Some((_, text)), Some(h)) = (lines.last(), hits.last()) {
-                held += line_bytes(text, h);
-                if held >= left {
-                    break;
-                }
             }
             line_no += memchr::memchr_iter(b'\n', &buf[counted..start]).count();
             counted = start;
@@ -3914,9 +3924,20 @@ fn lines_at(g: &Grep, buf: &[u8], left: usize, found: impl Iterator<Item = (usiz
             raw = &buf[ls..le.min(ls + 400)];
             let text = String::from_utf8_lossy(raw);
             utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
-            lines.push((line_no, text.trim_end().to_string()));
-            let (before, after) = (lines_before(buf, ls, around.0), lines_after(buf, le, around.1));
-            hits.push(Hit { col: start - ls, before, after, ..Default::default() });
+            let text = text.trim_end().to_string();
+            let (before, after) = if full { Default::default() } else { (lines_before(buf, ls, g.before), lines_after(buf, le, g.after)) };
+            let mut hit = Hit { col: start - ls, before, after, ..Default::default() };
+            let bytes = line_bytes(&text, &hit);
+            // (Over by this line, or by what others made meanwhile: what is
+            // counted stays, so all see it is full.)
+            if held.fetch_add(bytes, Relaxed) + bytes > g.max_bytes {
+                if !lines.is_empty() {
+                    break;
+                }
+                (hit.before, hit.after) = Default::default();
+            }
+            lines.push((line_no, text));
+            hits.push(hit);
         }
         // Offsets in the shown text (past invalid UTF-8, after its replacements).
         let text = &lines.last().unwrap().1;
@@ -3925,10 +3946,11 @@ fn lines_at(g: &Grep, buf: &[u8], left: usize, found: impl Iterator<Item = (usiz
         let hit = hits.last_mut().unwrap();
         if start - ls < raw.len() {
             hit.ranges.push((a, b.max(a)));
+            held.fetch_add(EACH, Relaxed);
         }
         hit.def |= g.defs && defined_at(buf, start, end - start);
     }
-    (lines, hits)
+    Some((lines, hits))
 }
 
 /// A regex's matches as ripgrep finds them, each within its line: the lines
@@ -4996,7 +5018,7 @@ mod tests {
 
     /// The lines of `buf` a grep shows.
     fn lines(g: &Grep, buf: &[u8]) -> Vec<(usize, String)> {
-        matches_in(g, b"/f", buf, false, usize::MAX).map_or(Vec::new(), |f| f.lines)
+        matches_in(g, b"/f", buf, false, &AtomicUsize::new(0)).map_or(Vec::new(), |f| f.lines)
     }
 
     /// A zero-byte file is a document like any other (its recorded size is
@@ -5398,10 +5420,49 @@ mod tests {
         (g.before, g.after) = (0, 0);
         let all = verify(&g, &paths, 1000);
         let _ = std::fs::remove_dir_all(&d);
-        assert!((max..max + (100 << 10)).contains(&one) && !complete, "one file: {one}, complete: {complete}");
-        assert!(most < 2 * SCAN_READERS * max && early > 0, "{most} in a page, {early} of {pages} stopped early");
+        assert!((max - (100 << 10)..max + 1024).contains(&one) && !complete, "one file: {one}, complete: {complete}");
+        // (Past it, a bare line at most from each file taken by then.)
+        assert!(most < max + 200 * 512 && early > 0, "{most} in a page, {early} of {pages} stopped early");
         assert_eq!(got, paths, "each file once, over {pages} pages");
         assert!(all.complete && all.files.len() == 200 && all.files[0].lines.len() == 1000, "no bound");
+    }
+
+    /// A grep's bytes are its own, not each reader's, nor each stage's: many
+    /// big files read at once, some changed since the index read them.
+    #[test]
+    fn grep_bytes_are_shared() {
+        let d = std::env::temp_dir().join(format!("fsearch-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let mut docs = Docs::default();
+        let mut paths = Vec::new();
+        for i in 0..16 {
+            let (p, text) = (d.join(format!("f{i:02}.txt")), format!("needle {}\n", "x".repeat(400)).repeat(1000));
+            std::fs::write(&p, &text).unwrap();
+            docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+            paths.push(p.as_os_str().as_bytes().to_vec());
+        }
+        docs.sort();
+        let mut c = Content::open(d.join("idx"));
+        let id = c.alloc_id();
+        c.push(build_segment(&c.dir, id, &docs, 0..docs.len()).unwrap());
+        let mut g = Grep::new("needle", GrepMode::Literal).unwrap();
+        (g.budget, g.max_per_file, g.before, g.after, g.max_bytes) = (None, 10_000, 100, 100, 4 << 20);
+        let bytes = |r: &GrepResult| r.files.iter().map(FileMatches::bytes).sum::<usize>();
+        let q = Query::parse("", "/h").unwrap();
+        let scan = bytes(&verify(&g, &paths, 1000));
+        let index = bytes(&c.search(&g, &q));
+        // The changed file alone holds most of it, and fits.
+        g.max_per_file = 40;
+        let fresh = bytes(&c.search_with(&g, &q, &paths[..1]));
+        g.before = 0;
+        g.after = 0;
+        let all = c.search_with(&g, &q, &paths[..1]);
+        let _ = std::fs::remove_dir_all(&d);
+        let most = (4 << 20) + 16 * 512;
+        assert!(scan <= most && index <= most && fresh <= most, "scan {scan}, index {index}, with a changed file {fresh}, of {most}");
+        assert!(all.complete && all.files.len() == 16, "all fit");
     }
 
     /// Bits past the last doc in a `.dead` file (it is only ever written
