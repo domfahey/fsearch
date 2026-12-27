@@ -971,7 +971,9 @@ fn set_sizes(v: &Value, one: bool, g: &mut fsearch::Grep) {
 /// `git:` filters come back apart (see `Extras`).
 fn parse_request(v: &Value, home: &str) -> Result<(Query, Vec<(git::Sel, bool)>), String> {
     let (rest, sels) = take_git(v.get("q").and_then(Value::as_str).unwrap_or(""))?;
-    let mut q = Query::parse(&rest, home)?;
+    let cwd = v.get("cwd").and_then(Value::as_str).map(|c| String::from_utf8_lossy(&resolve(c, home, None)).into_owned());
+    let base = Some(cwd.as_deref().unwrap_or(home));
+    let mut q = Query::parse_at(&rest, home, base)?;
     if let Some(obj) = v.as_object() {
         for (k, val) in obj {
             if EXTRAS.contains(&k.as_str()) {
@@ -984,7 +986,7 @@ fn parse_request(v: &Value, home: &str) -> Result<(Query, Vec<(git::Sel, bool)>)
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                q.filter(k, &s, home)?;
+                q.filter_at(k, &s, home, base)?;
             }
         }
     }
@@ -1177,6 +1179,35 @@ mod tests {
         let abs = cwd.join("src/main.rs");
         assert_eq!(resolve(abs.to_str().unwrap(), home_s, None), abs.canonicalize().unwrap().as_os_str().as_bytes());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A relative `in:` is a folder of the request's cwd (else of home), not
+    /// of wherever the daemon was started.
+    #[test]
+    fn relative_scope_uses_the_request_cwd() {
+        let d = std::env::temp_dir().join(format!("fsearch-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for p in ["a", "b", "home"] {
+            // (The daemon's own cwd, here the repo, has a src too.)
+            std::fs::create_dir_all(d.join(p).join("src")).unwrap();
+        }
+        let d = d.canonicalize().unwrap();
+        let at = |p: &str| d.join(p).to_str().unwrap().to_string();
+        let home = at("home");
+        let scope = |v: Value| String::from_utf8(parse_request(&v, &home).unwrap().0.scope.unwrap()).unwrap();
+        let mut got = Vec::new();
+        for p in ["a", "b"] {
+            got.push((scope(json!({"q": "in:src main", "cwd": at(p)})), at(&format!("{p}/src"))));
+            got.push((scope(json!({"q": "main", "in": "src", "cwd": at(p)})), at(&format!("{p}/src"))));
+            got.push((scope(json!({"q": "in:. main", "cwd": at(p)})), at(p)));
+            got.push((scope(json!({"q": "in:~/src main", "cwd": at(p)})), at("home/src")));
+            got.push((scope(json!({"q": format!("in:{} main", at("b/src")), "cwd": at(p)})), at("b/src")));
+        }
+        got.push((scope(json!({"q": "in:src main"})), at("home/src")));
+        let _ = std::fs::remove_dir_all(&d);
+        for (got, want) in got {
+            assert_eq!(got, want);
+        }
     }
 
     /// A deleted path still matches `git:modified`. A missing modified path does not.

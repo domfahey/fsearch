@@ -438,13 +438,19 @@ impl Query {
     /// filters are `ext: type: kind: in: size: mtime: re: path: limit:
     /// grep: regex: sym:`.
     pub fn parse(s: &str, home: &str) -> Result<Query, String> {
-        let mut q = Query::parse_form(s, home)?;
+        Query::parse_at(s, home, None)
+    }
+
+    /// `parse`, a relative `in:` being a folder of `base` (None: of the
+    /// process's own cwd).
+    pub fn parse_at(s: &str, home: &str, base: Option<&str>) -> Result<Query, String> {
+        let mut q = Query::parse_form(s, home, base)?;
         // An accented word may be stored composed (as keyboards type it) or
         // decomposed ("é" as "e" and U+0301, as HFS+ and some apps write
         // names): its other form is searched too.
         if !s.is_ascii()
             && let Some(o) = other_form(s)
-            && let Ok(oq) = Query::parse_form(&o, home)
+            && let Ok(oq) = Query::parse_form(&o, home, base)
             && oq.tokens.len() == q.tokens.len()
         {
             q.alt = Some(oq.tokens);
@@ -452,11 +458,11 @@ impl Query {
         Ok(q)
     }
 
-    fn parse_form(s: &str, home: &str) -> Result<Query, String> {
+    fn parse_form(s: &str, home: &str, base: Option<&str>) -> Result<Query, String> {
         let mut q = Query { size: (0, u64::MAX), mtime: (0, u32::MAX), limit: 50, ..Default::default() };
         for word in split_words(s) {
             if let Some((k, v)) = word.split_once(':')
-                && q.filter(k, v, home)?
+                && q.filter_at(k, v, home, base)?
             {
                 continue;
             }
@@ -575,6 +581,11 @@ impl Query {
 
     /// Apply filter `k:v`; false if `k` is not a filter name.
     pub fn filter(&mut self, k: &str, v: &str, home: &str) -> Result<bool, String> {
+        self.filter_at(k, v, home, None)
+    }
+
+    /// `filter`, with `base` as `parse_at` takes it.
+    pub fn filter_at(&mut self, k: &str, v: &str, home: &str, base: Option<&str>) -> Result<bool, String> {
         match k {
             "ext" => self.exts.extend(v.split(',').map(|e| e.trim_start_matches('.').to_ascii_lowercase().into_bytes())),
             "type" => {
@@ -604,7 +615,10 @@ impl Query {
                 })
             }
             "in" => {
-                let p = expand_home(v, home);
+                let mut p = expand_home(v, home);
+                if let Some(b) = base.filter(|_| !p.is_empty() && !p.starts_with('/')) {
+                    p = format!("{}/{p}", b.trim_end_matches('/'));
+                }
                 self.scope = Some(real_path(p).trim_end_matches('/').as_bytes().to_vec());
             }
             "size" => self.size = range(v, parse_size)?,
