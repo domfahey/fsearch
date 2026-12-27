@@ -846,7 +846,7 @@ fn glob_exts(g: &str) -> Vec<Vec<u8>> {
 fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
     let engine = &cx.engine;
     let (mut q, sels) = parse_request(v, engine.home())?;
-    let x = Extras::parse(v, &mut q, sels, false, true, engine.home())?;
+    let mut x = Extras::parse(v, &mut q, sels, false, true, engine.home())?;
     let mode = match v.get("mode").and_then(Value::as_str) {
         Some("regex") => GrepMode::Regex,
         Some("symbol") => GrepMode::Symbol,
@@ -867,13 +867,12 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         (None, None) => return Err("grep needs a pattern".into()),
     };
     let file = v.get("file").and_then(Value::as_str).map(|f| String::from_utf8_lossy(&resolve(f, engine.home(), x.cwd.as_deref())).into_owned());
-    let num = |k: &str| v.get(k).and_then(Value::as_u64).map(|n| n as usize);
     set_sizes(v, file.is_some(), &mut g);
     if let Some(ms) = v.get("budget_ms").and_then(Value::as_u64) {
         g.budget = (ms > 0).then(|| Duration::from_millis(ms));
     }
     g.defs = v.get("defs").and_then(Value::as_bool).unwrap_or(false);
-    g.skip = num("cursor").unwrap_or(0);
+    g.skip = grep_skip(v, &mut x);
     let t = Instant::now();
     let source = |indexed| if indexed { "index" } else { "scan" };
     let (r, source, next) = if let Some(f) = &file {
@@ -954,6 +953,20 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         out["next"] = n.into();
     }
     Ok(out)
+}
+
+/// The candidates a grep's `cursor` passes over. One that `Extras` filters
+/// answers with a `next` that counts files shown: there `cursor` is the
+/// offset, unless `offset` is given too.
+fn grep_skip(v: &Value, x: &mut Extras) -> usize {
+    let cursor = v.get("cursor").and_then(Value::as_u64).map_or(0, |n| n as usize);
+    if x.plain() {
+        return cursor;
+    }
+    if v.get("offset").is_none() {
+        x.offset = cursor.min(MAX_FETCH);
+    }
+    0
 }
 
 /// How many lines a file (`one`: the one the request names), and how many
@@ -1150,6 +1163,26 @@ mod tests {
         assert!(is_content_query("search", &json!({"q": "main content:foo"})));
         assert!(is_content_query("grep", &json!({"q": "main"})));
         assert!(!is_content_query("search", &json!({"q": "main"})));
+    }
+
+    /// A grep's `next`, sent back as `cursor`, goes on where the page ended:
+    /// it counts candidates in a plain grep, files shown in a filtered one.
+    #[test]
+    fn grep_cursor_is_what_next_counted() {
+        let at = |extra: Value| {
+            let mut v = json!({"op": "grep", "pattern": "foo", "cwd": "/"});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (mut q, sels) = parse_request(&v, "/h").unwrap();
+            let mut x = Extras::parse(&v, &mut q, sels, false, true, "/h").unwrap();
+            (grep_skip(&v, &mut x), x.offset)
+        };
+        assert_eq!(at(json!({"cursor": 40})), (40, 0));
+        assert_eq!(at(json!({"cursor": 40, "glob": "*.rs"})), (40, 0), "part of the query");
+        assert_eq!(at(json!({"cursor": 10, "ignored": false})), (0, 10));
+        assert_eq!(at(json!({"cursor": 12, "glob": ["*.rs", "!tests/"]})), (0, 12));
+        assert_eq!(at(json!({"cursor": 10, "q": "git:modified"})), (0, 10));
+        assert_eq!(at(json!({"cursor": u64::MAX, "git": true})), (0, MAX_FETCH));
+        assert_eq!(at(json!({"cursor": 10, "offset": 20})), (0, 20), "the offset counts files too");
     }
 
     /// Routing, `git:` words and the query parser split a query alike: at
