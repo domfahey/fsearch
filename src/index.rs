@@ -1001,7 +1001,9 @@ impl Index {
                 && eo.get(u) as usize == n
                 && (0..u).into_par_iter().with_min_len(1 << 12).all(|k| eo.get(k) <= eo.get(k + 1))
                 && (0..n).into_par_iter().with_min_len(1 << 12).all(|j| (ne.get(j) as usize) < n);
-        if !(runs_ok && parents_ok && names_ok) {
+        // No name bitmap has a bit past the last name.
+        let bitmaps_ok = u % 64 == 0 || (0..NBITMAPS).all(|b| self.bitmap(b)[self.words - 1] >> (u % 64) == 0);
+        if !(runs_ok && parents_ok && names_ok && bitmaps_ok) {
             return false;
         }
         // The tree: folder 0 is entry 0, its block right after it and its
@@ -1649,6 +1651,24 @@ mod tests {
         assert_eq!((idx.map[at + 1], idx.map[at + 18]), (0x80 + 31, 4));
         for (at, v) in [(at + 1, 0x80 + 63), (at + 1, 0xC0 + 61), (at + 18, 5), (at + 18, 0)] {
             assert!(reload(&|m: &mut [u8]| m[at] = v).is_none(), "{v:#x} at {at}");
+        }
+        // A bitmap's bits past the last name, which a search would follow.
+        assert_eq!((idx.u, idx.words), (8, 1));
+        for b in 0..NBITMAPS {
+            for bit in [8, 63] {
+                assert!(reload(&|m: &mut [u8]| m[8 * b + bit / 8 + idx.off[Sec::NameBits as usize]] |= 1 << (bit % 8)).is_none(), "bit {bit} of {b}");
+            }
+        }
+        // Any other byte of them, or of what else a search reads (extension
+        // slots, zones...), changed: searches still don't panic.
+        for at in (idx.off[0]..from).chain(to..idx.map.len()) {
+            for v in [0xFF, 0x01, 0x80] {
+                let Some(x) = reload(&|m: &mut [u8]| m[at] ^= v) else { continue };
+                let l = crate::live::Live::new(x);
+                for q in ["a", "f !b", "abc", "ext:rs", "a ext:txt", "size:>0", "re:i", "i.rs b", "in:/a h"] {
+                    crate::query::Searcher { live: &l }.search(&crate::query::Query::parse(q, "/h").unwrap());
+                }
+            }
         }
         // An extension longer than its slot.
         walk(&reload(&|m: &mut [u8]| m[idx.off[Sec::Exts as usize] + 16] = 20).unwrap());

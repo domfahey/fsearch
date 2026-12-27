@@ -466,7 +466,8 @@ impl Segment {
         ids_ok && bloom_ok && self.paths_ok() && self.dict_ok()
     }
 
-    /// Each group's paths lie one after another up to the next group's.
+    /// Each group's paths lie one after another up to the next group's, all
+    /// from the root (so none empty).
     fn paths_ok(&self) -> bool {
         let (off, paths) = (self.path_off(), self.paths());
         (0..self.ngroups).into_par_iter().with_min_len(1 << 8).all(|g| {
@@ -478,7 +479,7 @@ impl Segment {
                 let Some((len, m)) = checked_varint(&b[k..]) else { return false };
                 let (shared, len) = (shared as usize, len as usize);
                 let Some(rest) = b.get(k + m + len..) else { return false };
-                if shared > if i == 0 { 0 } else { had } {
+                if shared > if i == 0 { 0 } else { had } || (shared == 0 && (len == 0 || b[k + m] != b'/')) {
                     return false;
                 }
                 (b, had) = (rest, shared + len);
@@ -5237,6 +5238,13 @@ mod tests {
         let short = (seg.paths_len as u64 - 1).to_le_bytes();
         bad.push(("paths cut short".into(), load(&|b: &mut [u8]| b[8 + 8 * 3..16 + 8 * 3].copy_from_slice(&short))));
         bad.push(("path length".into(), set(S::Paths, 1, &[0xFF, 0xFF, 0x7F])));
+        // The first path empty, the second taking its bytes too: all still
+        // decode, but one isn't a path.
+        let (at, first) = (seg.off[S::Paths as usize], seg.path(0).len());
+        let second = first + good[at + 2 + first + 1] as usize;
+        assert!((2..128).contains(&first) && second < 128 && good[at..at + 2] == [0, first as u8]);
+        bad.push(("empty path".into(), set(S::Paths, 0, &[0, 0, 0, second as u8, b'/'])));
+        bad.push(("path without a root".into(), set(S::Paths, 2, b"x")));
         bad.push(("dict offset".into(), set(S::DictIdx, 4, &top)));
         bad.push(("list offset".into(), set(S::DictIdx, 8, &top)));
         bad.push(("dict".into(), set(S::Dict, 1, &[0xFF, 0xFF, 0x7F])));
