@@ -454,10 +454,16 @@ impl Git {
     /// Such a repo gets no status.
     fn trusted(&self, root: &[u8]) -> bool {
         let args = ["config", "--show-scope", "--includes", "-z", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"];
-        let why = match self.run_code(root, &args, &[]) {
-            // Each a scope, then the key and value; yours are fine.
-            Some((out, Some(0))) if out.split(|&b| b == 0).step_by(2).all(|s| matches!(s, b"system" | b"global" | b"command" | b"")) => return true,
-            Some((_, Some(0))) => "configures its own filters",
+        // Each a scope, then the key and value, both ending in a NUL: None
+        // if there is none, or the last is cut short.
+        let scopes = |out: &[u8]| {
+            let f: Vec<Vec<u8>> = out.strip_suffix(b"\0")?.split(|&b| b == 0).map(<[u8]>::to_vec).collect();
+            f.len().is_multiple_of(2).then(|| f.into_iter().step_by(2).collect::<Vec<_>>())
+        };
+        let why = match self.run_code(root, &args, &[]).map(|(out, code)| (scopes(&out), code)) {
+            // Yours are fine.
+            Some((Some(s), Some(0))) if s.iter().all(|s| matches!(&s[..], b"system" | b"global" | b"command")) => return true,
+            Some((Some(_), Some(0))) => "configures its own filters",
             // No such key.
             Some((_, Some(1))) => return true,
             _ => "has a config git can't check",
@@ -604,22 +610,21 @@ impl Git {
 }
 
 /// What `c`, in a process group of its own, printed, and its exit code;
-/// None if it (or what it started) hadn't closed its output by `timeout`.
+/// None if it (or what it started) hadn't closed its output by `timeout`, or
+/// reading that failed.
 fn output(mut c: std::process::Command, timeout: Duration) -> Option<(Vec<u8>, Option<i32>)> {
     c.process_group(0);
     let mut child = c.spawn().ok()?;
     RUNNING.store(child.id() as i32, Ordering::Relaxed);
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
     // Read on another thread, so a git that hangs is killed, with whatever
     // it started that holds the pipe too, before it is waited for (its pid
     // can't have been reused).
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
-        let _ = tx.send(out);
+        let _ = tx.send(read_all_of(stdout));
     });
-    let out = rx.recv_timeout(timeout).ok();
+    let out = rx.recv_timeout(timeout).ok().flatten();
     // Before it's waited for: a signal must never find a reaped pid here.
     RUNNING.store(0, Ordering::Relaxed);
     if out.is_none() {
@@ -627,6 +632,13 @@ fn output(mut c: std::process::Command, timeout: Duration) -> Option<(Vec<u8>, O
     }
     let code = child.wait().ok()?.code();
     Some((out?, code))
+}
+
+/// All `r` holds; None if reading it fails, not the part read by then.
+fn read_all_of(mut r: impl std::io::Read) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    r.read_to_end(&mut out).ok()?;
+    Some(out)
 }
 
 /// A pathspec covers `p` (a file, or a directory mark without its slash).
@@ -929,6 +941,45 @@ mod tests {
         assert!(s.is_some_and(|s| s.untrusted));
     }
 
+    /// A git that exits well but prints nothing, or only part of its answer,
+    /// hasn't shown that the repo's config names no filter.
+    #[test]
+    fn incomplete_config_is_untrusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let sh = std::env::temp_dir().join(format!("fsearch-git-fake-{}", std::process::id()));
+        let work = Mutex::new(std::sync::mpsc::channel().0);
+        let g = Git { home: Vec::new(), bin: Some(sh.clone()), repos: Mutex::default(), dirs: Mutex::default(), work };
+        let trusted = |out: &str| {
+            std::fs::write(&sh, format!("#!/bin/sh\nprintf '{out}'\n")).unwrap();
+            std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            g.trusted(b"/")
+        };
+        let x = r"filter.x.clean\ncat\000";
+        let whole = [format!(r"global\000{x}"), format!(r"system\000{x}global\000{x}"), format!(r"global\000{x}local\000{x}")];
+        let cut = ["", "global", r"global\000", r"global\000filter.x.cl"].map(trusted);
+        let whole = whole.map(|out| trusted(&out));
+        let _ = std::fs::remove_file(&sh);
+        assert_eq!(whole, [true, true, false]);
+        assert_eq!(cut, [false; 4]);
+    }
+
+    /// Output cut short by a read error is no output.
+    #[test]
+    fn failed_read_is_no_output() {
+        struct Fails(bool);
+        impl std::io::Read for Fails {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::Error::other("cut short"));
+                }
+                b[0] = b'x';
+                Ok(1)
+            }
+        }
+        assert_eq!(read_all_of(&b"all of it"[..]).as_deref(), Some(&b"all of it"[..]));
+        assert_eq!(read_all_of(Fails(false)), None);
+    }
+
     /// An object missing from a partial clone isn't fetched: that would run
     /// the program the repo names for its remote.
     #[test]
@@ -942,11 +993,15 @@ mod tests {
         git(&["config", "remote.origin.promisor", "true"]);
         git(&["config", "remote.origin.url", d.to_str().unwrap()]);
         git(&["config", "remote.origin.uploadpack", &format!("touch '{}'; false", mark.display())]);
+        // A plain git status does fetch it: that is what is kept out here.
+        let _ = std::process::Command::new(git_bin().unwrap()).arg("-C").arg(&d).args(status_args()).output();
+        let fetches = std::fs::remove_file(&mark).is_ok();
         let g = Git::new("/nonexistent-fsearch-home");
         let r = g.add(d.as_os_str().as_bytes());
         let _ = g.read_all(&r);
         let ran = mark.exists();
         let _ = std::fs::remove_dir_all(&d);
+        assert!(fetches, "nothing here makes git fetch");
         assert!(!ran, "the repo's uploadpack ran");
     }
 }
