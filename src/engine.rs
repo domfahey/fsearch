@@ -120,6 +120,10 @@ struct Shared {
     owner: AtomicBool,
     lock: std::fs::File,
     stream: Mutex<Option<fsevents::Stream>>,
+    /// Starts a stream: `fsevents::watch` (tests have others).
+    open: OpenStream,
+    /// The last stream wouldn't start: when to try again.
+    rewatch: Mutex<Option<Instant>>,
     /// Number of the current stream (events carry the one they came from)
     /// and the event id it started from.
     streams: std::sync::atomic::AtomicU32,
@@ -296,6 +300,8 @@ impl Engine {
             owner: AtomicBool::new(owner),
             lock,
             stream: Mutex::new(None),
+            open: fsevents::watch,
+            rewatch: Mutex::new(None),
             streams: Default::default(),
             since: AtomicU64::new(0),
             ours,
@@ -512,6 +518,12 @@ impl Engine {
     }
 }
 
+/// See `fsevents::watch`.
+type OpenStream = fn(u64, Sender<Vec<fsevents::Event>>, u32, &[u8]) -> Option<fsevents::Stream>;
+
+/// How long after a stream wouldn't start the next is tried.
+const REWATCH: Duration = Duration::from_secs(10);
+
 /// (dirs, trees) for the content worker to re-sync.
 type Resync = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 
@@ -599,11 +611,18 @@ impl Shared {
         // wakeup instead of one per write (an isolated change still arrives
         // at once: the stream keeps NO_DEFER). `Pace` keeps a busy folder
         // from being listed that often anyway.
-        let new = fsevents::watch(since, self.wake.clone(), n, &self.ours);
-        if new.is_none() {
-            log("cannot watch the disk: FSEvents did not start, so changes from now on are missed");
+        let new = (self.open)(since, self.wake.clone(), n, &self.ours);
+        let mut rewatch = self.rewatch.lock().unwrap();
+        if new.is_some() {
+            *self.stream.lock().unwrap() = new;
+            if rewatch.take().is_some() {
+                log("watching the disk again");
+            }
+        } else if rewatch.replace(Instant::now() + REWATCH).is_none() {
+            // The old stream runs on: what it brings is applied, but counts
+            // for nothing until one replays from `since` (see `apply_loop`).
+            log(format!("cannot watch the disk: FSEvents did not start; trying again from {since} every {REWATCH:?}"));
         }
-        *self.stream.lock().unwrap() = new;
     }
 
     /// A follower picks up what the owner wrote: a newer name-index save
@@ -1245,12 +1264,20 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         if let Some(w) = lazy.wait(Instant::now()) {
             wait = wait.min(w);
         }
+        // And to try a stream that wouldn't start again.
+        let rewatch_in = || shared.rewatch.lock().unwrap().map(|at| at.saturating_duration_since(Instant::now()));
+        if let Some(w) = rewatch_in() {
+            wait = wait.min(w);
+        }
         let mut events = match rx.recv_timeout(wait) {
             Ok(b) => b,
             Err(RecvTimeoutError::Timeout) => Vec::new(),
             Err(RecvTimeoutError::Disconnected) => return,
         };
         events.extend(rx.try_iter().flatten());
+        if rewatch_in().is_some_and(|w| w.is_zero()) {
+            shared.watch(shared.since.load(Ordering::Relaxed));
+        }
         // A stream replaced from outside (a follower reloading its owner's
         // save) replays from its own start into a snapshot that holds none
         // of what was seen before: seen_max and a gap restart from there.
@@ -1694,6 +1721,11 @@ mod tests {
     /// An owner over `idx`, for driving the apply loop without a stream
     /// (nothing here calls `watch`).
     fn owner(d: &Path, idx: Index) -> (Arc<Shared>, Receiver<Vec<fsevents::Event>>) {
+        owner_by(d, idx, |_, _, _, _| panic!("watched"))
+    }
+
+    /// `owner`, its streams started by `open`.
+    fn owner_by(d: &Path, idx: Index, open: OpenStream) -> (Arc<Shared>, Receiver<Vec<fsevents::Event>>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let (ctx, crx) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared {
@@ -1711,6 +1743,8 @@ mod tests {
             owner: AtomicBool::new(true),
             lock: std::fs::File::create(d.join("daemon.lock")).unwrap(),
             stream: Mutex::new(None),
+            open,
+            rewatch: Mutex::new(None),
             streams: Default::default(),
             since: AtomicU64::new(0),
             ours: d.as_os_str().as_bytes().to_vec(),
@@ -1920,6 +1954,48 @@ mod tests {
         assert!(s.replaying.load(Ordering::Relaxed), "an old stream's marker ended the new replay");
         assert!(saved.synced_at <= yesterday, "saved synced_at {} moved on while the replay is still going", saved.synced_at);
     }
+    /// A stream that won't start leaves the one before it running, and is
+    /// tried again from the same event until one starts: nothing is missed.
+    #[test]
+    fn failed_stream_is_tried_again() {
+        static TRIES: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+        fn third_starts(since: u64, _: Sender<Vec<fsevents::Event>>, n: u32, _: &[u8]) -> Option<fsevents::Stream> {
+            let mut t = TRIES.lock().unwrap();
+            t.push((since, n));
+            (t.len() == 3).then(fsevents::Stream::idle)
+        }
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-rewatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (s, rx) = owner_by(&d, Index::build(above(&d), 500, 0, b"/h"), third_starts);
+        *s.stream.lock().unwrap() = Some(fsevents::Stream::idle());
+        s.watch(500);
+        let kept = s.stream.lock().unwrap().is_some();
+        let looping = s.clone();
+        std::thread::spawn(move || apply_loop(&looping, rx));
+        // Each time it is due (now, not in REWATCH), the loop tries again.
+        for tries in 2..=3 {
+            if let Some(at) = &mut *s.rewatch.lock().unwrap() {
+                *at = Instant::now();
+            }
+            s.wake.send(Vec::new()).unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            while TRIES.lock().unwrap().len() < tries && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // It has started: no more tries.
+        s.wake.send(Vec::new()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let (tries, due) = (TRIES.lock().unwrap().clone(), *s.rewatch.lock().unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(kept, "the running stream was dropped for one that didn't start");
+        assert_eq!(tries, [(500, 1), (500, 2), (500, 3)]);
+        assert!(due.is_none() && s.stream.lock().unwrap().is_some());
+        // Until its replay is done, nothing says the index is up to date.
+        assert!(s.replaying.load(Ordering::Relaxed));
+    }
+
     /// A restoration (event id 0) is listed at once even in a folder listed
     /// a lot lately: held back, its record would go with the save it asks for.
     #[test]

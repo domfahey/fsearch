@@ -1,6 +1,7 @@
 //! Whole-disk FSEvents stream, directory granularity, replayable by event id.
 
 use std::ffi::{CStr, c_void};
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 pub const MUST_SCAN_SUBDIRS: u32 = 0x1;
@@ -35,8 +36,8 @@ struct Info {
 struct Context {
     version: isize,
     info: *mut c_void,
-    retain: *const c_void,
-    release: *const c_void,
+    retain: extern "C" fn(*const c_void) -> *const c_void,
+    release: extern "C" fn(*const c_void),
     copy_description: *const c_void,
 }
 
@@ -129,10 +130,14 @@ extern "C" fn on_events(_s: *mut c_void, info: *mut c_void, n: usize, paths: *mu
     }
 }
 
+// A stream's hold on its `Info` (an `Arc`'s), taken as it is created and let
+// go of with it.
+extern "C" fn retain_info(info: *const c_void) -> *const c_void {
+    unsafe { Arc::increment_strong_count(info as *const Info) };
+    info
+}
 extern "C" fn release_info(info: *const c_void) {
-    if !info.is_null() {
-        drop(unsafe { Box::from_raw(info as *mut Info) });
-    }
+    unsafe { Arc::decrement_strong_count(info as *const Info) };
 }
 
 /// A running stream and its queue; dropping it stops it and frees both.
@@ -157,6 +162,16 @@ impl Drop for Stream {
     }
 }
 
+#[cfg(test)]
+impl Stream {
+    /// A stream that delivers nothing.
+    pub(crate) fn idle() -> Stream {
+        unsafe extern "C" fn nothing(_: *mut c_void) {}
+        let a = Box::leak(Box::new(Api { stop: nothing, invalidate: nothing, release: nothing, ..*api() }));
+        Stream { a, s: std::ptr::null_mut(), q: unsafe { dispatch_queue_create(c"fsearch.idle".as_ptr(), std::ptr::null()) } }
+    }
+}
+
 /// Watch `/` from `since` (an event id). Batches of directory-level events,
 /// stamped with `stream`, arrive on `tx` until the returned stream is
 /// dropped. `ours` (the data dir) always passes the skip filter.
@@ -169,11 +184,14 @@ fn watch_by(a: &'static Api, since: u64, tx: Sender<Vec<Event>>, stream: u32, ou
     unsafe {
         let root = (a.string)(std::ptr::null(), c"/".as_ptr(), 0x0800_0100);
         let arr = (a.array)(std::ptr::null(), &root, 1, a.array_callbacks);
+        // Held here until the stream has its own hold; without a stream, it
+        // goes on return.
+        let info = Arc::new(Info { tx, stream, ours: ours.to_vec() });
         let ctx = Context {
             version: 0,
-            info: Box::into_raw(Box::new(Info { tx, stream, ours: ours.to_vec() })) as *mut c_void,
-            retain: std::ptr::null(),
-            release: release_info as *const c_void,
+            info: Arc::as_ptr(&info) as *mut c_void,
+            retain: retain_info,
+            release: release_info,
             copy_description: std::ptr::null(),
         };
         // Not IgnoreSelf: linked into an app, the app's own renames and moves
@@ -182,8 +200,6 @@ fn watch_by(a: &'static Api, since: u64, tx: Sender<Vec<Event>>, stream: u32, ou
         (a.cf_release)(arr);
         (a.cf_release)(root);
         if s.is_null() {
-            // `Info` is left allocated: whether FSEvents released it on its
-            // way out isn't documented, and freeing it twice is worse.
             return None;
         }
         // The callback only copies paths out, but it must not queue behind
@@ -223,9 +239,14 @@ mod tests {
     }
 
     unsafe extern "C" fn create(_: *const c_void, _: Callback, ctx: *const Context, _: *const c_void, _: u64, _: f64, _: u32) -> *mut c_void {
-        unsafe { (*ctx).info }
+        unsafe { ((*ctx).retain)((*ctx).info) as *mut c_void }
     }
     unsafe extern "C" fn create_fails(_: *const c_void, _: Callback, _: *const Context, _: *const c_void, _: u64, _: f64, _: u32) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    /// Fails once it has taken hold of the context, and lets go of it.
+    unsafe extern "C" fn create_undone(_: *const c_void, _: Callback, ctx: *const Context, _: *const c_void, _: u64, _: f64, _: u32) -> *mut c_void {
+        unsafe { ((*ctx).release)(((*ctx).retain)((*ctx).info)) };
         std::ptr::null_mut()
     }
     unsafe extern "C" fn set_queue(_: *mut c_void, q: *mut c_void) {
@@ -262,9 +283,12 @@ mod tests {
     fn failed_streams_are_none_and_queues_are_freed() {
         let fake = |create, start| &*Box::leak(Box::new(Api { create, set_queue, start, stop, invalidate, release, ..*api() }));
         let run = |a: &'static Api, last: &str| {
-            let made = watch_by(a, 0, std::sync::mpsc::channel().0, 1, b"/d").is_some();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let made = watch_by(a, 0, tx, 1, b"/d").is_some();
             // (libdispatch frees a queue in its own time.)
             (0..100).take_while(|_| !CALLS.lock().unwrap().contains(&last)).for_each(|_| std::thread::sleep(Duration::from_millis(10)));
+            // The callback's context went too, and the sender in it.
+            assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)), "context left allocated, stream made: {made}");
             (made, std::mem::take(&mut *CALLS.lock().unwrap()))
         };
         let ok = run(fake(create, start), "queue freed");
@@ -273,5 +297,24 @@ mod tests {
         assert_eq!(ok, (true, vec!["start", "stop", "invalidate", "release", "queue freed"]));
         assert_eq!(unstarted, (false, vec!["invalidate", "release", "queue freed"]));
         assert_eq!(uncreated, (false, vec![]));
+        assert_eq!(run(fake(create_undone, start), ""), (false, vec![]));
+    }
+
+    /// The system's own streams take hold of the context they are given, and
+    /// let go of it when they are dropped.
+    #[test]
+    fn streams_hold_their_context() {
+        use std::sync::mpsc::{TryRecvError, channel};
+        let (tx, rx) = channel();
+        // (None where nothing may watch the disk.)
+        let Some(s) = watch(current_id(), tx, 1, b"/d") else { return };
+        let gone = || rx.try_iter().count() == 0 && matches!(rx.try_recv(), Err(TryRecvError::Disconnected));
+        assert!(!gone(), "freed under a running stream");
+        drop(s);
+        let freed = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            gone()
+        });
+        assert!(freed, "left allocated");
     }
 }
