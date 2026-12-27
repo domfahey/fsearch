@@ -7,7 +7,7 @@
 //! definitions first.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1210,8 +1210,10 @@ fn clip(line: &str, pat: &str, max: usize) -> String {
 
 /// A file's text (for context lines), if it reads as text.
 fn read_text(path: &str) -> String {
-    match std::fs::read(path) {
-        Ok(b) if b.len() <= 8 << 20 => String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    const MAX: u64 = 8 << 20;
+    let mut b = Vec::new();
+    match std::fs::File::open(path).and_then(|f| f.take(MAX + 1).read_to_end(&mut b)) {
+        Ok(n) if n as u64 <= MAX => String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
         _ => String::new(),
     }
 }
@@ -1259,6 +1261,30 @@ fn file_uri(u: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Context lines come from files of up to 8 MB; one that turns out
+    /// longer is not read to its end first.
+    #[test]
+    fn context_reads_are_bounded() {
+        let f = std::env::temp_dir().join(format!("fsearch-context-{}", std::process::id()));
+        let _ = std::fs::remove_file(&f);
+        let c = std::ffi::CString::new(f.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let to = f.clone();
+        let writer = std::thread::spawn(move || {
+            let mut w = std::fs::OpenOptions::new().write(true).open(to).unwrap();
+            let chunk = [b'x'; 64 << 10];
+            (0..512).take_while(|_| w.write_all(&chunk).is_ok()).count() * chunk.len()
+        });
+        let text = read_text(f.to_str().unwrap());
+        let wrote = writer.join().unwrap();
+        std::fs::remove_file(&f).unwrap();
+        assert!(text.is_empty() && wrote < 9 << 20, "read {wrote} bytes");
+        std::fs::write(&f, "a\nb\n").unwrap();
+        let text = read_text(f.to_str().unwrap());
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(text, "a\nb\n");
+    }
 
     #[test]
     fn splits_queries() {
