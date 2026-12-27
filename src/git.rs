@@ -596,8 +596,11 @@ impl Git {
         }
         c.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0");
         // A partial clone fetches the objects it lacks: not here. Older gits
-        // don't know the first, but no transport is allowed by the second.
-        c.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "none");
+        // don't know the first, but the second allows no transport: a word
+        // there would allow the helper of that name, which the repo's config
+        // can define (as an alias), and an empty list the one with no name;
+        // none has a slash in its name.
+        c.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "/");
         c.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).stdout(std::process::Stdio::piped());
         unsafe {
             c.pre_exec(|| {
@@ -978,6 +981,38 @@ mod tests {
         }
         assert_eq!(read_all_of(&b"all of it"[..]).as_deref(), Some(&b"all of it"[..]));
         assert_eq!(read_all_of(Fails(false)), None);
+    }
+
+    /// A git too old for GIT_NO_LAZY_FETCH runs no transport either, not even
+    /// a remote helper the repo's config defines, named "none" or nothing.
+    #[test]
+    fn older_gits_allow_no_transport() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some((d, git)) = test_repo("oldgit") else { return };
+        let (old, mark) = (d.join(".git/oldgit"), d.join(".git/ran"));
+        std::fs::write(&old, format!("#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec '{}' \"$@\"\n", git_bin().unwrap().display())).unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["none", ""] {
+            git(&["config", &format!("alias.remote-{name}"), &format!("!touch '{}'; false", mark.display())]);
+        }
+        let tree = String::from_utf8(git(&["rev-parse", "HEAD^{tree}"])).unwrap();
+        std::fs::remove_file(d.join(".git/objects").join(&tree[..2]).join(tree[2..].trim())).unwrap();
+        git(&["config", "core.repositoryFormatVersion", "1"]);
+        git(&["config", "extensions.partialClone", "origin"]);
+        git(&["config", "remote.origin.promisor", "true"]);
+        let work = Mutex::new(std::sync::mpsc::channel().0);
+        let g = Git { home: Vec::new(), bin: Some(old.clone()), repos: Mutex::default(), dirs: Mutex::default(), work };
+        let ran = [("none::x", "none"), ("::x", "")].map(|(url, allow)| {
+            git(&["config", "remote.origin.url", url]);
+            // Allowed, the helper does run: that is what is kept out here.
+            let _ = std::process::Command::new(&old).arg("-C").arg(&d).args(status_args()).env("GIT_ALLOW_PROTOCOL", allow).output();
+            let allowed = std::fs::remove_file(&mark).is_ok();
+            let _ = g.run(d.as_os_str().as_bytes(), &status_args(), &[]);
+            (url, allowed, std::fs::remove_file(&mark).is_ok())
+        });
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(ran.iter().all(|r| r.1), "nothing here makes git fetch: {ran:?}");
+        assert!(ran.iter().all(|r| !r.2), "a remote helper ran: {ran:?}");
     }
 
     /// An object missing from a partial clone isn't fetched: that would run
