@@ -962,9 +962,10 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
     Ok(out)
 }
 
-/// Is a file git lists one to grep: no larger than those read in repos.
+/// Is a file git lists one to grep: no larger than those read in repos (JSON
+/// and generated files less so than others).
 fn listed_text(f: &Found) -> bool {
-    f.kind & 3 == KIND_FILE && f.size <= fsearch::content::MAX_REPO_FILE
+    f.kind & 3 == KIND_FILE && fsearch::content::repo_size_ok(f.path.as_os_str().as_bytes(), f.size)
 }
 
 /// The candidates a grep's `cursor` passes over. One that `Extras` filters
@@ -1344,6 +1345,12 @@ mod tests {
         let f = |kind, size| listed_text(&Found { path: "/p/a.rs".into(), kind, size, mtime: 0, score: 0 });
         assert!(f(KIND_FILE, 2 << 20) && f(KIND_FILE, fsearch::content::MAX_REPO_FILE));
         assert!(!f(KIND_FILE, fsearch::content::MAX_REPO_FILE + 1) && !f(fsearch::walk::KIND_DIR, 0));
+        // Past 1 MB, not those the index leaves out by name; up to it, all
+        // that git lists, as ever.
+        let named = |name: &str, size| listed_text(&Found { path: format!("/p/{name}").into(), kind: KIND_FILE, size, mtime: 0, score: 0 });
+        for name in ["log.jsonl", "data.json", "a.ndjson", "app.min.js", "Cargo.lock", "clip.mp4"] {
+            assert_eq!((named(name, 1000), named(name, 2 << 20)), (true, false), "{name}");
+        }
     }
 
     /// A deleted path still matches `git:modified`. A missing modified path does not.
