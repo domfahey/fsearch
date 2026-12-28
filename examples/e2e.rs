@@ -70,8 +70,19 @@ impl Conn {
                 r.read_line(line).unwrap();
             }
         }
+        assert!(line.ends_with('\n'), "incomplete daemon response");
         t.elapsed()
     }
+}
+
+#[test]
+#[should_panic(expected = "incomplete daemon response")]
+fn truncated_reply_is_not_a_sample() {
+    let (w, mut peer) = UnixStream::pair().unwrap();
+    peer.write_all(b"{\"ok\":tr").unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut conn = Conn::Sock { r: BufReader::new(w.try_clone().unwrap()), w };
+    conn.ask("{}\n", &mut String::new());
 }
 
 impl Drop for Conn {
@@ -412,6 +423,7 @@ fn main() {
                     s.write_all(b"{\"op\":\"ping\"}\n").unwrap();
                     line.clear();
                     BufReader::new(&s).read_line(&mut line).unwrap();
+                    assert!(line.ends_with('\n'), "incomplete daemon response");
                     drop(s);
                     rec.add("connping", "connping", "connping", t.elapsed(), &line);
                 }
