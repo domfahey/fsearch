@@ -1394,8 +1394,7 @@ pub fn dec_size(v: u32) -> u64 {
 /// The stored size meets inclusive `[lo, hi]`. Below 2 GiB it is exact.
 /// Above, it is the start of a 2 MiB bucket, and the true size is anywhere in that bucket.
 pub fn bucket_holds(raw: u32, lo: u64, hi: u64) -> bool {
-    let dec = dec_size(raw);
-    if raw & (1 << 31) == 0 { dec >= lo && dec <= hi } else { dec <= hi && dec.saturating_add(1 << 21) > lo }
+    lo <= hi && dec_size(raw) <= hi && bucket_reaches(raw, lo)
 }
 
 /// The stored size can be at least `lo` (a zone whose largest bucket is entirely below `lo` cannot).
@@ -1556,6 +1555,14 @@ fn prior_adjust(name: &[u8], depth: u8) -> i32 {
 mod tests {
     use super::*;
     use crate::walk::RawEnt;
+
+    #[test]
+    fn empty_ranges_cannot_intersect_large_files() {
+        let base = 1u64 << 31;
+        let raw = enc_size(base);
+        assert!(bucket_holds(raw, base + 1, base + 1));
+        assert!(!bucket_holds(raw, base + 2, base + 1));
+    }
 
     #[test]
     fn byte_names_round_trip() {
