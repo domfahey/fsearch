@@ -453,7 +453,20 @@ impl Query {
             && let Ok(oq) = Query::parse_form(&o, home, base)
             && oq.tokens.len() == q.tokens.len()
         {
-            q.alt = Some(oq.tokens);
+            // Results are unioned, so each search must exclude both spellings.
+            let mut alt = oq.tokens;
+            let mut different = false;
+            for i in 0..q.tokens.len() {
+                if q.tokens[i].text != alt[i].text {
+                    if q.tokens[i].negate {
+                        q.tokens.push(alt[i].clone());
+                        alt.push(q.tokens[i].clone());
+                    } else {
+                        different = true;
+                    }
+                }
+            }
+            q.alt = different.then_some(alt);
         }
         Ok(q)
     }
@@ -4211,6 +4224,29 @@ fn rank_tweaks(flags: u8, kind: u8, mtime: u32, now: u32) -> i32 {
 mod tests {
     use super::*;
     use crate::walk::{Listing, NONE, RawEnt};
+
+    #[test]
+    fn unicode_exclusions_apply_to_both_searches() {
+        let mut root = Listing::default();
+        for name in ["café.txt", "cafe\u{301}.txt", "other.txt"] {
+            root.ents.push(RawEnt {
+                name_off: root.names.len() as u32,
+                name_len: name.len() as u16,
+                kind: KIND_FILE,
+                size: 0,
+                mtime: 1,
+                child: NONE,
+            });
+            root.names.extend_from_slice(name.as_bytes());
+        }
+        let live = Live::new(Index::build(vec![root], 0, 0, b""));
+        for input in ["txt !café", "txt !cafe\u{301}"] {
+            let q = Query::parse(input, "/h").unwrap();
+            let hits = Searcher { live: &live }.search(&q);
+            assert_eq!(hits.len(), 1, "{input}");
+            assert_eq!(&*live.base.name(hits[0].idx as usize), b"other.txt");
+        }
+    }
 
     #[test]
     fn empty_path_is_not_a_hit() {
