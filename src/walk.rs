@@ -63,10 +63,11 @@ const PRUNE_MIN: usize = 1024;
 
 /// `p` as an absolute normalized path: `~` and bare names are home-relative.
 pub(crate) fn expand(p: &[u8], home: &[u8]) -> Vec<u8> {
-    let p = match p.strip_prefix(b"~") {
-        Some(rest) => [home, rest].concat(),
-        None if p.starts_with(b"/") => p.to_vec(),
-        None => crate::live::join(home, p),
+    let p = match p {
+        b"~" => home.to_vec(),
+        [b'~', b'/', rest @ ..] => crate::live::join(home, rest),
+        [b'/', ..] => p.to_vec(),
+        _ => crate::live::join(home, p),
     };
     crate::live::normalize(&p)
 }

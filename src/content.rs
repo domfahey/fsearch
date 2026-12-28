@@ -1560,16 +1560,13 @@ type UserSkips = (Option<PathBuf>, Option<Vec<Vec<u8>>>);
 fn skip_list(home: &[u8]) -> Vec<Vec<u8>> {
     let path = USER_SKIPS.lock().unwrap().0.clone();
     let text = path.and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    parse_skips(&text, home)
+}
+
+fn parse_skips(text: &[u8], home: &[u8]) -> Vec<Vec<u8>> {
     (text.split(|&b| b == b'\n').map(<[u8]>::trim_ascii))
         .filter(|l| !l.is_empty() && !l.starts_with(b"#"))
-        .map(|l| {
-            let l = l.strip_suffix(b"/").unwrap_or(l);
-            match l.strip_prefix(b"~") {
-                Some(rest) => [home, rest].concat(),
-                None if l.starts_with(b"/") => l.to_vec(),
-                None => join(home, l),
-            }
-        })
+        .map(|l| crate::walk::expand(l, home))
         .collect()
 }
 
@@ -5045,6 +5042,14 @@ fn open_ahead_sized(path: &[u8]) -> Option<(std::fs::File, u64)> {
 mod tests {
     use super::*;
     use crate::walk::{Listing, RawEnt};
+
+    #[test]
+    fn skip_paths_expand_only_home_and_trim_slashes() {
+        let paths = parse_skips(b"~/big//\n~other/x\n~\n/abs///\nlocal/\n", b"/h");
+        assert_eq!(paths, [b"/h/big".as_slice(), b"/h/~other/x", b"/h", b"/abs", b"/h/local"]);
+        assert_eq!(crate::walk::expand(b"~other/x", b"/h"), b"/h/~other/x");
+        assert_eq!(crate::walk::expand(b"~/big//", b"/"), b"/big");
+    }
 
     /// The lines of `buf` a grep shows.
     fn lines(g: &Grep, buf: &[u8]) -> Vec<(usize, String)> {
