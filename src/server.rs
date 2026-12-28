@@ -430,7 +430,7 @@ impl Extras {
                 q.scope = Some(dir);
             }
             if q.exts.is_empty() {
-                q.exts = glob_exts(g);
+                q.exts = folded_glob_exts(g);
             }
             q.path_re = Some(re);
         }
@@ -858,6 +858,32 @@ fn glob_exts(g: &str) -> Vec<Vec<u8>> {
     let exts: Vec<Vec<u8>> = list.split(',').map(|e| e.to_ascii_lowercase().into_bytes()).collect();
     let plain = exts.iter().all(|e| !e.is_empty() && e.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
     if plain { exts } else { Vec::new() }
+}
+
+/// The path regex folds Unicode, but extension slots fold only ASCII.
+/// Include the two extra spellings of ASCII letters, abandoning the
+/// prefilter if the combinations would be expensive.
+fn folded_glob_exts(g: &str) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for ext in glob_exts(g) {
+        let start = out.len();
+        out.push(ext);
+        for i in (0..out[start].len()).rev() {
+            let other = match out[start][i] {
+                b's' => "ſ",
+                b'k' => "K",
+                _ => continue,
+            };
+            if out.len() > 32 {
+                return Vec::new();
+            }
+            for j in start..out.len() {
+                let e = &out[j];
+                out.push([&e[..i], other.as_bytes(), &e[i + 1..]].concat());
+            }
+        }
+    }
+    out
 }
 
 /// Content search. The pattern comes from `pattern` (+ `mode`), `patterns`
@@ -1722,6 +1748,16 @@ mod tests {
             assert!(glob_regex(g, b"/").unwrap().is_match(b"/src/a.rs"), "{g}");
         }
         assert!(glob_regex("/../*.rs", b"/").unwrap().is_match(b"/a.rs"));
+    }
+
+    #[test]
+    fn glob_prefilter_keeps_unicode_case_matches() {
+        for (glob, path) in [("*.rs", "/p/a.rſ"), ("*.{md,KS}", "/p/a.Kſ"), ("*.kkkkkkkk", "/p/a.Kkkkkkkk")] {
+            let mut q = Query::parse("", "/h").unwrap();
+            Extras::parse(&json!({"glob":glob}), &mut q, vec![], false, false, "/h").unwrap();
+            assert!(q.path_re.as_ref().unwrap().is_match(path.as_bytes()));
+            assert!(q.match_path(path.as_bytes(), KIND_FILE, 1, 1).is_some(), "{glob}");
+        }
     }
 
     #[test]
