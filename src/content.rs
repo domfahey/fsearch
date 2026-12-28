@@ -1617,6 +1617,8 @@ struct Rules {
 
 impl<'a> Scope<'a> {
     fn new(home: &'a [u8], look: Look<'a>) -> Scope<'a> {
+        // Parent traversal must stop at the root even for an empty home.
+        let home = if home.is_empty() { b"/" } else { home };
         let mut s = Scope { home, look, global: None, skips: skip_list(home), dirs: HashMap::new(), last: None };
         s.global = s.globs(&excludes_file(home));
         s
@@ -5129,6 +5131,14 @@ mod tests {
             assert!(!scope.file(path.as_bytes(), 0), "{path}");
         }
         assert!(scope.file(b"/h/a.txt", 0));
+    }
+
+    #[test]
+    fn empty_home_uses_root_for_content() {
+        let mut scope = Scope::new(b"", &|_| None);
+        assert_eq!(scope.home, b"/");
+        assert!(scope.file(b"/a.txt", 42));
+        assert!(scope.file(b"/src/a.txt", 42));
     }
 
     #[test]
