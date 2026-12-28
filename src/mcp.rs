@@ -62,6 +62,7 @@ struct Session {
     /// The project: the first MCP root, else the git repo holding the
     /// working directory, else the working directory.
     root: String,
+    default_root: String,
     /// Messages to send after the current reply (requests to the client).
     outbox: Vec<Value>,
     asked_roots: u32,
@@ -84,7 +85,7 @@ impl Session {
         // Real paths, as the index holds them (/tmp is /private/tmp).
         let real = |p: String| std::fs::canonicalize(&p).map_or(p, |c| c.to_string_lossy().into_owned());
         let root = real(repo_root(&cwd, &home).unwrap_or(cwd));
-        Session { dir, home, root, outbox: Vec::new(), asked_roots: 0, asks: Default::default() }
+        Session { dir, home, default_root: root.clone(), root, outbox: Vec::new(), asked_roots: 0, asks: Default::default() }
     }
 
     /// The reply to one message, if it needs one.
@@ -98,9 +99,11 @@ impl Session {
             if self.asked_roots > 1
                 && m["id"] == format!("fsearch-roots-{}", self.asked_roots)
                 && let Some(roots) = m.pointer("/result/roots").and_then(Value::as_array)
-                && let Some(p) = roots.iter().find_map(|r| r["uri"].as_str().and_then(file_uri))
             {
-                self.root = std::fs::canonicalize(&p).map_or(p, |c| c.to_string_lossy().into_owned());
+                self.root = match roots.iter().find_map(|r| r["uri"].as_str().and_then(file_uri)) {
+                    Some(p) => std::fs::canonicalize(&p).map_or(p, |c| c.to_string_lossy().into_owned()),
+                    None => self.default_root.clone(),
+                };
             }
             return None;
         };
@@ -1443,5 +1446,18 @@ mod tests {
         s.message(&reply(3, "file:///new%20project"));
         s.message(&reply(2, "file:///old"));
         assert_eq!(s.root, "/new project");
+    }
+
+    #[test]
+    fn cleared_roots_restore_default_project() {
+        let mut s = Session::new(PathBuf::new());
+        let default = s.root.clone();
+        s.asked_roots = 1;
+        s.ask_roots();
+        s.message(&json!({"id":"fsearch-roots-2","result":{"roots":[{"uri":"file:///other"}]}}));
+        assert_eq!(s.root, "/other");
+        s.ask_roots();
+        s.message(&json!({"id":"fsearch-roots-3","result":{"roots":[]}}));
+        assert_eq!(s.root, default);
     }
 }
