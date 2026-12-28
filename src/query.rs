@@ -487,7 +487,7 @@ impl Query {
     /// A glob whose names are all `*.ext` (`src/**/*.{c,h}`) leaves the
     /// name test to `exts`, which the name bitmaps answer at once.
     fn fold_glob_exts(&mut self) {
-        for g in self.globs.iter_mut().filter(|g| !g.negate) {
+        for g in self.globs.iter_mut().filter(|g| !g.negate && g.split()) {
             let Some(exts) = g.alts.iter().map(|a| a.name.as_ref()?.ext()).collect::<Option<Vec<_>>>() else { continue };
             self.exts = if self.exts.is_empty() { exts } else { self.exts.iter().filter(|e| exts.contains(e)).cloned().collect() };
             if self.exts.is_empty() {
@@ -4177,6 +4177,14 @@ fn rank_tweaks(flags: u8, kind: u8, mtime: u32, now: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn brace_extensions_stay_with_their_folders() {
+        let q = Query::parse("{src/*.rs,docs/*.md}", "/h").unwrap();
+        for (path, want) in [("/src/a.rs", true), ("/docs/b.md", true), ("/src/b.md", false), ("/docs/a.rs", false)] {
+            assert_eq!(q.match_path(path.as_bytes(), KIND_FILE, 0, 0).is_some(), want, "{path}");
+        }
+    }
+
     #[test]
     fn unicode_glob_literals() {
         for (glob, name) in [("é?.rs", "éA.rs"), ("[ab]猫*", "B猫.txt"), ("?🦀", "x🦀")] {
