@@ -92,29 +92,24 @@ fn fnv(h: &mut u64, b: &[u8]) {
 /// took_us, and a digest of the line with timing/progress fields removed.
 fn digest(line: &str) -> (Option<u64>, u64) {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut took = None;
-    let mut rest = line.trim_end();
-    for key in ["\"took_us\":", "\"indexing\":"] {
-        if let Some(p) = rest.find(key) {
-            let after = &rest[p + key.len()..];
-            let n = after.bytes().take_while(u8::is_ascii_digit).count();
-            if key.starts_with("\"took") {
-                took = after[..n].parse().ok();
-            }
-            fnv(&mut h, &rest.as_bytes()[..p]);
-            rest = &after[n..];
-        }
-    }
-    fnv(&mut h, rest.as_bytes());
-    // Another tool's daemon may report it as "ms":1.234 instead.
-    if took.is_none()
-        && let Some(p) = line.find("\"ms\":")
-    {
-        let after = &line[p + 5..];
-        let n = after.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
-        took = after[..n].parse::<f64>().ok().map(|ms| (ms * 1e3) as u64);
-    }
-    (took, h)
+    let Ok(Value::Object(mut fields)) = serde_json::from_str(line) else {
+        fnv(&mut h, line.as_bytes());
+        return (None, h);
+    };
+    let us = fields.remove("took_us").and_then(|v| v.as_u64());
+    let ms = fields.remove("ms").and_then(|v| v.as_f64());
+    fields.remove("indexing");
+    fnv(&mut h, &serde_json::to_vec(&fields).unwrap());
+    (us.or_else(|| ms.map(|ms| (ms * 1e3) as u64)), h)
+}
+
+#[test]
+fn digest_ignores_progress_and_time_in_any_order() {
+    let (t, a) = digest(r#"{"indexing":12,"files":["猫"],"took_us":55}"#);
+    assert_eq!(t, Some(55));
+    assert_eq!(a, digest(r#"{"indexing":0,"files":["猫"],"took_us":9}"#).1);
+    assert_eq!(a, digest(r#"{"ms":0.125,"files":["猫"]}"#).1);
+    assert_ne!(a, digest(r#"{"files":["犬"]}"#).1);
 }
 
 #[derive(Default)]
