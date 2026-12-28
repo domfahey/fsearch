@@ -1967,13 +1967,12 @@ fn glob_regex(g: &[u8]) -> Option<String> {
                         let mut ranges: Vec<(u8, u8)> = Vec::new();
                         let mut j = start;
                         while j < end {
-                            if g[j] == b'-' && j > start && j + 1 < end {
-                                let last = ranges.last_mut()?;
-                                last.1 = g[j + 1];
-                                if last.1 < last.0 {
+                            if j + 2 < end && g[j + 1] == b'-' {
+                                if g[j + 2] < g[j] {
                                     return None;
                                 }
-                                j += 2;
+                                ranges.push((g[j], g[j + 2]));
+                                j += 3;
                             } else {
                                 ranges.push((g[j], g[j]));
                                 j += 1;
@@ -5146,6 +5145,15 @@ mod tests {
         assert_eq!(rules.decide("猫.log".as_bytes(), false), Some(true));
         assert_eq!(rules.decide(b"literal", false), None);
         assert_eq!(rules.decide("\u{feff}literal".as_bytes(), false), Some(true));
+    }
+
+    #[test]
+    fn ignore_hyphen_after_range() {
+        let rules = Globs::parse(b"[a-c-e].txt").unwrap();
+        for name in [b"a.txt", b"b.txt", b"c.txt", b"-.txt", b"e.txt"] {
+            assert_eq!(rules.decide(name, false), Some(true), "{name:?}");
+        }
+        assert_eq!(rules.decide(b"d.txt", false), None);
     }
 
     #[test]
