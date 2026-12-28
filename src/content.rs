@@ -1519,13 +1519,14 @@ pub fn in_scope(path: &[u8], home: &[u8]) -> bool {
     }
     let rel = rest.strip_prefix(b"/").unwrap_or(rest);
     let mut at = 0;
-    for c in rel.split(|&b| b == b'/') {
+    let mut components = rel.split(|&b| b == b'/');
+    while let Some(c) = components.next() {
         if c == b".git" {
             return false;
         }
         if skipped(&rel[..at + c.len()], c, |m| on_disk(&join(&path[..home.len() + 1 + at + c.len()], m)).is_some()) {
             let mut above = (0..at).filter(|&i| rel[i] == b'/');
-            return above.any(|i| on_disk(&join(&path[..home.len() + 1 + i], b".git")).is_some());
+            return !components.any(|c| c == b".git") && above.any(|i| on_disk(&join(&path[..home.len() + 1 + i], b".git")).is_some());
         }
         at += c.len() + 1;
     }
@@ -5169,6 +5170,18 @@ mod tests {
             assert_eq!(rules.decide(name.as_bytes(), false), Some(true), "{name:?}");
         }
         assert_eq!(rules.decide(b"bar\\ ", false), None);
+    }
+
+    #[test]
+    fn repo_exception_does_not_include_nested_git_metadata() {
+        let home = std::env::temp_dir().join(format!("fsearch-scope-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("repo/.git")).unwrap();
+        let inside = |p: &str| in_scope(home.join(p).as_os_str().as_bytes(), home.as_os_str().as_bytes());
+        let source = inside("repo/vendor/猫/.github/file");
+        let metadata = inside("repo/vendor/猫/.git/config");
+        std::fs::remove_dir_all(home).unwrap();
+        assert!(source);
+        assert!(!metadata);
     }
 
     #[test]
