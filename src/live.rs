@@ -10,6 +10,9 @@ use crate::index::{Index, enc_size};
 use crate::walk::{self, FLAG_MOUNT, KIND_DIR, Listing, NONE, RawEnt};
 use std::collections::{BTreeMap, HashMap};
 
+// A mount hides the old subtree. Unmounting exposes a folder to scan again.
+const STRUCTURAL: u8 = 3 | FLAG_MOUNT;
+
 #[derive(Clone, Copy)]
 pub struct OEnt {
     pub kind: u8,
@@ -247,8 +250,8 @@ impl Live {
             }
             let name = &listing.names[r.name_off as usize..][..r.name_len as usize];
             let was_dir = match cur.get(name) {
-                Some(Some(c)) => self.base.kind(*c as usize) & 3 == KIND_DIR,
-                Some(None) => self.over.get(&join(&f.path, name)).is_some_and(|o| o.kind & 3 == KIND_DIR),
+                Some(Some(c)) => self.base.kind(*c as usize) & STRUCTURAL == KIND_DIR,
+                Some(None) => self.over.get(&join(&f.path, name)).is_some_and(|o| o.kind & STRUCTURAL == KIND_DIR),
                 None => false,
             };
             if !was_dir {
@@ -338,7 +341,7 @@ impl Live {
                 Some(Some(c)) => {
                     let c = c as usize;
                     let was_kind = self.base.kind(c);
-                    if was_kind & 3 != now.kind & 3 {
+                    if was_kind & STRUCTURAL != now.kind & STRUCTURAL {
                         // A folder no more: what was added in it goes too.
                         if was_kind & 3 == KIND_DIR {
                             self.trees.push(child.clone());
@@ -354,7 +357,7 @@ impl Live {
                 }
                 Some(None) => {
                     let old = self.over[&child];
-                    if old.kind & 3 != now.kind & 3 {
+                    if old.kind & STRUCTURAL != now.kind & STRUCTURAL {
                         if old.kind & 3 == KIND_DIR {
                             self.trees.push(child.clone());
                         }
@@ -742,6 +745,33 @@ mod tests {
         assert_eq!(found(&live, "in:/DIR/foo keep"), 1);
         live.remove_path(b"/dir/Foo");
         assert_eq!((found(&live, "keep"), found(&live, "Foo kind:dir")), (0, 0));
+    }
+
+    #[test]
+    fn mount_changes_replace_the_subtree() {
+        let one = |name: &[u8], kind, child| Listing {
+            names: name.to_vec(),
+            ents: vec![RawEnt { name_off: 0, name_len: name.len() as u16, kind, size: 0, mtime: 0, child }],
+            ..Listing::default()
+        };
+        let root = one(b"disk", KIND_DIR, 1);
+        let child = Listing { id: 1, ..one(b"old", walk::KIND_FILE, NONE) };
+        let mut live = Live::new(Index::build(vec![root, child], 0, 0, b""));
+        let event = |kind, scans| Fetched {
+            path: b"/".to_vec(),
+            recursive: false,
+            blocked: false,
+            attrs: None,
+            listing: Some(one(b"disk", kind, NONE)),
+            scans,
+        };
+        live.apply(event(KIND_DIR | FLAG_MOUNT, HashMap::new()));
+        assert!(live.base_alive(b"/disk/old").is_none());
+        let scan = vec![one(b"new", walk::KIND_FILE, NONE)];
+        live.apply(event(KIND_DIR, HashMap::from([(b"/disk".to_vec(), scan)])));
+        assert!(live.over.contains_key(&b"/disk/new"[..]));
+        live.apply(event(KIND_DIR | FLAG_MOUNT, HashMap::new()));
+        assert!(!live.over.contains_key(&b"/disk/new"[..]));
     }
 
     /// A recursive event on a mount point (/dev here) doesn't crawl the
