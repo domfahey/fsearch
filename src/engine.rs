@@ -760,7 +760,15 @@ fn rescan_unskipped(shared: &Shared) {
 
 /// Is `path` `dir` or inside it?
 pub(crate) fn under(path: &[u8], dir: &[u8]) -> bool {
-    path.starts_with(dir) && (path.len() == dir.len() || path[dir.len()] == b'/')
+    path.starts_with(dir) && (dir == b"/" || path.len() == dir.len() || path[dir.len()] == b'/')
+}
+
+#[test]
+fn root_contains_absolute_descendants() {
+    assert!(under(b"/", b"/"));
+    assert!(under(b"/Users/me", b"/"));
+    assert!(!under(b"relative", b"/"));
+    assert!(!under(b"/Users/me2", b"/Users/me"));
 }
 
 /// Threads for listing one folder a search waits on (the whole-disk crawl

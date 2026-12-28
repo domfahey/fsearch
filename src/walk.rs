@@ -197,7 +197,7 @@ pub fn yield_to_searches() {
 }
 
 pub fn blocked(path: &[u8]) -> bool {
-    SKIP.get().is_some_and(|s| s.iter().any(|s| path.starts_with(s.as_slice()) && (path.len() == s.len() || path[s.len()] == b'/')))
+    SKIP.get().is_some_and(|s| s.iter().any(|dir| crate::engine::under(path, dir)))
 }
 
 /// A folder holding a regular file named CACHEDIR.TAG is a cache wherever
