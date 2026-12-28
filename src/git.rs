@@ -214,8 +214,8 @@ impl Git {
         let (tx, rx) = std::sync::mpsc::channel();
         let g =
             Arc::new(Git { home: home.as_bytes().to_vec(), bin: git_bin(), repos: Mutex::default(), dirs: Mutex::default(), work: Mutex::new(tx) });
-        let w = g.clone();
-        std::thread::Builder::new().name("fsearch-git".into()).spawn(move || w.worker(rx)).expect("spawn");
+        let w = Arc::downgrade(&g);
+        std::thread::Builder::new().name("fsearch-git".into()).spawn(move || Self::worker(w, rx)).expect("spawn");
         g
     }
 
@@ -368,14 +368,17 @@ impl Git {
         }
     }
 
-    fn worker(&self, rx: Receiver<Arc<Repo>>) {
+    fn worker(owner: std::sync::Weak<Git>, rx: Receiver<Arc<Repo>>) {
         let mut queue: Vec<Arc<Repo>> = Vec::new();
         loop {
+            let Some(g) = owner.upgrade() else { return };
             let wait = match queue.is_empty() {
-                true if self.repos.lock().unwrap().is_empty() => None,
+                true if g.repos.lock().unwrap().is_empty() => None,
                 true => Some(IDLE_CHECK),
                 false => Some(QUIET),
             };
+            // Git owns the sender. Holding it while waiting keeps the channel alive forever.
+            drop(g);
             let got = match wait {
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 Some(t) => rx.recv_timeout(t),
@@ -385,6 +388,7 @@ impl Git {
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
             }
+            let Some(g) = owner.upgrade() else { return };
             queue.extend(rx.try_iter());
             queue.dedup_by(|a, b| Arc::ptr_eq(a, b));
             let now = ms();
@@ -394,9 +398,9 @@ impl Git {
             while let Some(i) = queue.iter().position(ripe) {
                 let r = queue.swap_remove(i);
                 r.queued.store(false, Ordering::Relaxed);
-                self.refresh(&r);
+                g.refresh(&r);
             }
-            self.drop_idle();
+            g.drop_idle();
         }
     }
 
@@ -767,6 +771,18 @@ fn git_bin() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_worker_releases_the_last_git_handle() {
+        let git = Git::new("/h");
+        let weak = Arc::downgrade(&git);
+        drop(git);
+        let until = Instant::now() + Duration::from_secs(1);
+        while weak.strong_count() != 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn empty_root_forgets_untracked_files() {
