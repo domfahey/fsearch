@@ -127,6 +127,7 @@ struct Shared {
     /// Number of the current stream (events carry the one they came from)
     /// and the event id it started from.
     streams: std::sync::atomic::AtomicU32,
+    reloaded: AtomicBool,
     since: AtomicU64,
     /// The data dir as FSEvents reports it (canonicalized): events under it
     /// always pass the skip filter, a follower sees its owner's writes.
@@ -303,6 +304,7 @@ impl Engine {
             open: fsevents::watch,
             rewatch: Mutex::new(None),
             streams: Default::default(),
+            reloaded: AtomicBool::new(false),
             since: AtomicU64::new(0),
             ours,
             replaying: AtomicBool::new(true),
@@ -641,6 +643,7 @@ impl Shared {
                     }
                     self.watch(base.event_id);
                     *self.live.write().unwrap() = Some(Live::new(base));
+                    self.reloaded.store(true, Ordering::Release);
                     *self.index_seen.lock().unwrap() = Some(mtime);
                 }
             } else {
@@ -1278,6 +1281,12 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         if rewatch_in().is_some_and(|w| w.is_zero()) {
             shared.watch(shared.since.load(Ordering::Relaxed));
         }
+        // Only a new snapshot supersedes the queued work. A stream retry
+        // on the same snapshot still owes all its pending listings.
+        if shared.reloaded.swap(false, Ordering::AcqRel) {
+            pace = Pace::default();
+            lazy = Lazy::default();
+        }
         // A stream replaced from outside (a follower reloading its owner's
         // save) replays from its own start into a snapshot that holds none
         // of what was seen before: seen_max and a gap restart from there.
@@ -1752,6 +1761,7 @@ mod tests {
             open,
             rewatch: Mutex::new(None),
             streams: Default::default(),
+            reloaded: AtomicBool::new(false),
             since: AtomicU64::new(0),
             ours: d.as_os_str().as_bytes().to_vec(),
             replaying: AtomicBool::new(false),
@@ -1890,6 +1900,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         assert!(saved.synced_at <= yesterday, "saved synced_at {} is past the unflushed changes replayed from {yesterday}", saved.synced_at);
     }
+    #[test]
+    fn follower_reload_releases_old_lazy_floor() {
+        let d = std::env::temp_dir().join(format!("fsearch-floor-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let _ = walk::LAZY.set(walk::LazyDirs::build(b"/h", false));
+        let index = |id| Index::build(vec![Listing::default()], id, 0, b"/h");
+        let (s, rx) = owner_by(&d, index(100), |_, _, _, _| None);
+        let looping = s.clone();
+        std::thread::spawn(move || apply_loop(&looping, rx));
+        let send = |path: &[u8], id, stream| {
+            s.wake.send(vec![fsevents::Event { path: path.to_vec(), flags: 0, id, stream }]).unwrap();
+        };
+        let wait = |id| {
+            let until = Instant::now() + Duration::from_secs(2);
+            let current = || s.live.read().unwrap().as_ref().unwrap().event_id;
+            while current() != id && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(current(), id);
+        };
+        send(b"/h/node_modules/pkg", 500, 0);
+        wait(499);
+        index(1000).save(&d.join("index.bin")).unwrap();
+        s.follow();
+        send(b"/nonexistent-fsearch-floor", 1050, 1);
+        wait(1050);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     /// A follower that reloads its owner's older snapshot starts a stream
     /// replaying from the snapshot's id: the watermark may not run ahead to
     /// what the old stream had seen, nor to a straggler of it still queued,
