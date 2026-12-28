@@ -62,6 +62,7 @@ struct Session {
     /// The project: the first MCP root, else the git repo holding the
     /// working directory, else the working directory.
     root: String,
+    default_root: String,
     /// Messages to send after the current reply (requests to the client).
     outbox: Vec<Value>,
     asked_roots: u32,
@@ -84,7 +85,7 @@ impl Session {
         // Real paths, as the index holds them (/tmp is /private/tmp).
         let real = |p: String| std::fs::canonicalize(&p).map_or(p, |c| c.to_string_lossy().into_owned());
         let root = real(repo_root(&cwd, &home).unwrap_or(cwd));
-        Session { dir, home, root, outbox: Vec::new(), asked_roots: 0, asks: Default::default() }
+        Session { dir, home, default_root: root.clone(), root, outbox: Vec::new(), asked_roots: 0, asks: Default::default() }
     }
 
     /// The reply to one message, if it needs one.
@@ -95,10 +96,14 @@ impl Session {
                 return Some(error(id.unwrap_or(&Value::Null), -32600, "invalid request: no method"));
             }
             // A reply to one of our requests (roots/list).
-            if let Some(roots) = m.pointer("/result/roots").and_then(Value::as_array)
-                && let Some(p) = roots.iter().find_map(|r| r["uri"].as_str().and_then(file_uri))
+            if self.asked_roots > 1
+                && m["id"] == format!("fsearch-roots-{}", self.asked_roots)
+                && let Some(roots) = m.pointer("/result/roots").and_then(Value::as_array)
             {
-                self.root = std::fs::canonicalize(&p).map_or(p, |c| c.to_string_lossy().into_owned());
+                self.root = match roots.iter().find_map(|r| r["uri"].as_str().and_then(file_uri)) {
+                    Some(p) => std::fs::canonicalize(&p).map_or(p, |c| c.to_string_lossy().into_owned()),
+                    None => self.default_root.clone(),
+                };
             }
             return None;
         };
@@ -197,7 +202,7 @@ impl Session {
             "/" => return None,
             p if p.starts_with('/') => p.trim_end_matches('/').to_string(),
             p if p == "~" || p.starts_with("~/") => format!("{}{}", self.home, &p[1..]).trim_end_matches('/').to_string(),
-            p => format!("{}/{}", self.root, p.trim_start_matches("./").trim_end_matches('/')),
+            p => format!("{}/{}", self.root.trim_end_matches('/'), p.trim_start_matches("./").trim_end_matches('/')),
         })
     }
 
@@ -227,7 +232,7 @@ impl Session {
         }
         let req = |words: &[String], hide: bool| {
             let mut r = json!({
-                "q": words.iter().chain(&p.filters).cloned().collect::<Vec<_>>().join(" "),
+                "q": p.query(words),
                 "limit": max, "offset": offset, "git": true, "boost": true,
             });
             // What git ignores isn't the project's, unless asked for.
@@ -378,7 +383,7 @@ impl Session {
         let req = |pattern: &str, regex: bool, globs: &[String], offset: usize| {
             let mut r = json!({
                 "op": "grep", "pattern": pattern, "mode": if regex { "regex" } else { "literal" },
-                "q": p.filters.join(" "), "offset": offset, "budget_ms": 2000, "git": true, "ignored": false,
+                "q": p.query(&[]), "offset": offset, "budget_ms": 2000, "git": true, "ignored": false,
                 // Pages hold `max` lines, several a file: about half as many files do.
                 "limit": if matches!(mode, Out::Content) { max / 2 + 1 } else { max },
                 "per_file": match mode { Out::Count => 1000, Out::Files => 1, Out::Content => if globs.iter().any(|g| is_file_glob(g)) { max } else { 5 } },
@@ -406,13 +411,11 @@ impl Session {
             Some(n) => both(req(&pattern, regex, &p.globs, offset), def_req(n, false, "symbol", 3, 2000)),
             None => (self.ask(&req(&pattern, regex, &p.globs, offset)), Err(String::new())),
         };
-        let mut r = match main {
+        let mut r = value_of(match main {
             // Not a regex after all (an unbalanced paren): as text.
-            Err(e) if regex && !multi && a["regex"].as_bool().is_none() && e.contains("regex") => {
-                self.ask(&req(&pattern, false, &p.globs, offset))?
-            }
-            r => r?,
-        };
+            Err(e) if regex && !multi && a["regex"].as_bool().is_none() && e.contains("regex") => self.ask(&req(&pattern, false, &p.globs, offset)),
+            r => r,
+        })?;
         let mut note = None;
         if offset > 0 && files(&r).is_empty() {
             return Ok(format!("no more matches past cursor {offset}"));
@@ -448,7 +451,7 @@ impl Session {
                         && let Some(w) = spelling(&r2, &pat).filter(|w| *w != pattern)
                     {
                         let mut a2 = a.clone();
-                        a2["query"] = arg_str(a, &["query", "pattern"]).unwrap_or_default().replacen(&pattern, &w, 1).into();
+                        a2["query"] = respell(a, &pattern, &w).into();
                         return Ok(format!("0 matches for '{pattern}'; as '{w}':\n{}", self.grep(&a2, false)?));
                     }
                     (r, note) = (r2, Some(why));
@@ -573,7 +576,13 @@ fn lead(r: &mut Value, defs: &[Value]) {
 
 /// A daemon answer, or its error. An error is not an empty success.
 fn value_of(r: Result<Value, String>) -> Result<Value, String> {
-    r
+    let r = r?;
+    // A partial page can show its hits with a warning, but an empty one
+    // must not trigger spelling fallbacks or claim the search is exhausted.
+    if r["complete"] == false && files(&r).is_empty() {
+        return Err("search stopped early before finding any matches on this page; narrow the search".into());
+    }
+    Ok(r)
 }
 
 /// How a call shows paths (see `Session::view`).
@@ -584,7 +593,7 @@ struct View {
 
 impl View {
     fn show<'a>(&self, path: &'a str) -> &'a str {
-        match path.strip_prefix(self.base.as_str()) {
+        match path.strip_prefix(self.base.trim_end_matches('/')) {
             Some(rest) if rest.starts_with('/') => &rest[1..],
             _ => path,
         }
@@ -693,7 +702,8 @@ impl View {
                     let text = if context > 0 || ls.iter().any(|m| body_of(m, expanded)) { read_text(path) } else { String::new() };
                     let body: Vec<&str> = text.lines().collect();
                     let mut last = 0;
-                    for m in &ls {
+                    // Matches are in line order, including after lead() merges definitions.
+                    for (i, m) in ls.iter().enumerate() {
                         let (ln, text) = (m["line"].as_u64().unwrap_or(0) as usize, m["text"].as_str().unwrap_or(""));
                         if ln <= last {
                             continue;
@@ -719,7 +729,7 @@ impl View {
                             if context == 0 && body[c - 1].trim().is_empty() {
                                 break;
                             }
-                            if ls.iter().any(|m| m["line"].as_u64() == Some(c as u64)) {
+                            if ls.get(i + 1).and_then(|m| m["line"].as_u64()) == Some(c as u64) {
                                 break;
                             }
                             out.push(format!("{c}-{}", clip(body[c - 1], "", 160)));
@@ -859,7 +869,7 @@ fn arg_num(a: &Value, key: &str, default: usize) -> usize {
 fn cursor(a: &Value) -> Result<usize, String> {
     match &a["cursor"] {
         Value::Null => Ok(0),
-        Value::Number(n) => Ok(n.as_u64().unwrap_or(0) as usize),
+        Value::Number(n) => n.as_u64().map(|n| n as usize).ok_or_else(|| format!("bad cursor {n}")),
         Value::String(s) if s.trim().is_empty() => Ok(0),
         Value::String(s) => s.trim().parse().map_err(|_| format!("bad cursor {s}")),
         other => Err(format!("bad cursor {other}")),
@@ -870,7 +880,10 @@ fn cursor(a: &Value) -> Result<usize, String> {
 fn patterns(v: &Value) -> Vec<String> {
     match v {
         Value::Array(a) => a.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).collect(),
-        Value::String(s) if s.trim_start().starts_with('[') => serde_json::from_str(s).unwrap_or_else(|_| vec![s.clone()]),
+        Value::String(s) if s.trim_start().starts_with('[') => match serde_json::from_str::<Vec<Option<String>>>(s) {
+            Ok(list) => list.into_iter().flatten().filter(|s| !s.is_empty()).collect(),
+            Err(_) => vec![s.clone()],
+        },
         Value::String(s) if !s.is_empty() => vec![s.clone()],
         _ => Vec::new(),
     }
@@ -883,6 +896,13 @@ struct Parts {
     words: Vec<String>,
     filters: Vec<String>,
     globs: Vec<String>,
+}
+
+impl Parts {
+    fn query(&self, words: &[String]) -> String {
+        // Restore word boundaries for the daemon's query parser.
+        words.iter().chain(&self.filters).map(|w| format!(r#""{w}""#)).collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// fsearch filters a query may carry as they are. Grep text is code, so
@@ -950,7 +970,7 @@ fn words(s: &str) -> Vec<String> {
     out
 }
 
-/// `*.rs`, `**/*.rs`, `*.{ts,tsx}`: the extensions, as `ext:` takes them.
+/// `*.rs`, `**/*.rs`, `*.ts,tsx`, `*.{ts,tsx}`: the extensions, as `ext:` takes them.
 fn ext_glob(w: &str) -> Option<String> {
     let rest = w.strip_prefix("**/").unwrap_or(w).strip_prefix("*.")?;
     let list = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')).unwrap_or(rest);
@@ -1014,13 +1034,23 @@ fn is_ident(p: &str) -> bool {
     p.len() >= 3 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') && p.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// The identifier is a whole word. Its spelling may also occur in a filter or filename.
+fn respell(a: &Value, pattern: &str, replacement: &str) -> String {
+    let query = arg_str(a, &["query", "pattern"]).unwrap_or_default();
+    words(&query).iter().map(|w| if w == pattern { replacement.to_string() } else { format!(r#""{w}""#) }).collect::<Vec<_>>().join(" ")
+}
+
 /// The spelling of `re` most of `r`'s matching lines use, if one does.
 fn spelling(r: &Value, re: &str) -> Option<String> {
     let re = regex::Regex::new(re).ok()?;
     let mut n: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
     for m in files(r).iter().flat_map(|f| f["matches"].as_array().into_iter().flatten()) {
+        seen.clear();
         for w in re.find_iter(m["text"].as_str().unwrap_or("")) {
-            *n.entry(w.as_str()).or_default() += 1;
+            if seen.insert(w.as_str()) {
+                *n.entry(w.as_str()).or_default() += 1;
+            }
         }
     }
     n.into_iter().max_by_key(|&(w, c)| (c, std::cmp::Reverse(w))).map(|(w, _)| w.to_string()).filter(|w| is_ident(w))
@@ -1031,12 +1061,15 @@ fn spelling(r: &Value, re: &str) -> Option<String> {
 fn variants(id: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut prev = '_';
-    for c in id.chars() {
+    let mut chars = id.chars().peekable();
+    while let Some(c) = chars.next() {
         if c == '_' || c == '-' {
             prev = '_';
             continue;
         }
-        let boundary = prev == '_' || (c.is_ascii_uppercase() && !prev.is_ascii_uppercase()) || (c.is_ascii_digit() != prev.is_ascii_digit());
+        // In HTTPResponse the R starts the next word.
+        let capital = c.is_ascii_uppercase() && (!prev.is_ascii_uppercase() || chars.peek().is_some_and(char::is_ascii_lowercase));
+        let boundary = prev == '_' || capital || (c.is_ascii_digit() != prev.is_ascii_digit());
         if boundary || parts.is_empty() {
             parts.push(String::new());
         }
@@ -1110,6 +1143,9 @@ fn is_def(line: &str, name: Option<&str>) -> bool {
                         });
                         end.map_or("", |e| t[e + 1..].trim_start())
                     });
+                    if *k != "class" && c_fn(line, n) {
+                        return true;
+                    }
                     tail.is_empty() || tail.starts_with(['{', ':', '(']) || ["where", "extends", "implements"].iter().any(|w| tail.starts_with(w))
                 }
                 _ => !tail.ends_with(';') || tail.contains(['=', '{']),
@@ -1128,10 +1164,9 @@ fn c_fn(line: &str, n: &str) -> bool {
     !line.starts_with([' ', '\t'])
         && !t.ends_with(';')
         && !t.starts_with("extern")
-        && t.find(n).is_some_and(|i| {
-            let (before, after) = (&t[..i], t[i + n.len()..].trim_start());
-            after.starts_with('(') && !before.contains(['=', '(']) && (before.is_empty() || before.ends_with([' ', '*']))
-        })
+        && t.split_once('(')
+            .and_then(|(decl, _)| decl.trim_end().strip_suffix(n))
+            .is_some_and(|before| !before.contains('=') && (before.is_empty() || before.ends_with([' ', '\t', '*'])))
 }
 
 /// Does a definition's first line open a body to show: `{`, a macro going
@@ -1206,17 +1241,34 @@ fn clip(line: &str, pat: &str, max: usize) -> String {
         return t.to_string();
     }
     let at = if pat.is_empty() { None } else { t.to_lowercase().find(&pat.to_lowercase()) };
-    let start = at.map_or(0, |i| i.saturating_sub(max / 3));
-    let start = (0..=start).rev().find(|&i| t.is_char_boundary(i)).unwrap_or(0);
+    // Map the lowercase byte offset back to the original character position.
+    let start = at.map_or(0, |mut i| {
+        let pos = t
+            .chars()
+            .take_while(|c| {
+                let bytes = c.to_lowercase().map(char::len_utf8).sum::<usize>();
+                if i < bytes {
+                    return false;
+                }
+                i -= bytes;
+                true
+            })
+            .count();
+        t.char_indices().nth(pos.saturating_sub(max / 3)).map_or(0, |(i, _)| i)
+    });
     let end = t[start..].char_indices().nth(max).map_or(t.len(), |(i, _)| start + i);
     format!("{}{}{}", if start > 0 { "…" } else { "" }, &t[start..end], if end < t.len() { "…" } else { "" })
 }
 
 /// A file's text (for context lines), if it reads as text.
 fn read_text(path: &str) -> String {
+    fsearch::content::open_regular(path.as_bytes()).map(read_context).unwrap_or_default()
+}
+
+fn read_context(file: impl Read) -> String {
     const MAX: u64 = 8 << 20;
     let mut b = Vec::new();
-    match std::fs::File::open(path).and_then(|f| f.take(MAX + 1).read_to_end(&mut b)) {
+    match file.take(MAX + 1).read_to_end(&mut b) {
         Ok(n) if n as u64 <= MAX => String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
         _ => String::new(),
     }
@@ -1224,7 +1276,7 @@ fn read_text(path: &str) -> String {
 
 /// Is `path` `dir` or inside it?
 fn within(path: &str, dir: &str) -> bool {
-    path.strip_prefix(dir).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    path.strip_prefix(dir.trim_end_matches('/')).is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
 /// The repo holding `dir` (its top folder), unless that's the home folder
@@ -1242,52 +1294,81 @@ fn repo_root(dir: &str, home: &str) -> Option<String> {
 
 /// The path of a `file://` URI.
 fn file_uri(u: &str) -> Option<String> {
-    let p = u.strip_prefix("file://")?;
-    let p = p.strip_prefix("localhost").unwrap_or(p);
-    let b = p.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && let Some(h) = p.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(h);
-            i += 3;
-            continue;
+    let uri = u.strip_prefix("file://")?.split(['?', '#']).next()?;
+    let (host, path) = uri.split_once('/')?;
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let mut out = Vec::with_capacity(path.len() + 1);
+    out.push(b'/');
+    let mut bytes = path.bytes();
+    while let Some(b) = bytes.next() {
+        let byte = if b == b'%' {
+            let hi = (bytes.next()? as char).to_digit(16)?;
+            let lo = (bytes.next()? as char).to_digit(16)?;
+            (hi * 16 + lo) as u8
+        } else {
+            b
+        };
+        if byte == 0 {
+            return None;
         }
-        out.push(b[i]);
-        i += 1;
+        out.push(byte);
     }
     let s = String::from_utf8(out).ok()?;
-    Some(s.trim_end_matches('/').to_string()).filter(|s| s.starts_with('/'))
+    let path = s.strip_prefix('/')?.trim_end_matches('/');
+    Some(format!("/{path}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn clipped_match_survives_case_mapping() {
+        for prefix in ["İ", "K", "界", "x"] {
+            let line = format!("{}Needle{}", prefix.repeat(90), "y".repeat(200));
+            let excerpt = clip(&line, "needle", 120);
+            assert!(excerpt.contains("Needle"), "{prefix}: {excerpt}");
+            assert!(excerpt.chars().count() <= 122);
+        }
+    }
+
+    #[test]
+    fn context_does_not_wait_for_a_fifo_writer() {
+        let path = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-context-pipe-{}", std::process::id()));
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_text(p.to_str().unwrap()));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), "");
+    }
+
     /// Context lines come from files of up to 8 MB; one that turns out
     /// longer is not read to its end first.
     #[test]
     fn context_reads_are_bounded() {
-        let f = std::env::temp_dir().join(format!("fsearch-context-{}", std::process::id()));
-        let _ = std::fs::remove_file(&f);
-        let c = std::ffi::CString::new(f.to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        let to = f.clone();
-        let writer = std::thread::spawn(move || {
-            let mut w = std::fs::OpenOptions::new().write(true).open(to).unwrap();
-            let chunk = [b'x'; 64 << 10];
-            (0..512).take_while(|_| w.write_all(&chunk).is_ok()).count() * chunk.len()
-        });
-        let text = read_text(f.to_str().unwrap());
-        let wrote = writer.join().unwrap();
-        std::fs::remove_file(&f).unwrap();
-        assert!(text.is_empty() && wrote < 9 << 20, "read {wrote} bytes");
+        let f = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-context-{}", std::process::id()));
+        let mut source = std::io::repeat(b'x').take(32 << 20);
+        assert!(read_context(&mut source).is_empty());
+        assert_eq!(source.limit(), (24 << 20) - 1);
         std::fs::write(&f, "a\nb\n").unwrap();
         let text = read_text(f.to_str().unwrap());
         std::fs::remove_file(&f).unwrap();
         assert_eq!(text, "a\nb\n");
+    }
+
+    #[test]
+    fn quoted_terms_survive_daemon_requests() {
+        let p = split(r#""a git:bogus" path:"猫 folder""#, false);
+        assert_eq!(fsearch::query::split_words(&p.query(&p.words)), ["a git:bogus", "path:猫 folder"]);
+        let p = split(r#"in:"/project files" needle"#, true);
+        assert_eq!(fsearch::query::split_words(&p.query(&[])), ["in:/project files"]);
     }
 
     #[test]
@@ -1364,6 +1445,14 @@ mod tests {
         assert_ne!(out.lines().find_map(|l| l.strip_prefix("cursor: ")), Some("0"));
     }
 
+    #[test]
+    fn incomplete_empty_grep_is_inconclusive() {
+        let answer = |files: Value| value_of(Ok(json!({"ok": true, "files": files, "complete": false})));
+        assert!(answer(json!([])).is_err());
+        assert!(answer(json!([{"path": "/p/a"}])).is_ok());
+        assert!(value_of(Ok(json!({"files": [], "complete": true}))).is_ok());
+    }
+
     /// A git-status failure is not an empty file list.
     #[test]
     fn git_status_error_is_not_an_empty_list() {
@@ -1401,10 +1490,155 @@ mod tests {
     }
 
     #[test]
+    fn spelling_counts_lines_once() {
+        let r = json!({"files": [{"matches": [
+            {"text": "get_id get_id get_id get_id"},
+            {"text": "getID()"},
+            {"text": "return getID()"}
+        ]}]});
+        assert_eq!(spelling(&r, &variants("getId")).as_deref(), Some("getID"));
+    }
+
+    #[test]
+    fn acronym_spelling_boundaries() {
+        let re = regex::Regex::new(&variants("parseHTTPResponse")).unwrap();
+        assert!(re.is_match("parse_http_response"));
+        assert!(re.is_match("PARSE-HTTP-RESPONSE"));
+        assert!(re.is_match("parseHTTPResponse"));
+        assert!(!re.is_match("parse_h_t_t_p_response"));
+    }
+
+    #[test]
+    fn respelling_preserves_constraints() {
+        let a = json!({"query": r#""in:getId folder" getId.rs getId !test/"#});
+        let p = split(&respell(&a, "getId", "get_id"), true);
+        assert_eq!(p.words, ["get_id"]);
+        assert_eq!(p.filters, ["in:getId folder"]);
+        assert_eq!(p.globs, ["getId.rs", "!test/"]);
+    }
+
+    #[test]
+    fn dense_context_uses_next_match() {
+        let path = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-dense-context-{}", std::process::id()));
+        std::fs::write(&path, "body\n".repeat(21_000)).unwrap();
+        let matches: Vec<_> = (0..1000).map(|i| json!({"line": 1 + 21 * i, "text": "target"})).collect();
+        let r = json!({"files": [{"path": path, "matches": matches}]});
+        let v = View { base: String::new(), head: None };
+        let start = Instant::now();
+        let out = v.list_matches(&r, "target", false, None, Out::Content, 1000, 20, 0, None);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.matches(":target").count(), 1000);
+        assert_eq!(out.matches("-body").count(), 20_000);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn spellings() {
         let re = regex::Regex::new(&variants("prepareUpload")).unwrap();
         assert!(re.is_match("prepare_upload") && re.is_match("PrepareUpload") && re.is_match("PREPARE-UPLOAD"));
         assert!(looks_like_regex("foo|bar") && looks_like_regex("\\bfoo") && !looks_like_regex("|x| x + 1") && !looks_like_regex("a || b"));
         assert!(!looks_like_regex("arr[0]") && looks_like_regex("[a-z]+"));
+    }
+
+    #[test]
+    fn latest_roots_reply_wins() {
+        let mut s = Session::new(PathBuf::new());
+        s.asked_roots = 1;
+        s.ask_roots();
+        s.ask_roots();
+        let reply = |i, path| json!({"id": format!("fsearch-roots-{i}"), "result": {"roots": [{"uri": path}]}});
+        s.message(&reply(3, "file:///new%20project"));
+        s.message(&reply(2, "file:///old"));
+        assert_eq!(s.root, "/new project");
+    }
+
+    #[test]
+    fn cleared_roots_restore_default_project() {
+        let mut s = Session::new(PathBuf::new());
+        let default = s.root.clone();
+        s.asked_roots = 1;
+        s.ask_roots();
+        s.message(&json!({"id":"fsearch-roots-2","result":{"roots":[{"uri":"file:///other"}]}}));
+        assert_eq!(s.root, "/other");
+        s.ask_roots();
+        s.message(&json!({"id":"fsearch-roots-3","result":{"roots":[]}}));
+        assert_eq!(s.root, default);
+    }
+
+    #[test]
+    fn encoded_pattern_lists_match_arrays() {
+        for list in [json!(["", "café", ""]), json!([""]), json!(["x", null, "y"])] {
+            assert_eq!(patterns(&json!(list.to_string())), patterns(&list));
+        }
+        assert_eq!(patterns(&json!("[literal]")), ["[literal]"]);
+    }
+
+    #[test]
+    fn numeric_arrays_are_literal_patterns() {
+        for literal in ["[0]", "[1, 2]", r#"["x", 1]"#] {
+            assert_eq!(patterns(&json!(literal)), [literal]);
+        }
+    }
+
+    #[test]
+    fn reject_invalid_page_offsets() {
+        for value in [json!(-1), json!(0.5), json!("-1"), json!("0.5")] {
+            assert!(cursor(&json!({"cursor": value})).is_err(), "{value}");
+        }
+        let last = crate::server::MAX_FETCH;
+        assert_eq!(cursor(&json!({"cursor": last.to_string()})), Ok(last));
+    }
+
+    #[test]
+    fn comma_separated_extensions_become_filters() {
+        for query in ["*.ts,tsx", "**/*.ts,tsx", "*.{ts,tsx}"] {
+            let parts = split(query, false);
+            assert_eq!(parts.filters, ["ext:ts,tsx"], "{query}");
+            assert!(parts.globs.is_empty());
+        }
+        let parts = split("needle *.ts,tsx", true);
+        assert_eq!(parts.words, ["needle"]);
+        assert_eq!(parts.filters, ["ext:ts,tsx"]);
+    }
+
+    #[test]
+    fn function_name_also_in_return_type() {
+        assert!(is_def("struct packet *packet(int n) {", Some("packet")));
+        assert!(is_def("packet_t\tpacket (int n)", Some("packet")));
+        assert!(!is_def("packet_t unpack_packet(int n)", Some("packet")));
+        assert!(!is_def("packet_t x = packet(n)", Some("packet")));
+    }
+
+    #[test]
+    fn root_workspace_displays_project_relative_paths() {
+        let mut s = Session::new(PathBuf::new());
+        s.root = "/".into();
+        let view = s.view(&Some("/src".into()));
+        assert_eq!(view.head, None);
+        assert_eq!(view.show("/src/猫.rs"), "src/猫.rs");
+        assert_eq!(s.view(&None).show("/README"), "README");
+        s.root = "/src".into();
+        assert_eq!(s.view(&None).show("/src2/a"), "/src2/a");
+    }
+
+    #[test]
+    fn filesystem_root_uri_is_a_project() {
+        for uri in ["file:///", "file://localhost/"] {
+            assert_eq!(file_uri(uri).as_deref(), Some("/"));
+        }
+        let mut s = Session::new(PathBuf::new());
+        s.root = "/".into();
+        assert_eq!(s.scope(&json!({"path":"./src"})).as_deref(), Some("/src"));
+        assert_eq!(s.scope(&json!({})), None);
+    }
+
+    #[test]
+    fn root_uri_uses_only_the_local_path() {
+        assert_eq!(file_uri("file:///a%23b%3Fc?view=1#tab").as_deref(), Some("/a#b?c"));
+        assert_eq!(file_uri("file://remote/project"), None);
+        assert_eq!(file_uri("file://localhost%2Fremote/project"), None);
+        assert_eq!(file_uri("file:///bad%00dir"), None);
+        assert_eq!(file_uri("file:///bad%+1"), None);
+        assert_eq!(file_uri("file:///bad%2"), None);
     }
 }

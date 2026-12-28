@@ -107,7 +107,11 @@ fn try_lock(f: &std::fs::File) -> bool {
 /// launchd bootout) is just waited for.
 pub fn stop(dir: &Path) -> Result<(), String> {
     let path = dir.join("socket.lock");
-    let Ok(lock) = std::fs::File::open(&path) else { return Ok(()) };
+    let lock = match std::fs::File::open(&path) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     let mut killed = None;
     for _ in 0..300 {
         if try_lock(&lock) {
@@ -263,10 +267,13 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
         "recent" => {
             // What you worked on lately (under `in:`, passing the query),
             // best first: opens and your commits (see `frecent`).
-            let (q, _) = parse_request(v, engine.home())?;
+            let (mut q, sels) = parse_request(v, engine.home())?;
+            let x = Extras::parse(v, &mut q, sels, false, false, engine.home())?;
+            x.ready(cx, &q)?;
             let top = frecent(cx, q.scope.as_deref(), fsearch::query::now_secs());
-            let hits = top.into_iter().filter_map(|(p, s)| Some(Found { score: (s * 100.0) as i32, ..found(&q, &p)? }));
-            Ok(Reply::Hits(hits.take(q.limit).collect(), 0, None, v.get("git") == Some(&Value::Bool(true))))
+            let hits =
+                top.into_iter().filter(|(p, _)| x.keep(&cx.git, p)).filter_map(|(p, s)| Some(Found { score: (s * 100.0) as i32, ..found(&q, &p)? }));
+            Ok(Reply::Hits(hits.take(q.limit).collect(), 0, None, x.annotate))
         }
         "git" => {
             // The repo holding a folder, its status read in the background
@@ -426,7 +433,7 @@ impl Extras {
                 q.scope = Some(dir);
             }
             if q.exts.is_empty() {
-                q.exts = glob_exts(g);
+                q.exts = folded_glob_exts(g);
             }
             q.path_re = Some(re);
         }
@@ -557,8 +564,21 @@ fn within(path: &[u8], dir: &[u8]) -> bool {
 
 /// A path as a hit, if it exists and the query matches it.
 fn found(q: &Query, path: &[u8]) -> Option<Found> {
+    found_git(q, path, 0)
+}
+
+/// Only a missing deletion can stand in for a zero-sized file.
+fn found_git(q: &Query, path: &[u8], bits: u8) -> Option<Found> {
+    use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
+    let m = match std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path)) {
+        Ok(m) => m,
+        Err(e) if bits & git::DELETED != 0 && matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            let score = q.match_path(path, KIND_FILE, 0, 0)?;
+            return Some(Found { path: PathBuf::from(std::ffi::OsStr::from_bytes(path)), kind: KIND_FILE, size: 0, mtime: 0, score });
+        }
+        Err(_) => return None,
+    };
     let t = m.file_type();
     let kind = if t.is_dir() {
         KIND_DIR
@@ -605,10 +625,7 @@ fn is_content_query(op: &str, v: &Value) -> bool {
         return true;
     }
     let q = v.get("q").and_then(Value::as_str).unwrap_or("");
-    fsearch::query::split_words(q).iter().any(|tok| {
-        let t = tok.strip_prefix('!').unwrap_or(tok);
-        ["grep:", "regex:", "sym:", "content:", "symbol:"].iter().any(|k| t.starts_with(k))
-    })
+    fsearch::query::split_words(q).iter().any(|t| ["grep:", "regex:", "sym:", "content:", "symbol:"].iter().any(|k| t.starts_with(k)))
 }
 
 /// `~` and `~/` expand to `home`. A relative path joins `cwd` when the request has one, else `home`.
@@ -628,19 +645,6 @@ fn resolve(p: &str, home: &str, cwd: Option<&[u8]>) -> Vec<u8> {
         if base.is_empty() || base == "/" { format!("/{expanded}") } else { format!("{base}/{expanded}") }
     };
     std::fs::canonicalize(&full).map_or_else(|_| full.into_bytes(), |c| c.as_os_str().as_bytes().to_vec())
-}
-
-/// A path as a hit of a git listing. A deletion has no inode and is still a file hit.
-/// Any other missing path is not.
-fn found_git(q: &Query, path: &[u8], bits: u8) -> Option<Found> {
-    if let Some(f) = found(q, path) {
-        return Some(f);
-    }
-    if bits & git::DELETED == 0 {
-        return None;
-    }
-    let score = q.match_path(path, KIND_FILE, 0, 0)?;
-    Some(Found { path: PathBuf::from(std::ffi::OsStr::from_bytes(path)), kind: KIND_FILE, size: 0, mtime: 0, score })
 }
 
 /// The most hits a search looks through for a page that passes its globs,
@@ -745,6 +749,7 @@ fn nearness(near: &[u8], path: &[u8]) -> i32 {
 /// that's in it (`tests/`). `**` spans folders, `*` and `?` stay within one,
 /// `[...]` and `{a,b}` as in a shell.
 fn glob_regex(glob: &str, base: &[u8]) -> Result<Regex, String> {
+    let base = base.strip_suffix(b"/").unwrap_or(base);
     let g = glob.strip_prefix("./").unwrap_or(glob);
     let (body, dir) = g.strip_suffix('/').map_or((g, false), |b| (b, true));
     let mut re = String::from("(?is)^");
@@ -781,7 +786,7 @@ fn translate(g: &str, re: &mut String) -> Result<(), String> {
             '*' => *re += "[^/]*",
             '?' => *re += "[^/]",
             '[' => {
-                re.push('[');
+                *re += "[[";
                 if cs.peek().is_some_and(|&c| c == '!' || c == '^') {
                     cs.next();
                     re.push('^');
@@ -799,7 +804,7 @@ fn translate(g: &str, re: &mut String) -> Result<(), String> {
                     }
                     first = false;
                 }
-                re.push(']');
+                *re += "]&&[^/]]";
             }
             '{' => {
                 braces += 1;
@@ -834,13 +839,13 @@ fn glob_split<'a>(g: &'a str, base: &[u8]) -> Option<(Vec<u8>, &'a str)> {
     let parts: Vec<&str> = body.split('/').collect();
     let lit: Vec<&str> = parts[..parts.len() - 1].iter().take_while(|p| !p.contains(['*', '?', '[', '{', '\\'])).copied().collect();
     let rest = &body[lit.iter().map(|p| p.len() + 1).sum()..];
-    let mut dir = if abs { Vec::new() } else { base.to_vec() };
+    let mut dir = if abs { Vec::new() } else { base.strip_suffix(b"/").unwrap_or(base).to_vec() };
     for p in lit {
         dir.push(b'/');
         dir.extend_from_slice(p.as_bytes());
     }
     let real = std::fs::canonicalize(std::ffi::OsStr::from_bytes(&dir)).map_or(dir, |p| p.as_os_str().as_bytes().to_vec());
-    Some((real, rest))
+    Some((if real == b"/" { Vec::new() } else { real }, rest))
 }
 
 /// The extensions a glob's name part allows, if it names them all (`*.rs`,
@@ -848,10 +853,40 @@ fn glob_split<'a>(g: &'a str, base: &[u8]) -> Option<(Vec<u8>, &'a str)> {
 fn glob_exts(g: &str) -> Vec<Vec<u8>> {
     let name = g.rsplit('/').next().unwrap_or(g);
     let Some(rest) = name.strip_prefix("*.") else { return Vec::new() };
-    let list = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')).unwrap_or(rest);
+    let list = match rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+        Some(list) => list,
+        None if rest.contains(',') => return Vec::new(),
+        None => rest,
+    };
     let exts: Vec<Vec<u8>> = list.split(',').map(|e| e.to_ascii_lowercase().into_bytes()).collect();
     let plain = exts.iter().all(|e| !e.is_empty() && e.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
     if plain { exts } else { Vec::new() }
+}
+
+/// The path regex folds Unicode, but extension slots fold only ASCII.
+/// Include the two extra spellings of ASCII letters, abandoning the
+/// prefilter if the combinations would be expensive.
+fn folded_glob_exts(g: &str) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for ext in glob_exts(g) {
+        let start = out.len();
+        out.push(ext);
+        for i in (0..out[start].len()).rev() {
+            let other = match out[start][i] {
+                b's' => "ſ",
+                b'k' => "K",
+                _ => continue,
+            };
+            if out.len() > 32 {
+                return Vec::new();
+            }
+            for j in start..out.len() {
+                let e = &out[j];
+                out.push([&e[..i], other.as_bytes(), &e[i + 1..]].concat());
+            }
+        }
+    }
+    out
 }
 
 /// Content search. The pattern comes from `pattern` (+ `mode`), `patterns`
@@ -1161,6 +1196,36 @@ mod tests {
     use std::io::Read;
 
     #[test]
+    fn stop_reports_lock_open_errors() {
+        let file = std::env::current_exe().unwrap();
+        assert!(stop(&file).is_err());
+        let missing = std::env::temp_dir().join(format!("fsearch-absent-{}", std::process::id()));
+        assert!(stop(&missing).is_ok());
+    }
+
+    #[test]
+    fn recent_applies_git_filters() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-recent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = std::fs::File::create(dir.join("daemon.lock")).unwrap();
+        assert!(try_lock(&lock));
+        let home = dir.to_str().unwrap();
+        let engine = Engine::start(Options { dir: dir.clone(), home: home.into(), skip: Some(Vec::new()) }).unwrap();
+        let file = dir.join("猫.rs");
+        std::fs::write(&file, "").unwrap();
+        let history = dir.join("frecency");
+        std::fs::write(&history, format!("1\t{}\t{}\n", fsearch::query::now_secs(), file.display())).unwrap();
+        let cx = Ctx { engine, git: Git::new(home), frecency: Frecency::load(history) };
+        let count = |q| {
+            let Reply::Hits(h, ..) = run(&json!({"op":"recent", "q":q, "in":home}), &cx).unwrap() else { panic!() };
+            h.len()
+        };
+        let counts = (count(""), count("git:staged"), count("!git:staged"));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(counts, (1, 0, 1));
+    }
+
+    #[test]
     fn near() {
         let n = |a: &str, b: &str| nearness(a.as_bytes(), b.as_bytes());
         assert_eq!((n("/p/src/a.rs", "/p/src/b.rs"), n("/p/src/a.rs", "/p/src/a.rs")), (12, -20));
@@ -1241,6 +1306,17 @@ mod tests {
     }
 
     /// A grep field selects grep. A path whose text contains `content:` does not.
+    #[test]
+    fn excluded_names_do_not_request_a_grep() {
+        for key in ["grep", "regex", "sym", "content", "symbol"] {
+            let v = json!({"q": format!("main !{key}:old")});
+            let q = parse_request(&v, "/h").unwrap().0;
+            assert!(q.grep.is_none() && q.tokens[1].negate);
+            assert!(!is_content_query("search", &v), "{key}");
+            assert!(is_content_query("search", &json!({"q": format!("!{key}:old grep:new")})));
+        }
+    }
+
     #[test]
     fn grep_field_selects_grep_and_a_path_does_not() {
         assert!(is_content_query("search", &json!({"q": "main", "grep": "foo"})));
@@ -1672,6 +1748,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn recreated_git_file_uses_real_metadata() {
+        let file = std::env::current_exe().unwrap();
+        let path = file.as_os_str().as_bytes();
+        let empty = Query::parse("size:<1", "/h").unwrap();
+        assert!(found_git(&empty, path, git::DELETED).is_none());
+        let present = Query::parse("size:>0", "/h").unwrap();
+        assert_eq!(found_git(&present, path, git::DELETED).unwrap().size, file.metadata().unwrap().len());
+    }
+
+    #[test]
+    fn deleted_git_file_under_a_regular_file_is_a_hit() {
+        let file = std::env::current_exe().unwrap().join("fsearch-deleted.rs");
+        let path = file.as_os_str().as_bytes();
+        let q = Query::parse("fsearch-deleted", "/h").unwrap();
+        assert!(found_git(&q, path, git::DELETED).is_some());
+        assert!(found_git(&q, path, git::MODIFIED).is_none());
+    }
+
     /// A deleted path still matches `git:modified`. A missing modified path does not.
     #[test]
     fn deleted_git_file_is_a_hit() {
@@ -1679,5 +1774,40 @@ mod tests {
         let p = b"/no/such/fsearch-deleted.rs";
         assert!(found_git(&q, p, git::DELETED).is_some());
         assert!(found_git(&q, p, git::MODIFIED).is_none());
+    }
+
+    #[test]
+    fn glob_classes_stay_in_one_component() {
+        let re = glob_regex("a[!x]b", b"/p").unwrap();
+        assert!(re.is_match(b"/p/a-b"));
+        assert!(!re.is_match(b"/p/a/b"));
+        let re = glob_regex("a[.-0]b", b"/p").unwrap();
+        assert!(re.is_match(b"/p/a0b"));
+        assert!(!re.is_match(b"/p/a/b"));
+    }
+
+    #[test]
+    fn root_globs_use_one_separator() {
+        for g in ["*.rs", "**/*.rs", "src/*.rs"] {
+            assert!(glob_regex(g, b"/").unwrap().is_match(b"/src/a.rs"), "{g}");
+        }
+        assert!(glob_regex("/../*.rs", b"/").unwrap().is_match(b"/a.rs"));
+    }
+
+    #[test]
+    fn glob_prefilter_keeps_unicode_case_matches() {
+        for (glob, path) in [("*.rs", "/p/a.rſ"), ("*.{md,KS}", "/p/a.Kſ"), ("*.kkkkkkkk", "/p/a.Kkkkkkkk")] {
+            let mut q = Query::parse("", "/h").unwrap();
+            Extras::parse(&json!({"glob":glob}), &mut q, vec![], false, false, "/h").unwrap();
+            assert!(q.path_re.as_ref().unwrap().is_match(path.as_bytes()));
+            assert!(q.match_path(path.as_bytes(), KIND_FILE, 1, 1).is_some(), "{glob}");
+        }
+    }
+
+    #[test]
+    fn literal_comma_in_extension() {
+        assert!(glob_regex("*.rs,md", b"/p").unwrap().is_match(b"/p/a.rs,md"));
+        assert!(glob_exts("*.rs,md").is_empty());
+        assert_eq!(glob_exts("*.{rs,md}"), [b"rs", b"md"]);
     }
 }
