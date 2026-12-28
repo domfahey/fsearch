@@ -1035,6 +1035,10 @@ fn compact(shared: &Shared) {
     log(format!("compacted to {n} entries in {:.2?}", t.elapsed()));
 }
 
+fn notify_root(shared: &Shared) {
+    shared.on_change.read().unwrap().iter().for_each(|f| f(&[(&b"/"[..], true)]));
+}
+
 /// FSEvents lost track of / (dropped events, or no history back to our
 /// save): relist every folder modified since we were last in sync, plus the
 /// folders of indexed text files edited since (an edit in place doesn't
@@ -1067,7 +1071,7 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32) {
     };
     let n = dirs.len();
     let _ = shared.content_tx.send((dirs, trees));
-    shared.on_change.read().unwrap().iter().for_each(|f| f(&[(&b"/"[..], true)]));
+    notify_root(shared);
     log(format!(
         "FSEvents lost track of / ({why}, flags {flags:#x}): relisted {n} folders changed since {from} in {:.2?} ({stat_time:.2?} checking)",
         t.elapsed()
@@ -1320,7 +1324,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                         }
                         continue;
                     }
-                    // Only the relist should notify hooks and queue content work for this drop.
+                    // Leave content work to the relist, even if it has to wait.
                     rebuild = true;
                     root_flags |= e.flags;
                     if e.stream == current {
@@ -1466,6 +1470,10 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
             if relist_in(last_relist, Instant::now()).is_none() {
                 relist_changed(shared, why, flags);
                 (gap, replays, relist_due, last_relist) = (None, 0, None, Some(Instant::now()));
+            } else if root_flags != 0 {
+                // Refresh Git once for this drop batch, not on every wake
+                // while the relist is pending.
+                notify_root(shared);
             }
         } else if let Some(from) = replay {
             log(format!("FSEvents dropped events before we read them: replaying from {from}"));
@@ -1799,8 +1807,8 @@ mod tests {
         let kernel_drop = |id| fsevents::Event { path: b"/".to_vec(), flags: MUST_SCAN_SUBDIRS | KERNEL_DROPPED, id, stream: 0 };
         let (seen, notifications) = std::sync::mpsc::channel();
         s.on_change.write().unwrap().push(Box::new(move |paths| {
-            for &(path, _) in paths {
-                let _ = seen.send(path.to_vec());
+            for &(path, recursive) in paths {
+                let _ = seen.send((path.to_vec(), recursive));
             }
         }));
         // The first drop is relisted at once, which starts the cooldown, and
@@ -1811,17 +1819,19 @@ mod tests {
         wait("the watermark to catch up", &|| event_id() == 150);
         // The second waits the cooldown out. Once the loop has it in hand,
         // a save is asked for.
-        assert_eq!(notifications.recv_timeout(Duration::from_secs(10)).unwrap(), b"/");
+        assert_eq!(notifications.recv_timeout(Duration::from_secs(10)).unwrap(), (b"/".to_vec(), true));
         let marker = b"/nonexistent-fsearch-marker".to_vec();
         s.wake.send(vec![kernel_drop(200), fsevents::Event { path: marker.clone(), flags: 0, id: 201, stream: 0 }]).unwrap();
-        assert_eq!(notifications.recv_timeout(Duration::from_secs(10)).unwrap(), marker);
+        assert_eq!(notifications.recv_timeout(Duration::from_secs(10)).unwrap(), (marker, false));
         s.save_requested.store(true, Ordering::Relaxed);
         s.wake.send(Vec::new()).unwrap();
         let path = d.join("index.bin");
         wait("the save", &|| Index::saved_event_id(&path).is_some());
         let saved = Index::saved_event_id(&path).unwrap();
         let _ = std::fs::remove_dir_all(&d);
-        assert!(notifications.try_recv().is_err(), "unexpected root notification during cooldown");
+        // Git needs a recursive refresh even while the second relist waits.
+        assert_eq!(notifications.try_recv(), Ok((b"/".to_vec(), true)));
+        assert!(notifications.try_recv().is_err(), "duplicate notification during cooldown");
         assert!(saved < 200, "saved watermark {saved} is past the kernel drop at 200 whose relist is still pending");
     }
     /// The folders above `path`, as listings of an index that holds nothing
