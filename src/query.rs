@@ -1153,10 +1153,11 @@ pub fn split_words(s: &str) -> Vec<String> {
 fn range(v: &str, p: fn(&str) -> Option<(u64, bool)>) -> Result<(u64, u64), String> {
     let bad = || format!("bad range {v}");
     let below = |s: &str| p(s).map(|(x, whole)| if whole { x.checked_sub(1) } else { Some(x) });
-    let p = |s: &str| p(s).map(|(x, _)| x);
     if let Some(r) = v.strip_prefix(">=") {
-        return Ok((p(r).ok_or_else(bad)?, u64::MAX));
+        let (x, whole) = p(r).ok_or_else(bad)?;
+        return Ok(x.checked_add(u64::from(!whole)).map_or((1, 0), |lo| (lo, u64::MAX)));
     }
+    let p = |s: &str| p(s).map(|(x, _)| x);
     // Strict bounds past the ends are empty, (1, 0).
     if let Some(r) = v.strip_prefix('>') {
         return Ok(p(r).ok_or_else(bad)?.checked_add(1).map_or((1, 0), |lo| (lo, u64::MAX)));
@@ -4261,6 +4262,14 @@ mod tests {
         let l = live();
         let q = Query::parse(&format!("limit:{} ab", usize::MAX), "/h").unwrap();
         assert_eq!(Searcher { live: &l }.search(&q).len(), 2);
+    }
+
+    #[test]
+    fn inclusive_minimum_between_integers() {
+        assert_eq!(range(">=1.5", parse_size), Ok((2, u64::MAX)));
+        assert_eq!(range(">=1.5s", parse_age), Ok((2, u64::MAX)));
+        assert_eq!(range(">=1.5kb", parse_size), Ok((1500, u64::MAX)));
+        assert_eq!(range(">=18446744073709551615.1", parse_size), Ok((1, 0)));
     }
 
     /// Strict bounds leave the bound out: size:>5 and size:<5 don't take 5.
