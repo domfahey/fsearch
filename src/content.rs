@@ -2228,7 +2228,7 @@ impl Content {
         let shared = sharing(segs.iter().zip(0..).flat_map(|(s, si)| s.runs.iter().map(move |&(_, g, n)| (g, n, si))).collect());
         let mut si = 0..;
         segs.retain(|_| !shared.contains(&si.next().unwrap()));
-        let next_id = segs.iter().map(|s| s.id + 1).max().unwrap_or(1);
+        let next_id = segs.iter().map(|s| s.id).max().unwrap_or(0).wrapping_add(1);
         #[rustfmt::skip]
         let mut c = Content { dir, segs, next_id, gids: Vec::new(), base: Vec::new(), blocks: Vec::new(), copies: Vec::new(), users: Vec::new(), sources: Vec::new() };
         c.link();
@@ -2493,8 +2493,13 @@ impl Content {
     }
 
     pub fn alloc_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id - 1
+        loop {
+            let id = self.next_id;
+            self.next_id = id.wrapping_add(1);
+            if !self.segs.iter().any(|s| s.id == id) {
+                return id;
+            }
+        }
     }
 
     pub fn push(&mut self, seg: Segment) {
@@ -5623,6 +5628,19 @@ mod tests {
         common_segment(&d, 1, 2);
         std::fs::write(d.join("manifest"), "1\n1\n").unwrap();
         assert_eq!(dense_search(&d).unwrap().0, vec![1]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn segment_ids_wrap_without_reusing_live_files() {
+        let d = segment_fixture("segment_ids_wrap_without_reusing_live_files");
+        common_segment(&d, u64::MAX, 1);
+        std::fs::write(d.join("manifest"), u64::MAX.to_string()).unwrap();
+        let mut c = Content::open_shared(d.clone());
+        assert_eq!(c.docs(), 1);
+        assert_ne!(c.alloc_id(), u64::MAX);
+        c.next_id = u64::MAX;
+        assert_ne!(c.alloc_id(), u64::MAX);
         std::fs::remove_dir_all(d).unwrap();
     }
 
