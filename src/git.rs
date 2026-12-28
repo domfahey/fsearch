@@ -324,15 +324,21 @@ impl Git {
         // makes the memo stale.
         {
             let mut memo = self.dirs.lock().unwrap();
-            let stale = dirs.iter().any(|(d, below)| {
+            let mut stale = HashSet::new();
+            for &(d, below) in dirs {
                 // A recursive event can hide a .git change anywhere below d.
-                *below || memo.get(*d).is_some_and(|r| {
-                    let root = r.as_ref().is_some_and(|r| r.root == *d);
-                    root != std::fs::symlink_metadata(OsStr::from_bytes(&[d, &b"/.git"[..]].concat())).is_ok()
-                })
-            });
-            if stale {
+                let changed = |r: &Option<Arc<Repo>>| {
+                    let root = r.as_ref().is_some_and(|r| r.root == d);
+                    root != std::fs::symlink_metadata(OsStr::from_bytes(&[d, b"/.git"].concat())).is_ok()
+                };
+                if below || memo.get(d).is_some_and(changed) {
+                    stale.insert(std::path::Path::new(OsStr::from_bytes(d)));
+                }
+            }
+            if stale.contains(std::path::Path::new("/")) {
                 memo.clear();
+            } else if !stale.is_empty() {
+                memo.retain(|p, _| !std::path::Path::new(OsStr::from_bytes(p)).ancestors().any(|a| stale.contains(a)));
             }
         }
         let repos = self.repos.lock().unwrap().clone();
@@ -874,6 +880,21 @@ mod tests {
         let repo = g.repo(file.as_os_str().as_bytes());
         std::fs::remove_dir_all(&d).unwrap();
         assert_eq!(repo.as_ref().map(|r| r.root.as_slice()), Some(sub.as_os_str().as_bytes()));
+    }
+
+    #[test]
+    fn recursive_events_preserve_unrelated_cached_folders() {
+        let g = Git::new("/nonexistent");
+        for p in ["/a", "/a/b", "/ab", "/other"] {
+            g.dirs.lock().unwrap().insert(p.as_bytes().to_vec(), None);
+        }
+        g.changed(&[(b"/a", true)]);
+        let memo = g.dirs.lock().unwrap();
+        assert_eq!(memo.len(), 2);
+        assert!(memo.contains_key(b"/ab".as_slice()) && memo.contains_key(b"/other".as_slice()));
+        drop(memo);
+        g.changed(&[(b"/", true)]);
+        assert!(g.dirs.lock().unwrap().is_empty());
     }
 
     #[test]
