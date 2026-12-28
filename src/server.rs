@@ -781,7 +781,7 @@ fn translate(g: &str, re: &mut String) -> Result<(), String> {
             '*' => *re += "[^/]*",
             '?' => *re += "[^/]",
             '[' => {
-                re.push('[');
+                *re += "[[";
                 if cs.peek().is_some_and(|&c| c == '!' || c == '^') {
                     cs.next();
                     re.push('^');
@@ -799,7 +799,7 @@ fn translate(g: &str, re: &mut String) -> Result<(), String> {
                     }
                     first = false;
                 }
-                re.push(']');
+                *re += "]&&[^/]]";
             }
             '{' => {
                 braces += 1;
@@ -1679,5 +1679,15 @@ mod tests {
         let p = b"/no/such/fsearch-deleted.rs";
         assert!(found_git(&q, p, git::DELETED).is_some());
         assert!(found_git(&q, p, git::MODIFIED).is_none());
+    }
+
+    #[test]
+    fn glob_classes_stay_in_one_component() {
+        let re = glob_regex("a[!x]b", b"/p").unwrap();
+        assert!(re.is_match(b"/p/a-b"));
+        assert!(!re.is_match(b"/p/a/b"));
+        let re = glob_regex("a[.-0]b", b"/p").unwrap();
+        assert!(re.is_match(b"/p/a0b"));
+        assert!(!re.is_match(b"/p/a/b"));
     }
 }
