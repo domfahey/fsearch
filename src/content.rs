@@ -4798,6 +4798,9 @@ struct Info {
 type Set = Vec<Vec<u8>>;
 
 const MAX_EXACT: usize = 16;
+// Limit repeated prefix/suffix copying. Longer matches are planned in
+// pieces, just like alternatives that exceed MAX_EXACT.
+const MAX_CROSS_BYTES: usize = 256;
 
 impl Info {
     fn exact(set: Set) -> Info {
@@ -4820,7 +4823,7 @@ impl Info {
 /// Every string of `a` followed by one of `b`, if that's few enough.
 fn cross(a: &Option<Set>, b: &Option<Set>) -> Option<Set> {
     let (a, b) = (a.as_ref()?, b.as_ref()?);
-    if a.len() * b.len() > MAX_EXACT {
+    if a.len() * b.len() > MAX_EXACT || a.iter().map(Vec::len).max()? + b.iter().map(Vec::len).max()? > MAX_CROSS_BYTES {
         return None;
     }
     let mut set: Set = a.iter().flat_map(|x| b.iter().map(move |y| [x.as_slice(), y].concat())).collect();
@@ -4836,7 +4839,7 @@ fn exact_query(set: Option<Set>) -> TQ {
     let Some(set) = set.filter(|set| !set.is_empty() && set.iter().all(|s| s.len() >= 3)) else { return TQ::All };
     let tris: Vec<Vec<u32>> = set.iter().map(|s| trigrams_small(s)).collect();
     let common: Vec<u32> = tris[0].iter().copied().filter(|t| tris.iter().all(|ts| ts.binary_search(t).is_ok())).collect();
-    let rest: Vec<TQ> = tris.iter().map(|ts| TQ::And(ts.iter().filter(|t| !common.contains(t)).map(|&t| TQ::Tri(t)).collect())).collect();
+    let rest: Vec<TQ> = tris.iter().map(|ts| TQ::And(ts.iter().filter(|t| common.binary_search(t).is_err()).map(|&t| TQ::Tri(t)).collect())).collect();
     let mut q = TQ::And(common.into_iter().map(TQ::Tri).collect());
     if rest.iter().all(|r| !matches!(r, TQ::And(v) if v.is_empty())) {
         q = and(q, TQ::Or(rest));
@@ -5094,6 +5097,17 @@ mod tests {
             assert_eq!(rules.decide(b"dir/space", false), None);
             assert_eq!(rules.decide(b"dir/keep.tmp", false), Some(false));
         }
+    }
+
+    #[test]
+    fn long_regex_keeps_bounded_intermediate_strings() {
+        // Each class folds to one byte. Growing the exact prefix on every
+        // concatenation copies quadratic bytes.
+        let h = regex_syntax::Parser::new().parse(&"[aA]".repeat(8192)).unwrap();
+        let plan = info(&h);
+        assert!(plan.exact.is_none());
+        assert!(plan.prefix.unwrap()[0].len() <= MAX_CROSS_BYTES);
+        assert!(plan.suffix.unwrap()[0].len() <= MAX_CROSS_BYTES);
     }
 
     #[test]
