@@ -626,7 +626,8 @@ pub fn lstat(path: &[u8]) -> Option<OEnt> {
         libc::S_IFLNK => walk::KIND_LINK,
         _ => walk::KIND_OTHER,
     };
-    Some(OEnt::new(path, kind, st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
+    let hidden = if st.st_flags & libc::UF_HIDDEN != 0 { walk::FLAG_HIDDEN } else { 0 };
+    Some(OEnt::new(path, kind | hidden, st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
 }
 
 #[cfg(test)]
@@ -774,6 +775,19 @@ mod tests {
         assert!(live.over.contains_key(&b"/disk/new"[..]));
         live.apply(event(KIND_DIR | FLAG_MOUNT, HashMap::new()));
         assert!(!live.over.contains_key(&b"/disk/new"[..]));
+    }
+
+    #[test]
+    fn recursive_fetch_keeps_hidden_flag() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::env::temp_dir().join(format!("fsearch-hidden-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        use std::os::fd::AsRawFd;
+        assert_eq!(unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_HIDDEN) }, 0);
+        let live = Live::new(Index::build(vec![Listing::default()], 0, 0, b""));
+        let f = live.fetch(path.as_os_str().as_bytes(), true);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(f.attrs.unwrap().kind, walk::KIND_FILE | walk::FLAG_HIDDEN);
     }
 
     #[test]
