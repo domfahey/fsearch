@@ -533,6 +533,13 @@ impl Git {
                 if specs.is_empty() {
                     return self.read_all(r);
                 }
+                // read_dir misses deletions. Ask the index for missing root
+                // files and recheck staged deletions already gone from it.
+                let missing = self.run(&r.root, &["ls-files", "--deleted", "-z", "--", ":(glob)*"], &[])?;
+                let staged = s.files.iter().filter(|(p, b)| **b & DELETED != 0 && !p.contains(&b'/')).map(|(p, _)| &p[..]);
+                for p in missing.split(|&b| b == 0).filter(|p| !p.is_empty()).chain(staged) {
+                    specs.push([b":(literal)", p].concat());
+                }
             } else {
                 specs.push([b":(glob)", &glob_escape(d)[..], b"/*"].concat());
             }
@@ -801,6 +808,24 @@ mod tests {
         let snapshot = g.read_all(&r).unwrap();
         std::fs::remove_dir_all(d).unwrap();
         assert_eq!(snapshot.status(b"a.txt"), STAGED | DELETED | UNTRACKED);
+    }
+
+    #[test]
+    fn root_refresh_finds_missing_tracked_files_beside_siblings() {
+        let Some((d, git)) = test_repo("root-deleted") else { return };
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        std::fs::write(d.join("sibling"), "two").unwrap();
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let before = g.read_all(&r).unwrap();
+        std::fs::remove_file(d.join("a.txt")).unwrap();
+        let deleted = g.update(&r, &before, root_changed(), false).unwrap();
+        git(&["add", "-u"]);
+        let staged = g.read_all(&r).unwrap();
+        let refreshed = g.update(&r, &staged, root_changed(), false).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert_eq!(deleted.status(b"a.txt"), DELETED);
+        assert_eq!(refreshed.status(b"a.txt"), STAGED | DELETED);
     }
 
     #[test]
