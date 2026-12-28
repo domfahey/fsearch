@@ -519,6 +519,7 @@ impl Git {
                 // The root's own entries, one by one (a folder as itself, not
                 // all below): a `*` there makes git look through every folder
                 // for untracked files (1.5 s on Chromium).
+                let mut present = HashSet::new();
                 for e in std::fs::read_dir(OsStr::from_bytes(&r.root)).ok()? {
                     let e = e.ok()?;
                     let name = e.file_name();
@@ -529,15 +530,17 @@ impl Git {
                         true => [b":(glob)", &glob_escape(name.as_bytes())[..]].concat(),
                         false => [b":(literal)", name.as_bytes()].concat(),
                     });
+                    present.insert(name.as_bytes().to_vec());
                 }
                 if specs.is_empty() {
                     return self.read_all(r);
                 }
-                // read_dir misses deletions. Ask the index for missing root
-                // files and recheck staged deletions already gone from it.
-                let missing = self.run(&r.root, &["ls-files", "--deleted", "-z", "--", ":(glob)*"], &[])?;
+                // Compare root names here: ls-files --deleted can stat the
+                // entire worktree. Staged deletions are gone from the index.
+                let index = self.run(&r.root, &root_index_args(), &[])?;
+                let missing = index.split(|&b| b == 0).filter(|p| !p.is_empty() && !present.contains(*p));
                 let staged = s.files.iter().filter(|(p, b)| **b & DELETED != 0 && !p.contains(&b'/')).map(|(p, _)| &p[..]);
-                for p in missing.split(|&b| b == 0).filter(|p| !p.is_empty()).chain(staged) {
+                for p in missing.chain(staged) {
                     specs.push([b":(literal)", p].concat());
                 }
             } else {
@@ -707,6 +710,10 @@ fn apply_status(old: &Snap, dirs: &HashMap<Vec<u8>, bool>, restaged: &BTreeSet<V
     s
 }
 
+fn root_index_args() -> [&'static str; 4] {
+    ["ls-files", "-z", "--", ":(glob)*"]
+}
+
 fn status_args() -> [&'static str; 6] {
     ["status", "--porcelain=v2", "-z", "--ignored=traditional", "--untracked-files=normal", "--ignore-submodules=all"]
 }
@@ -808,6 +815,19 @@ mod tests {
         let snapshot = g.read_all(&r).unwrap();
         std::fs::remove_dir_all(d).unwrap();
         assert_eq!(snapshot.status(b"a.txt"), STAGED | DELETED | UNTRACKED);
+    }
+
+    #[test]
+    fn root_index_lists_present_and_missing_files_without_descendants() {
+        let Some((d, git)) = test_repo("root-index") else { return };
+        std::fs::create_dir(d.join("dir")).unwrap();
+        std::fs::write(d.join("dir/nested"), "nested").unwrap();
+        std::fs::write(d.join("present"), "present").unwrap();
+        git(&["add", "."]);
+        std::fs::remove_file(d.join("a.txt")).unwrap();
+        let names = git(&root_index_args());
+        std::fs::remove_dir_all(d).unwrap();
+        assert_eq!(names, b"a.txt\0present\0");
     }
 
     #[test]
