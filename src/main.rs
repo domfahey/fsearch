@@ -232,6 +232,21 @@ fn launch_agent_escapes_paths() {
     assert_eq!(xml.matches("<string>/A&amp;B/daemon.log</string>").count(), 2);
 }
 
+fn write_plist(path: &std::path::Path, plist: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(path, plist)
+}
+
+#[test]
+fn first_login_install() {
+    let dir = std::env::temp_dir().join(format!("fsearch-login-{}", std::process::id()));
+    let path = dir.join("Library/LaunchAgents/test.plist");
+    write_plist(&path, "first").unwrap();
+    write_plist(&path, "second").unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "second");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn install(login: bool) {
     // A plain reinstall keeps an existing login agent.
     let login = login || plist_path().exists();
@@ -255,7 +270,7 @@ fn install(login: bool) {
     }
     let log = data_dir().join("daemon.log");
     let plist = launch_agent_plist(&bin, &log);
-    std::fs::write(plist_path(), plist).unwrap();
+    write_plist(&plist_path(), &plist).unwrap();
     // bootout returns before the old job is fully gone; bootstrap fails
     // until it is.
     let bootstrap = || launchctl(&["bootstrap", &domain(), plist_path().to_str().unwrap()]);
