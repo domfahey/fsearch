@@ -3756,6 +3756,7 @@ struct NameKey {
     not_exts: Vec<Vec<u8>>,
     globs: Vec<(String, bool)>,
     name_re: Option<String>,
+    path_re: Option<String>, // Anchored suffixes filter the name table too.
     /// The entry range whose names alone were scored, if not all.
     scope: Option<(usize, usize)>,
 }
@@ -3768,6 +3769,7 @@ impl NameKey {
             not_exts: q.not_exts.clone(),
             globs: q.globs.iter().map(|g| (g.text.clone(), g.negate)).collect(),
             name_re: q.name_re.as_ref().map(|r| r.as_str().to_string()),
+            path_re: q.path_re.as_ref().map(|r| r.as_str().to_string()),
             scope,
         }
     }
@@ -3779,6 +3781,7 @@ impl NameKey {
             && self.not_exts == prev.not_exts
             && self.globs == prev.globs
             && self.name_re == prev.name_re
+            && self.path_re == prev.path_re
             && self.scope == prev.scope
             && self.tokens.len() == prev.tokens.len()
             && self.tokens.iter().any(|t| !t.2)
@@ -4179,6 +4182,18 @@ fn rank_tweaks(flags: u8, kind: u8, mtime: u32, now: u32) -> i32 {
 mod tests {
     use super::*;
     use crate::walk::{Listing, NONE, RawEnt};
+
+    #[test]
+    fn cached_path_suffix_does_not_hide_later_hits() {
+        let l = live();
+        let searcher = Searcher { live: &l };
+        for (s, want) in [("path:c$", 1), ("path:d$", 1), ("", 2), ("path:xyz$", 0), ("path:ab", 2)] {
+            let q = Query::parse(s, "/h").unwrap();
+            for _ in 0..2 {
+                assert_eq!(searcher.search(&q).len(), want, "{s}");
+            }
+        }
+    }
 
     #[test]
     fn glob_classes_keep_punctuation() {
