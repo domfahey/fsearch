@@ -932,6 +932,11 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
                 q.limit = n;
                 let (mut r, indexed) = engine.grep(&q, &g)?;
                 let (files, cut) = (std::mem::take(&mut r.files), !r.complete);
+                // Count all read attempts, even when a shorter retry
+                // leaves us showing files from an earlier search.
+                if let Some((prior, _)) = &last {
+                    r.read += prior.read;
+                }
                 last = Some((r, indexed));
                 Ok((files, cut))
             },
@@ -1022,6 +1027,7 @@ fn read_page(
     // Stopped within the page, after it, or as the search ran out of time.
     let next = page.next.map(|n| x.offset + n).or(next);
     let next = page_next(next, !r.complete, x.offset, page.files.len());
+    r.read += page.read;
     (r.files, r.complete) = (page.files, r.complete && page.complete);
     (r, next)
 }
@@ -1393,6 +1399,19 @@ mod tests {
         });
     }
 
+    #[test]
+    fn filtered_grep_counts_reads_across_retries() {
+        let texts: Vec<_> = (0..19).map(|i| (format!("f{i}.txt"), "needle".into())).collect();
+        with_files("reads", &texts, |cx, dir| {
+            let v = json!({"pattern": "needle", "in": dir, "glob": ["*.txt", "!f[1-9]*"], "limit": 1, "budget_ms": 0});
+            let r = grep(&v, cx).unwrap();
+            assert_eq!(r["files"].as_array().unwrap().len(), 1);
+            // First fetch stops at 18 matches (another reader may have taken
+            // the last file), then all 19 are searched and one is read for lines.
+            assert!((38..=39).contains(&r["read"].as_u64().unwrap()), "{}", r["read"]);
+        });
+    }
+
     /// With no time left for its lines, a filtered grep's page still has a
     /// file, whole, and says where to go on.
     #[test]
@@ -1410,6 +1429,7 @@ mod tests {
                 let r = fsearch::content::verify(&g, &paths[..of], of);
                 assert!(r.files.len() == of && r.files.iter().all(|f| f.lines.len() == 1));
                 let (r, next) = read_page(&mut g, &x, 2, r, left);
+                assert_eq!(r.read, of + r.files.len(), "discovery plus page reads");
                 assert!(r.files.iter().all(|f| f.lines.len() == 2));
                 (r.files.iter().map(|f| f.path.last().copied().unwrap() as char).collect::<String>(), next, r.complete)
             };
