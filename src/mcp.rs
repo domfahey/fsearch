@@ -1270,21 +1270,26 @@ fn repo_root(dir: &str, home: &str) -> Option<String> {
 
 /// The path of a `file://` URI.
 fn file_uri(u: &str) -> Option<String> {
-    let p = u.strip_prefix("file://")?;
-    let p = p.strip_prefix("localhost").unwrap_or(p);
-    let b = p.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && let Some(h) = p.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(h);
-            i += 3;
-            continue;
+    let uri = u.strip_prefix("file://")?.split(['?', '#']).next()?;
+    let (host, path) = uri.split_once('/')?;
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let mut out = Vec::with_capacity(path.len() + 1);
+    out.push(b'/');
+    let mut bytes = path.bytes();
+    while let Some(b) = bytes.next() {
+        let byte = if b == b'%' {
+            let hi = (bytes.next()? as char).to_digit(16)?;
+            let lo = (bytes.next()? as char).to_digit(16)?;
+            (hi * 16 + lo) as u8
+        } else {
+            b
+        };
+        if byte == 0 {
+            return None;
         }
-        out.push(b[i]);
-        i += 1;
+        out.push(byte);
     }
     let s = String::from_utf8(out).ok()?;
     let path = s.strip_prefix('/')?.trim_end_matches('/');
@@ -1512,5 +1517,15 @@ mod tests {
         s.root = "/".into();
         assert_eq!(s.scope(&json!({"path":"./src"})).as_deref(), Some("/src"));
         assert_eq!(s.scope(&json!({})), None);
+    }
+
+    #[test]
+    fn root_uri_uses_only_the_local_path() {
+        assert_eq!(file_uri("file:///a%23b%3Fc?view=1#tab").as_deref(), Some("/a#b?c"));
+        assert_eq!(file_uri("file://remote/project"), None);
+        assert_eq!(file_uri("file://localhost%2Fremote/project"), None);
+        assert_eq!(file_uri("file:///bad%00dir"), None);
+        assert_eq!(file_uri("file:///bad%+1"), None);
+        assert_eq!(file_uri("file:///bad%2"), None);
     }
 }
