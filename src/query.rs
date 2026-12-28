@@ -473,6 +473,9 @@ impl Query {
 
     fn parse_form(s: &str, home: &str, base: Option<&str>) -> Result<Query, String> {
         let mut q = Query { size: (0, u64::MAX), mtime: (0, u32::MAX), limit: 50, ..Default::default() };
+        // Keep the last eight positive terms separately while parsing. Removing
+        // them from a growing list of exclusions on every word is quadratic.
+        let mut positive = std::collections::VecDeque::new();
         for word in split_words(s) {
             if let Some((k, v)) = word.split_once(':')
                 && q.filter_at(k, v, home, base)?
@@ -485,8 +488,21 @@ impl Query {
                 continue;
             }
             for (i, piece) in word.split('/').filter(|p| !p.is_empty()).enumerate() {
-                q.push_piece(piece, i > 0);
+                let Some(t) = Self::piece(piece, i > 0) else { continue };
+                if t.negate {
+                    q.tokens.push(t);
+                } else {
+                    positive.push_back((q.tokens.len(), t));
+                    if positive.len() > 8 {
+                        positive.pop_front();
+                        positive[0].1.under = false;
+                    }
+                }
             }
+        }
+        // Each position counts only exclusions, so insert from the back.
+        for (i, t) in positive.into_iter().rev() {
+            q.tokens.insert(i, t);
         }
         q.fold_glob_exts();
         Ok(q)
@@ -524,10 +540,18 @@ impl Query {
     }
 
     pub fn push_token(&mut self, w: &str) {
-        self.push_piece(w, false);
+        let Some(t) = Self::piece(w, false) else { return };
+        if !t.negate && self.tokens.iter().filter(|t| !t.negate).count() >= 8 {
+            let first = self.tokens.iter().position(|t| !t.negate).unwrap();
+            self.tokens.remove(first);
+            if let Some(t) = self.tokens[first..].iter_mut().find(|t| !t.negate) {
+                t.under = false;
+            }
+        }
+        self.tokens.push(t);
     }
 
-    fn push_piece(&mut self, w: &str, under: bool) {
+    fn piece(w: &str, under: bool) -> Option<Token> {
         let (mut t, mut negate, mut mode) = (w, false, Mode::Fuzzy);
         if let Some(r) = t.strip_prefix('!') {
             (t, negate, mode) = (r, true, Mode::Exact);
@@ -540,22 +564,13 @@ impl Query {
             (t, mode) = (r, Mode::Suffix);
         }
         if t.is_empty() {
-            return;
-        }
-        // Positive tokens are tracked in a u8 bitset: past 8, the first goes
-        // (a long path's top folders tell the least).
-        if !negate && self.tokens.iter().filter(|t| !t.negate).count() >= 8 {
-            let first = self.tokens.iter().position(|t| !t.negate).unwrap();
-            self.tokens.remove(first);
-            if let Some(t) = self.tokens[first..].iter_mut().find(|t| !t.negate) {
-                t.under = false;
-            }
+            return None;
         }
         let text: Vec<u8> = t.bytes().map(|b| b.to_ascii_lowercase()).collect();
         let mask = text.iter().fold(0, |m, &b| m | char_bit(b));
         let mut t = Token { text, mask, mode, negate, edits: 0, deep: false, start: 0, rest: 0, under: under && !negate };
         t.set_typos(false);
-        self.tokens.push(t);
+        Some(t)
     }
 
     /// Path words ("a/b"), as bits of the positive tokens: those written
@@ -4339,6 +4354,17 @@ mod tests {
         let l = live();
         let q = Query::parse(&format!("limit:{} ab", usize::MAX), "/h").unwrap();
         assert_eq!(Searcher { live: &l }.search(&q).len(), 2);
+    }
+
+    #[test]
+    fn mixed_exclusions_do_not_rescan_all_prior_tokens() {
+        let input = "!omit keep ".repeat(25_000);
+        let start = std::time::Instant::now();
+        let q = Query::parse(&input, "/h").unwrap();
+        assert_eq!(q.tokens.len(), 25_008);
+        assert!(q.tokens[..24_992].iter().all(|t| t.negate));
+        assert!(q.tokens[24_992..].chunks_exact(2).all(|pair| pair[0].negate && !pair[1].negate));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
     }
 
     #[test]
