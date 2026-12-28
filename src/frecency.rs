@@ -47,10 +47,11 @@ impl Frecency {
         for line in text.split(|&b| b == b'\n') {
             let mut f = line.splitn(3, |&b| b == b'\t');
             let (Some(s), Some(t), Some(p)) = (f.next(), f.next(), f.next()) else { continue };
-            let num = |b: &[u8]| -> Option<f64> { std::str::from_utf8(b).ok()?.parse().ok() };
+            let score = std::str::from_utf8(s).ok().and_then(|s| s.parse::<f32>().ok()).filter(|s| s.is_finite() && *s >= 0.0);
+            let last = std::str::from_utf8(t).ok().and_then(|t| t.parse::<u32>().ok());
             let p = if p.first() == Some(&b'"') { serde_json::from_slice::<String>(p).ok().map(String::into_bytes) } else { Some(p.to_vec()) };
-            if let (Some(s), Some(t), Some(p)) = (num(s), num(t), p) {
-                map.insert(p, (s as f32, t as u32));
+            if let (Some(s), Some(t), Some(p)) = (score, last, p) {
+                map.insert(p, (s, t));
             }
         }
         Arc::new(Frecency { file, map: Mutex::new(map), saving: AtomicBool::new(false) })
@@ -129,6 +130,20 @@ impl Frecency {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_history_cannot_poison_new_opens() {
+        let path = std::env::temp_dir().join(format!("fsearch-scores-{}", std::process::id()));
+        let rows = b"2\t100\t/good\nNaN\t100\t/nan\n1e50\t100\t/overflow\n-2\t100\t/negative\n1\tinf\t/time\n1\t4294967296\t/past_max\n";
+        std::fs::write(&path, rows).unwrap();
+        let f = Frecency::load(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(f.under(b"/", 100), [(b"/good".to_vec(), 2.0)]);
+        f.saving.store(true, Ordering::Relaxed);
+        for p in ["/nan", "/overflow", "/negative", "/time", "/past_max"] {
+            assert_eq!(f.open(p.as_bytes(), 100), 1.0, "{p}");
+        }
+    }
 
     #[test]
     fn decays_and_persists() {
