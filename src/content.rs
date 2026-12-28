@@ -1886,7 +1886,13 @@ fn ignore_line(line: &[u8]) -> Option<(String, bool, bool)> {
         return None;
     }
     let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let mut l = if line.ends_with(b"\\ ") { line } else { line.trim_ascii_end() };
+    let mut l = line;
+    while let Some(rest) = l.strip_suffix(b" ") {
+        if rest.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1 {
+            break;
+        }
+        l = rest;
+    }
     let (mut white, mut anchored, mut dir) = (false, false, false);
     if l.starts_with(b"\\!") || l.starts_with(b"\\#") {
         l = &l[1..];
@@ -5154,6 +5160,15 @@ mod tests {
             assert_eq!(rules.decide(name, false), Some(true), "{name:?}");
         }
         assert_eq!(rules.decide(b"d.txt", false), None);
+    }
+
+    #[test]
+    fn ignore_trailing_space_escape_parity() {
+        let rules = Globs::parse(b"foo\\   \r\nbar\\\\ \nbaz\\ \\  \n").unwrap();
+        for name in ["foo ", "bar\\", "baz  "] {
+            assert_eq!(rules.decide(name.as_bytes(), false), Some(true), "{name:?}");
+        }
+        assert_eq!(rules.decide(b"bar\\ ", false), None);
     }
 
     #[test]
