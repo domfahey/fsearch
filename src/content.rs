@@ -3475,6 +3475,9 @@ pub struct Grep {
     /// Stop reading once the matches found hold about this many bytes
     /// (`FileMatches::bytes`): the file that gets there is cut short.
     pub max_bytes: usize,
+    /// Only tell which files match: each gets its first matching line, with
+    /// nothing around it, and none count toward `max_bytes`.
+    pub files_only: bool,
     /// Tell which matched lines define the name they matched (`Hit::def`).
     pub defs: bool,
     /// Candidates to pass over: the `next` of the page before.
@@ -3525,6 +3528,7 @@ impl Grep {
             before: 0,
             after: 0,
             max_bytes: usize::MAX,
+            files_only: false,
             defs: false,
             skip: 0,
             re: std::sync::OnceLock::new(),
@@ -3938,6 +3942,9 @@ fn lines_at(
     let (mut line_no, mut counted) = (1usize, 0usize);
     // The current line, as it is shown.
     let (mut ls, mut le, mut raw, mut utf8) = (0, 0, &buf[..0], true);
+    let unused = AtomicUsize::new(0);
+    let (held, found) = if g.files_only { (&unused, found.take(1)) } else { (held, found.take(usize::MAX)) };
+    let (before, after) = if g.files_only { (0, 0) } else { (g.before, g.after) };
     for (start, end) in found {
         if hits.is_empty() || start > le {
             let full = held.load(Relaxed) >= g.max_bytes;
@@ -3952,7 +3959,7 @@ fn lines_at(
             let text = String::from_utf8_lossy(raw);
             utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
             let text = text.trim_end().to_string();
-            let (before, after) = if full { Default::default() } else { (lines_before(buf, ls, g.before), lines_after(buf, le, g.after)) };
+            let (before, after) = if full { Default::default() } else { (lines_before(buf, ls, before), lines_after(buf, le, after)) };
             let mut hit = Hit { col: start - ls, before, after, ..Default::default() };
             let bytes = line_bytes(&text, &hit);
             // (Over by this line, or by what others made meanwhile: what is
