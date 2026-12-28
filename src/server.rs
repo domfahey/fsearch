@@ -849,7 +849,11 @@ fn glob_split<'a>(g: &'a str, base: &[u8]) -> Option<(Vec<u8>, &'a str)> {
 fn glob_exts(g: &str) -> Vec<Vec<u8>> {
     let name = g.rsplit('/').next().unwrap_or(g);
     let Some(rest) = name.strip_prefix("*.") else { return Vec::new() };
-    let list = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')).unwrap_or(rest);
+    let list = match rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+        Some(list) => list,
+        None if rest.contains(',') => return Vec::new(),
+        None => rest,
+    };
     let exts: Vec<Vec<u8>> = list.split(',').map(|e| e.to_ascii_lowercase().into_bytes()).collect();
     let plain = exts.iter().all(|e| !e.is_empty() && e.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
     if plain { exts } else { Vec::new() }
@@ -1698,5 +1702,12 @@ mod tests {
             assert!(glob_regex(g, b"/").unwrap().is_match(b"/src/a.rs"), "{g}");
         }
         assert!(glob_regex("/../*.rs", b"/").unwrap().is_match(b"/a.rs"));
+    }
+
+    #[test]
+    fn literal_comma_in_extension() {
+        assert!(glob_regex("*.rs,md", b"/p").unwrap().is_match(b"/p/a.rs,md"));
+        assert!(glob_exts("*.rs,md").is_empty());
+        assert_eq!(glob_exts("*.{rs,md}"), [b"rs", b"md"]);
     }
 }

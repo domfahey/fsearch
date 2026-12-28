@@ -961,7 +961,11 @@ fn words(s: &str) -> Vec<String> {
 /// `*.rs`, `**/*.rs`, `*.{ts,tsx}`: the extensions, as `ext:` takes them.
 fn ext_glob(w: &str) -> Option<String> {
     let rest = w.strip_prefix("**/").unwrap_or(w).strip_prefix("*.")?;
-    let list = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')).unwrap_or(rest);
+    let list = match rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+        Some(list) => list,
+        None if rest.contains(',') => return None,
+        None => rest,
+    };
     let ok = !list.is_empty() && list.split(',').all(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
     ok.then(|| list.to_string())
 }
@@ -971,6 +975,7 @@ fn ext_glob(w: &str) -> Option<String> {
 fn is_glob(w: &str) -> bool {
     let wild = w.contains(['*', '?', '[']) || (w.contains('{') && w.contains(','));
     wild && (w.contains('/')
+        || (w.starts_with("*.") && w.contains(','))
         || (w.contains('{') && w.contains('}'))
         || (w.len() > 2 && w.starts_with('*') && w.ends_with('*') && !w[1..w.len() - 1].contains('*')))
 }
@@ -1479,5 +1484,11 @@ mod tests {
         }
         let last = crate::server::MAX_FETCH;
         assert_eq!(cursor(&json!({"cursor": last.to_string()})), Ok(last));
+    }
+
+    #[test]
+    fn literal_comma_in_extension() {
+        assert_eq!(split("*.rs,md", false).globs, ["*.rs,md"]);
+        assert_eq!(ext_glob("*.{rs,md}").as_deref(), Some("rs,md"));
     }
 }
