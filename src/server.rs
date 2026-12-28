@@ -569,10 +569,11 @@ fn found(q: &Query, path: &[u8]) -> Option<Found> {
 
 /// Only a missing deletion can stand in for a zero-sized file.
 fn found_git(q: &Query, path: &[u8], bits: u8) -> Option<Found> {
+    use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     let m = match std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path)) {
         Ok(m) => m,
-        Err(e) if bits & git::DELETED != 0 && e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if bits & git::DELETED != 0 && matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             let score = q.match_path(path, KIND_FILE, 0, 0)?;
             return Some(Found { path: PathBuf::from(std::ffi::OsStr::from_bytes(path)), kind: KIND_FILE, size: 0, mtime: 0, score });
         }
@@ -1755,6 +1756,15 @@ mod tests {
         assert!(found_git(&empty, path, git::DELETED).is_none());
         let present = Query::parse("size:>0", "/h").unwrap();
         assert_eq!(found_git(&present, path, git::DELETED).unwrap().size, file.metadata().unwrap().len());
+    }
+
+    #[test]
+    fn deleted_git_file_under_a_regular_file_is_a_hit() {
+        let file = std::env::current_exe().unwrap().join("fsearch-deleted.rs");
+        let path = file.as_os_str().as_bytes();
+        let q = Query::parse("fsearch-deleted", "/h").unwrap();
+        assert!(found_git(&q, path, git::DELETED).is_some());
+        assert!(found_git(&q, path, git::MODIFIED).is_none());
     }
 
     /// A deleted path still matches `git:modified`. A missing modified path does not.
