@@ -187,13 +187,7 @@ fn watch_by(a: &'static Api, since: u64, tx: Sender<Vec<Event>>, stream: u32, ou
         // Held here until the stream has its own hold, or there is none. (By
         // `into_raw`: what `retain_info` and `release_info` must be given.)
         let info = Arc::into_raw(Arc::new(Info { tx, stream, ours: ours.to_vec() }));
-        let ctx = Context {
-            version: 0,
-            info: info as *mut c_void,
-            retain: retain_info,
-            release: release_info,
-            copy_description: std::ptr::null(),
-        };
+        let ctx = Context { version: 0, info: info as *mut c_void, retain: retain_info, release: release_info, copy_description: std::ptr::null() };
         // Not IgnoreSelf: linked into an app, the app's own renames and moves
         // are exactly what its search must see.
         let s = (a.create)(std::ptr::null(), on_events, &ctx, arr, since, LATENCY, CREATE_FLAG_NO_DEFER);

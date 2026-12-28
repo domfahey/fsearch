@@ -994,13 +994,12 @@ impl Index {
             let (a, b) = self.name_span(k as u32);
             a <= b && names.get(a..b).is_some_and(|s| s.first() != Some(&PACKED) || packed_ok(&s[1..]))
         };
-        let names_ok =
-            (0..u).into_par_iter().with_min_len(1 << 12).all(name_ok)
-                && (0..n).into_par_iter().with_min_len(1 << 12).all(|i| (en.get(i) as usize) < u)
-                && eo.get(0) == 0
-                && eo.get(u) as usize == n
-                && (0..u).into_par_iter().with_min_len(1 << 12).all(|k| eo.get(k) <= eo.get(k + 1))
-                && (0..n).into_par_iter().with_min_len(1 << 12).all(|j| (ne.get(j) as usize) < n);
+        let names_ok = (0..u).into_par_iter().with_min_len(1 << 12).all(name_ok)
+            && (0..n).into_par_iter().with_min_len(1 << 12).all(|i| (en.get(i) as usize) < u)
+            && eo.get(0) == 0
+            && eo.get(u) as usize == n
+            && (0..u).into_par_iter().with_min_len(1 << 12).all(|k| eo.get(k) <= eo.get(k + 1))
+            && (0..n).into_par_iter().with_min_len(1 << 12).all(|j| (ne.get(j) as usize) < n);
         // No name bitmap has a bit past the last name.
         let bitmaps_ok = u % 64 == 0 || (0..NBITMAPS).all(|b| self.bitmap(b)[self.words - 1] >> (u % 64) == 0);
         if !(runs_ok && parents_ok && names_ok && bitmaps_ok) {
@@ -1615,8 +1614,7 @@ mod tests {
             l
         };
         let (h, i) = ("0123456789abcdef0123456789abcdef.txt", "i.rs");
-        let ls =
-            vec![lst(0, &[("a", 1), ("c", 3), ("f", NONE)]), lst(1, &[("b", 2), ("g", NONE)]), lst(2, &[(h, NONE)]), lst(3, &[(i, NONE)])];
+        let ls = vec![lst(0, &[("a", 1), ("c", 3), ("f", NONE)]), lst(1, &[("b", 2), ("g", NONE)]), lst(2, &[(h, NONE)]), lst(3, &[(i, NONE)])];
         let idx = Index::build(ls, 0, 0, b"/h");
         let reload = |edit: &dyn Fn(&mut [u8])| {
             let mut m = MmapMut::map_anon(idx.map.len()).unwrap();
