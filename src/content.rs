@@ -3576,7 +3576,7 @@ impl Grep {
             let mut out: Vec<u32> = if self.mode == GrepMode::Regex {
                 Vec::new()
             } else {
-                let grams = self.pattern.as_bytes().windows(n).filter(|w| !cased || w.is_ascii());
+                let grams = self.pattern.as_bytes().windows(n).filter(|w| (!cased || w.is_ascii()) && !self.odd_fold(w));
                 grams.map(|w| gram_hash(w.iter().fold(0, |g, &b| g << 8 | fold(b) as u64))).collect()
             };
             out.sort_unstable();
@@ -3586,6 +3586,11 @@ impl Grep {
         Probes { short: grams(SHORT) }
     }
 
+    // ASCII s and k can also match ſ and K, which have different index bytes.
+    fn odd_fold(&self, bytes: &[u8]) -> bool {
+        self.case_insensitive && bytes.iter().any(|&b| matches!(fold(b), b's' | b'k'))
+    }
+
     fn plan(&self) -> TQ {
         let q = match self.mode {
             // Exactly the docs that define it (plus rare hash collisions,
@@ -3593,6 +3598,13 @@ impl Grep {
             // An insensitive symbol search folds through the trigram index. Smart case stays on the exact name.
             GrepMode::Symbol if plain_identifier(self.pattern.as_bytes()) && !self.case_insensitive => {
                 return TQ::Tri(symbol_key(self.pattern.as_bytes()));
+            }
+            GrepMode::Literal | GrepMode::Symbol if self.odd_fold(self.pattern.as_bytes()) => {
+                regex_syntax::ParserBuilder::new()
+                    .case_insensitive(true)
+                    .build()
+                    .parse(&regex::escape(&self.pattern))
+                    .map_or(TQ::All, |h| regex_plan(&h))
             }
             GrepMode::Literal | GrepMode::Symbol => literal_plan(self.pattern.as_bytes()),
             GrepMode::Regex => {
@@ -5207,7 +5219,7 @@ mod tests {
         let mut docs = Docs::default();
         // Real, as the index holds paths: files are opened refusing links.
         let d = d.canonicalize().unwrap();
-        for (name, text) in [("b.txt", "dear ÉMILE\n"), ("c.txt", "a key for émile\n"), ("d.txt", "none\n")] {
+        for (name, text) in [("b.txt", "dear ÉMILE\n"), ("c.txt", "a key for émile\n"), ("d.txt", "ſpare Keyboard\n")] {
             let p = d.join(name);
             std::fs::write(&p, text).unwrap();
             docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
@@ -5224,10 +5236,12 @@ mod tests {
             f.sort();
             f
         };
+        let odd = ["spare", "keyboard"].map(|s| found(s, GrepMode::Literal));
         let escaped = found(r"\x{e9}mile", GrepMode::Regex);
         let r = [found("émile", GrepMode::Literal), found("é", GrepMode::Regex)];
         let _ = std::fs::remove_dir_all(&d);
         let e = vec!["b.txt".to_string(), "c.txt".into()];
+        assert_eq!(odd, [vec!["d.txt"], vec!["d.txt"]]);
         assert_eq!(escaped, e);
         assert_eq!(r, [e.clone(), e]);
         let plan = |p: &str| format!("{:?}", Grep::new(p, GrepMode::Literal).unwrap().plan());
