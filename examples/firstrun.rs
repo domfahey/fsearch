@@ -182,7 +182,7 @@ fn main() {
             let deadline = Duration::from_secs(600);
             let mut name_s = None;
             while name_s.is_none() && t0.elapsed() < deadline {
-                let mut q = Query::parse(&format!("in:{root} {}", s("q")), &home).unwrap();
+                let mut q = scoped(&s("q"), root, &home).unwrap();
                 q.limit = 50;
                 if e.search(&q).is_ok_and(|f| f.first().is_some_and(|f| f.path.to_string_lossy() == target)) {
                     name_s = Some(t0.elapsed().as_secs_f64());
@@ -192,7 +192,7 @@ fn main() {
             }
             let mut grep_s = None;
             while grep_s.is_none() && t0.elapsed() < deadline {
-                let mut q = Query::parse(&format!("in:{root}"), &home).unwrap();
+                let mut q = scoped("", root, &home).unwrap();
                 q.limit = usize::MAX >> 1;
                 let mut g = fsearch::Grep::new(&s("pattern"), GrepMode::Literal).unwrap();
                 (g.max_per_file, g.budget) = (1, None);
@@ -299,7 +299,7 @@ fn ask(e: &Engine, spec: &str, home: &str) -> Result<Value, String> {
     let rest = spec.strip_prefix("grep:").ok_or("bad spec")?;
     let (limit, rest) = rest.split_once(':').ok_or("bad grep spec")?;
     let (pattern, scope) = rest.rsplit_once(" in:").ok_or("grep spec needs in:")?;
-    let mut q = Query::parse(&format!("in:{scope}"), home)?;
+    let mut q = scoped("", scope, home)?;
     q.limit = limit.parse().map_err(|_| "bad limit")?;
     let mut g = fsearch::Grep::new(pattern, GrepMode::Literal)?;
     g.budget = None;
@@ -356,4 +356,20 @@ fn cpu() -> (f64, f64) {
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) };
     let s = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
     (s(r.ru_utime), s(r.ru_stime))
+}
+
+fn scoped(text: &str, scope: &str, home: &str) -> Result<Query, String> {
+    let mut q = Query::parse(text, home)?;
+    q.filter("in", scope, home)?;
+    Ok(q)
+}
+
+#[test]
+fn probe_scope_is_one_literal_path() {
+    let root = "/work/猫 project ext:py";
+    for text in ["", "needle"] {
+        let q = scoped(text, root, "/work").unwrap();
+        assert_eq!(q.scope.as_deref(), Some(root.as_bytes()));
+        assert!(q.match_path("/work/猫 project ext:py/needle.rs".as_bytes(), 0, 1, 0).is_some());
+    }
 }
