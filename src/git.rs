@@ -507,7 +507,8 @@ impl Git {
                 // The root's own entries, one by one (a folder as itself, not
                 // all below): a `*` there makes git look through every folder
                 // for untracked files (1.5 s on Chromium).
-                for e in std::fs::read_dir(OsStr::from_bytes(&r.root)).into_iter().flatten().flatten() {
+                for e in std::fs::read_dir(OsStr::from_bytes(&r.root)).ok()? {
+                    let e = e.ok()?;
                     let name = e.file_name();
                     if name.as_bytes() == b".git" {
                         continue;
@@ -516,6 +517,9 @@ impl Git {
                         true => [b":(glob)", &glob_escape(name.as_bytes())[..]].concat(),
                         false => [b":(literal)", name.as_bytes()].concat(),
                     });
+                }
+                if specs.is_empty() {
+                    return self.read_all(r);
                 }
             } else {
                 specs.push([b":(glob)", &glob_escape(d)[..], b"/*"].concat());
@@ -759,6 +763,22 @@ fn git_bin() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_root_forgets_untracked_files() {
+        let Some((d, git)) = test_repo("empty-root") else { return };
+        git(&["rm", "-q", "-f", "a.txt"]);
+        git(&["commit", "-q", "-m", "empty tree"]);
+        std::fs::write(d.join("new"), "hello").unwrap();
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let before = g.read_all(&r).unwrap();
+        assert_eq!(before.status(b"new"), UNTRACKED);
+        std::fs::remove_file(d.join("new")).unwrap();
+        let after = g.update(&r, &before, root_changed(), false).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert!(after.files.is_empty());
+    }
 
     #[test]
     fn intent_to_add_is_a_worktree_change() {
