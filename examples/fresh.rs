@@ -41,9 +41,7 @@ fn main() {
         let token = format!("zqfresh{trial}x{}", t0.elapsed().as_nanos());
         let path = if trial % 2 == 0 { Path::new(&home).join(format!("new-{trial}.txt")) } else { old.clone() };
         let t = Instant::now();
-        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-        text.push_str(&format!("a line with {token} in it\n"));
-        std::fs::write(&path, text).unwrap();
+        append_token(&path, &token);
         let (g, q) = (Grep::new(&token, GrepMode::Literal).unwrap(), Query::parse("", &home).unwrap());
         let found = loop {
             if e.grep(&q, &g).is_ok_and(|(r, _)| !r.files.is_empty()) {
@@ -63,4 +61,20 @@ fn main() {
     println!("{}", serde_json::json!({"trials": ms, "p50_ms": sorted[sorted.len() / 2], "max_ms": sorted[sorted.len() - 1]}));
     // Exit without dropping the engine (it has no stop).
     std::process::exit(0);
+}
+
+fn append_token(path: &Path, token: &str) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+    writeln!(file, "a line with {token} in it").unwrap();
+}
+
+#[test]
+fn append_preserves_non_utf8_content() {
+    let path = std::env::temp_dir().join(format!("fresh-{}", std::process::id()));
+    std::fs::write(&path, b"old\xff\n").unwrap();
+    append_token(&path, "token");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(bytes, b"old\xff\na line with token in it\n");
 }
