@@ -232,7 +232,7 @@ impl Session {
         }
         let req = |words: &[String], hide: bool| {
             let mut r = json!({
-                "q": words.iter().chain(&p.filters).cloned().collect::<Vec<_>>().join(" "),
+                "q": p.query(words),
                 "limit": max, "offset": offset, "git": true, "boost": true,
             });
             // What git ignores isn't the project's, unless asked for.
@@ -383,7 +383,7 @@ impl Session {
         let req = |pattern: &str, regex: bool, globs: &[String], offset: usize| {
             let mut r = json!({
                 "op": "grep", "pattern": pattern, "mode": if regex { "regex" } else { "literal" },
-                "q": p.filters.join(" "), "offset": offset, "budget_ms": 2000, "git": true, "ignored": false,
+                "q": p.query(&[]), "offset": offset, "budget_ms": 2000, "git": true, "ignored": false,
                 // Pages hold `max` lines, several a file: about half as many files do.
                 "limit": if matches!(mode, Out::Content) { max / 2 + 1 } else { max },
                 "per_file": match mode { Out::Count => 1000, Out::Files => 1, Out::Content => if globs.iter().any(|g| is_file_glob(g)) { max } else { 5 } },
@@ -897,6 +897,13 @@ struct Parts {
     globs: Vec<String>,
 }
 
+impl Parts {
+    fn query(&self, words: &[String]) -> String {
+        // Restore word boundaries for the daemon's query parser.
+        words.iter().chain(&self.filters).map(|w| format!(r#""{w}""#)).collect::<Vec<_>>().join(" ")
+    }
+}
+
 /// fsearch filters a query may carry as they are. Grep text is code, so
 /// there only the ones code rarely spells take effect.
 const FILTERS: &[&str] = &["ext", "type", "kind", "in", "size", "mtime", "modified", "re", "path", "git", "limit"];
@@ -1340,6 +1347,14 @@ mod tests {
         let text = read_text(f.to_str().unwrap());
         std::fs::remove_file(&f).unwrap();
         assert_eq!(text, "a\nb\n");
+    }
+
+    #[test]
+    fn quoted_terms_survive_daemon_requests() {
+        let p = split(r#""a git:bogus" path:"猫 folder""#, false);
+        assert_eq!(fsearch::query::split_words(&p.query(&p.words)), ["a git:bogus", "path:猫 folder"]);
+        let p = split(r#"in:"/project files" needle"#, true);
+        assert_eq!(fsearch::query::split_words(&p.query(&[])), ["in:/project files"]);
     }
 
     #[test]
