@@ -561,8 +561,20 @@ fn within(path: &[u8], dir: &[u8]) -> bool {
 
 /// A path as a hit, if it exists and the query matches it.
 fn found(q: &Query, path: &[u8]) -> Option<Found> {
+    found_git(q, path, 0)
+}
+
+/// Only a missing deletion can stand in for a zero-sized file.
+fn found_git(q: &Query, path: &[u8], bits: u8) -> Option<Found> {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path)).ok()?;
+    let m = match std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path)) {
+        Ok(m) => m,
+        Err(e) if bits & git::DELETED != 0 && e.kind() == std::io::ErrorKind::NotFound => {
+            let score = q.match_path(path, KIND_FILE, 0, 0)?;
+            return Some(Found { path: PathBuf::from(std::ffi::OsStr::from_bytes(path)), kind: KIND_FILE, size: 0, mtime: 0, score });
+        }
+        Err(_) => return None,
+    };
     let t = m.file_type();
     let kind = if t.is_dir() {
         KIND_DIR
@@ -629,19 +641,6 @@ fn resolve(p: &str, home: &str, cwd: Option<&[u8]>) -> Vec<u8> {
         if base.is_empty() || base == "/" { format!("/{expanded}") } else { format!("{base}/{expanded}") }
     };
     std::fs::canonicalize(&full).map_or_else(|_| full.into_bytes(), |c| c.as_os_str().as_bytes().to_vec())
-}
-
-/// A path as a hit of a git listing. A deletion has no inode and is still a file hit.
-/// Any other missing path is not.
-fn found_git(q: &Query, path: &[u8], bits: u8) -> Option<Found> {
-    if let Some(f) = found(q, path) {
-        return Some(f);
-    }
-    if bits & git::DELETED == 0 {
-        return None;
-    }
-    let score = q.match_path(path, KIND_FILE, 0, 0)?;
-    Some(Found { path: PathBuf::from(std::ffi::OsStr::from_bytes(path)), kind: KIND_FILE, size: 0, mtime: 0, score })
 }
 
 /// The most hits a search looks through for a page that passes its globs,
@@ -1721,6 +1720,16 @@ mod tests {
         for name in ["log.jsonl", "data.json", "a.ndjson", "app.min.js", "Cargo.lock", "clip.mp4"] {
             assert_eq!((named(name, 1000), named(name, 2 << 20)), (true, false), "{name}");
         }
+    }
+
+    #[test]
+    fn recreated_git_file_uses_real_metadata() {
+        let file = std::env::current_exe().unwrap();
+        let path = file.as_os_str().as_bytes();
+        let empty = Query::parse("size:<1", "/h").unwrap();
+        assert!(found_git(&empty, path, git::DELETED).is_none());
+        let present = Query::parse("size:>0", "/h").unwrap();
+        assert_eq!(found_git(&present, path, git::DELETED).unwrap().size, file.metadata().unwrap().len());
     }
 
     /// A deleted path still matches `git:modified`. A missing modified path does not.
