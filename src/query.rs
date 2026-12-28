@@ -843,11 +843,12 @@ impl Part {
                 (_, Some(j)) => {
                     let class = &s[i + 1..i + 1 + j];
                     re.push('[');
-                    if let Some(c) = class.strip_prefix('!') {
-                        re.push('^');
-                        re.push_str(&c.replace(['\\', '[', '&', '~'], ""));
-                    } else {
-                        re.push_str(&class.replace(['\\', '[', '&', '~'], ""));
+                    let class = class.strip_prefix('!').inspect(|_| re.push('^')).unwrap_or(class);
+                    for c in class.chars() {
+                        if matches!(c, '\\' | '[' | '&' | '~') {
+                            re.push('\\');
+                        }
+                        re.push(c);
                     }
                     re.push(']');
                     cs.by_ref().take_while(|&(k, _)| k < i + 1 + j).for_each(drop);
@@ -4178,6 +4179,19 @@ fn rank_tweaks(flags: u8, kind: u8, mtime: u32, now: u32) -> i32 {
 mod tests {
     use super::*;
     use crate::walk::{Listing, NONE, RawEnt};
+
+    #[test]
+    fn glob_classes_keep_punctuation() {
+        for c in ["&", "~", "[", "\\"] {
+            for neg in ["", "!"] {
+                let glob = format!("[{neg}a-c{c}]");
+                let part = Part::of(&glob).unwrap();
+                for name in [c, "B", "z"] {
+                    assert_eq!(part.matches(name.as_bytes()), (name != "z") == neg.is_empty(), "{glob} on {name}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn brace_extensions_stay_with_their_folders() {
