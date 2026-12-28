@@ -350,7 +350,9 @@ impl Live {
                         self.kill_subtree(c as u32);
                         let scan = f.scans.remove(&child);
                         self.add_new(child, now, scan);
-                    } else if now.kind & 3 != KIND_DIR && (self.base.size_raw(c) != enc_size(now.size) || self.base.mtime(c) != now.mtime) {
+                    } else if now.kind & 3 != KIND_DIR
+                        && (was_kind != now.kind || self.base.size_raw(c) != enc_size(now.size) || self.base.mtime(c) != now.mtime)
+                    {
                         self.kill(c as u32);
                         self.put(child, now);
                     }
@@ -772,6 +774,29 @@ mod tests {
         assert!(live.over.contains_key(&b"/disk/new"[..]));
         live.apply(event(KIND_DIR | FLAG_MOUNT, HashMap::new()));
         assert!(!live.over.contains_key(&b"/disk/new"[..]));
+    }
+
+    #[test]
+    fn hidden_flag_survives_relist_and_compaction() {
+        let listing = |kind| Listing {
+            names: b"file".to_vec(),
+            ents: vec![RawEnt { name_off: 0, name_len: 4, kind, size: 10, mtime: 1, child: NONE }],
+            ..Listing::default()
+        };
+        for hidden in [walk::FLAG_HIDDEN, 0] {
+            let before = walk::KIND_FILE | (hidden ^ walk::FLAG_HIDDEN);
+            let mut live = Live::new(Index::build(vec![listing(before)], 0, 0, b""));
+            live.apply(Fetched {
+                path: b"/".to_vec(),
+                recursive: false,
+                blocked: false,
+                attrs: None,
+                listing: Some(listing(walk::KIND_FILE | hidden)),
+                scans: HashMap::new(),
+            });
+            let saved = Index::build(live.to_listings(), 0, 0, b"");
+            assert_eq!(saved.kind(saved.lookup(b"/file").unwrap() as usize), walk::KIND_FILE | hidden);
+        }
     }
 
     /// A recursive event on a mount point (/dev here) doesn't crawl the
