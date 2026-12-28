@@ -728,6 +728,7 @@ fn xy(rec: &[u8]) -> u8 {
     };
     let work = match y {
         b'M' | b'T' => MODIFIED,
+        b'A' => ADDED, // git add -N
         b'D' => DELETED,
         _ => 0,
     };
@@ -758,6 +759,19 @@ fn git_bin() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intent_to_add_is_a_worktree_change() {
+        let Some((d, git)) = test_repo("intent") else { return };
+        std::fs::write(d.join("new"), "hello").unwrap();
+        git(&["add", "-N", "new"]);
+        let changes = parse(&git(&status_args()));
+        std::fs::remove_dir_all(d).unwrap();
+        let bits = changes.iter().find(|(p, _)| p == b"new").unwrap().1;
+        assert!(Sel::Modified.test(Some(bits)));
+        assert!(!Sel::Staged.test(Some(bits)));
+        assert_eq!(word(bits), Some("added"));
+    }
 
     #[test]
     fn history_keeps_raw_names() {
