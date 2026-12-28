@@ -202,7 +202,7 @@ impl Session {
             "/" => return None,
             p if p.starts_with('/') => p.trim_end_matches('/').to_string(),
             p if p == "~" || p.starts_with("~/") => format!("{}{}", self.home, &p[1..]).trim_end_matches('/').to_string(),
-            p => format!("{}/{}", self.root, p.trim_start_matches("./").trim_end_matches('/')),
+            p => format!("{}/{}", self.root.trim_end_matches('/'), p.trim_start_matches("./").trim_end_matches('/')),
         })
     }
 
@@ -1287,7 +1287,8 @@ fn file_uri(u: &str) -> Option<String> {
         i += 1;
     }
     let s = String::from_utf8(out).ok()?;
-    Some(s.trim_end_matches('/').to_string()).filter(|s| s.starts_with('/'))
+    let path = s.strip_prefix('/')?.trim_end_matches('/');
+    Some(format!("/{path}"))
 }
 
 #[cfg(test)]
@@ -1500,5 +1501,16 @@ mod tests {
         assert!(is_def("packet_t\tpacket (int n)", Some("packet")));
         assert!(!is_def("packet_t unpack_packet(int n)", Some("packet")));
         assert!(!is_def("packet_t x = packet(n)", Some("packet")));
+    }
+
+    #[test]
+    fn filesystem_root_uri_is_a_project() {
+        for uri in ["file:///", "file://localhost/"] {
+            assert_eq!(file_uri(uri).as_deref(), Some("/"));
+        }
+        let mut s = Session::new(PathBuf::new());
+        s.root = "/".into();
+        assert_eq!(s.scope(&json!({"path":"./src"})).as_deref(), Some("/src"));
+        assert_eq!(s.scope(&json!({})), None);
     }
 }
