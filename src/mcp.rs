@@ -702,7 +702,8 @@ impl View {
                     let text = if context > 0 || ls.iter().any(|m| body_of(m, expanded)) { read_text(path) } else { String::new() };
                     let body: Vec<&str> = text.lines().collect();
                     let mut last = 0;
-                    for m in &ls {
+                    // Matches are in line order, including after lead() merges definitions.
+                    for (i, m) in ls.iter().enumerate() {
                         let (ln, text) = (m["line"].as_u64().unwrap_or(0) as usize, m["text"].as_str().unwrap_or(""));
                         if ln <= last {
                             continue;
@@ -728,7 +729,7 @@ impl View {
                             if context == 0 && body[c - 1].trim().is_empty() {
                                 break;
                             }
-                            if ls.iter().any(|m| m["line"].as_u64() == Some(c as u64)) {
+                            if ls.get(i + 1).and_then(|m| m["line"].as_u64()) == Some(c as u64) {
                                 break;
                             }
                             out.push(format!("{c}-{}", clip(body[c - 1], "", 160)));
@@ -1514,6 +1515,21 @@ mod tests {
         assert_eq!(p.words, ["get_id"]);
         assert_eq!(p.filters, ["in:getId folder"]);
         assert_eq!(p.globs, ["getId.rs", "!test/"]);
+    }
+
+    #[test]
+    fn dense_context_uses_next_match() {
+        let path = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-dense-context-{}", std::process::id()));
+        std::fs::write(&path, "body\n".repeat(21_000)).unwrap();
+        let matches: Vec<_> = (0..1000).map(|i| json!({"line": 1 + 21 * i, "text": "target"})).collect();
+        let r = json!({"files": [{"path": path, "matches": matches}]});
+        let v = View { base: String::new(), head: None };
+        let start = Instant::now();
+        let out = v.list_matches(&r, "target", false, None, Out::Content, 1000, 20, 0, None);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.matches(":target").count(), 1000);
+        assert_eq!(out.matches("-body").count(), 20_000);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
