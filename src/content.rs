@@ -2221,7 +2221,8 @@ impl Content {
     pub fn open_shared(dir: PathBuf) -> Content {
         let manifest: Vec<u64> =
             std::fs::read_to_string(dir.join("manifest")).unwrap_or_default().split_whitespace().filter_map(|s| s.parse().ok()).collect();
-        let mut segs: Vec<Segment> = manifest.iter().filter_map(|&id| Segment::load(&dir, id)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut segs: Vec<Segment> = manifest.into_iter().filter(|&id| seen.insert(id)).filter_map(|id| Segment::load(&dir, id)).collect();
         // Segments owning the same gid: one is corrupt, and which can't be
         // told, so none is kept (their docs are indexed again).
         let shared = sharing(segs.iter().zip(0..).flat_map(|(s, si)| s.runs.iter().map(move |&(_, g, n)| (g, n, si))).collect());
@@ -5608,6 +5609,21 @@ mod tests {
         // (A new file: the old one is still mapped.)
         std::fs::remove_file(seg_path(dir, seg.id)).unwrap();
         std::fs::write(seg_path(dir, seg.id), b).unwrap();
+    }
+
+    fn segment_fixture(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fsearch-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn repeated_manifest_ids_load_once() {
+        let d = segment_fixture("repeated_manifest_ids_load_once");
+        common_segment(&d, 1, 2);
+        std::fs::write(d.join("manifest"), "1\n1\n").unwrap();
+        assert_eq!(dense_search(&d).unwrap().0, vec![1]);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// Open the index as a reader does and find "common" in bulk: the
