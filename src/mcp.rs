@@ -1037,9 +1037,13 @@ fn is_ident(p: &str) -> bool {
 fn spelling(r: &Value, re: &str) -> Option<String> {
     let re = regex::Regex::new(re).ok()?;
     let mut n: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
     for m in files(r).iter().flat_map(|f| f["matches"].as_array().into_iter().flatten()) {
+        seen.clear();
         for w in re.find_iter(m["text"].as_str().unwrap_or("")) {
-            *n.entry(w.as_str()).or_default() += 1;
+            if seen.insert(w.as_str()) {
+                *n.entry(w.as_str()).or_default() += 1;
+            }
         }
     }
     n.into_iter().max_by_key(|&(w, c)| (c, std::cmp::Reverse(w))).map(|(w, _)| w.to_string()).filter(|w| is_ident(w))
@@ -1473,6 +1477,16 @@ mod tests {
             assert_eq!(cursor(&out), None, "{out}");
             assert!(out.contains("no pages past this one"), "{out}");
         }
+    }
+
+    #[test]
+    fn spelling_counts_lines_once() {
+        let r = json!({"files": [{"matches": [
+            {"text": "get_id get_id get_id get_id"},
+            {"text": "getID()"},
+            {"text": "return getID()"}
+        ]}]});
+        assert_eq!(spelling(&r, &variants("getId")).as_deref(), Some("getID"));
     }
 
     #[test]
