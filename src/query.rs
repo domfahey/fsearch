@@ -377,6 +377,10 @@ fn typo_edits(text: &[u8], mode: Mode) -> u32 {
 pub struct Query {
     pub tokens: Vec<Token>,
     pub kind: Option<u8>,
+    /// `kind:` set this. `type:app` does not override it.
+    kind_explicit: bool,
+    /// A `type:` other than `app` is in the query. Then `type:app` does not force folders.
+    file_type: bool,
     /// `type:app`: a folder kind also takes symlinks, since the system apps
     /// in /Applications link into the cryptex (/Applications/Safari.app).
     pub apps: bool,
@@ -434,13 +438,19 @@ impl Query {
     /// filters are `ext: type: kind: in: size: mtime: re: path: limit:
     /// grep: regex: sym:`.
     pub fn parse(s: &str, home: &str) -> Result<Query, String> {
-        let mut q = Query::parse_form(s, home)?;
+        Query::parse_at(s, home, None)
+    }
+
+    /// `parse`, a relative `in:` being a folder of `base` (None: of the
+    /// process's own cwd).
+    pub fn parse_at(s: &str, home: &str, base: Option<&str>) -> Result<Query, String> {
+        let mut q = Query::parse_form(s, home, base)?;
         // An accented word may be stored composed (as keyboards type it) or
         // decomposed ("é" as "e" and U+0301, as HFS+ and some apps write
         // names): its other form is searched too.
         if !s.is_ascii()
             && let Some(o) = other_form(s)
-            && let Ok(oq) = Query::parse_form(&o, home)
+            && let Ok(oq) = Query::parse_form(&o, home, base)
             && oq.tokens.len() == q.tokens.len()
         {
             q.alt = Some(oq.tokens);
@@ -448,11 +458,11 @@ impl Query {
         Ok(q)
     }
 
-    fn parse_form(s: &str, home: &str) -> Result<Query, String> {
+    fn parse_form(s: &str, home: &str, base: Option<&str>) -> Result<Query, String> {
         let mut q = Query { size: (0, u64::MAX), mtime: (0, u32::MAX), limit: 50, ..Default::default() };
         for word in split_words(s) {
             if let Some((k, v)) = word.split_once(':')
-                && q.filter(k, v, home)?
+                && q.filter_at(k, v, home, base)?
             {
                 continue;
             }
@@ -493,7 +503,7 @@ impl Query {
     /// Add a glob or folder word (see `Glob`); `*.rs` and `*.{c,h}` are
     /// extensions.
     pub fn push_glob(&mut self, w: &str, negate: bool) -> Result<(), String> {
-        let alts = expand_braces(w);
+        let alts = expand_braces(w)?;
         let ext = |a: &String| {
             a.strip_prefix("*.").filter(|e| !e.is_empty() && !e.contains(['*', '?', '[', '/', '.'])).map(|e| e.to_ascii_lowercase().into_bytes())
         };
@@ -571,21 +581,32 @@ impl Query {
 
     /// Apply filter `k:v`; false if `k` is not a filter name.
     pub fn filter(&mut self, k: &str, v: &str, home: &str) -> Result<bool, String> {
+        self.filter_at(k, v, home, None)
+    }
+
+    /// `filter`, with `base` as `parse_at` takes it.
+    pub fn filter_at(&mut self, k: &str, v: &str, home: &str, base: Option<&str>) -> Result<bool, String> {
         match k {
             "ext" => self.exts.extend(v.split(',').map(|e| e.trim_start_matches('.').to_ascii_lowercase().into_bytes())),
             "type" => {
                 for t in v.split(',') {
                     if t == "app" {
-                        self.kind = Some(KIND_DIR);
                         self.apps = true;
                         self.exts.push(b"app".to_vec());
                         continue;
                     }
                     let (_, exts) = TYPES.iter().find(|(n, _)| *n == t).ok_or(format!("unknown type {t}"))?;
                     self.exts.extend(exts.iter().map(|e| e.as_bytes().to_vec()));
+                    self.file_type = true;
+                }
+                // `type:app` alone is folders (and the symlinks that stand in for them).
+                // Another type in the same query is that type or an app, so files stay.
+                if !self.kind_explicit {
+                    self.kind = (self.apps && !self.file_type).then_some(KIND_DIR);
                 }
             }
             "kind" => {
+                self.kind_explicit = true;
                 self.kind = Some(match v {
                     "file" | "f" => KIND_FILE,
                     "dir" | "folder" | "d" => KIND_DIR,
@@ -594,7 +615,10 @@ impl Query {
                 })
             }
             "in" => {
-                let p = v.strip_prefix('~').map_or(v.to_string(), |r| format!("{home}{r}"));
+                let mut p = expand_home(v, home);
+                if let Some(b) = base.filter(|_| !p.is_empty() && !p.starts_with('/')) {
+                    p = format!("{}/{p}", b.trim_end_matches('/'));
+                }
                 self.scope = Some(real_path(p).trim_end_matches('/').as_bytes().to_vec());
             }
             "size" => self.size = range(v, parse_size)?,
@@ -941,13 +965,83 @@ fn parts_match(parts: &[Part], names: &[&[u8]]) -> bool {
     }
 }
 
+/// `~` and `~/...` expand against `home`. `~user` is left as written.
+pub fn expand_home(p: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    let home = if home.is_empty() { "/" } else { home };
+    if p == "~" {
+        home.to_string()
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        if home == "/" { format!("/{rest}") } else { format!("{home}/{rest}") }
+    } else {
+        p.to_string()
+    }
+}
+
 /// `w` with its brace groups expanded: `*.{c,h}` is `*.c` and `*.h`.
-fn expand_braces(w: &str) -> Vec<String> {
-    let Some(open) = w.find('{') else { return vec![w.to_string()] };
-    let Some(len) = w[open..].find('}') else { return vec![w.to_string()] };
-    let (head, body, tail) = (&w[..open], &w[open + 1..open + len], &w[open + len + 1..]);
-    let tails = expand_braces(tail);
-    body.split(',').flat_map(|b| tails.iter().map(move |t| format!("{head}{b}{t}"))).take(64).collect()
+/// Groups nest. More than 64 alternatives is an error. An unclosed `{` is left as written.
+fn expand_braces(w: &str) -> Result<Vec<String>, String> {
+    fn matching(w: &str, open: usize) -> Option<usize> {
+        let mut depth = 0i32;
+        for (i, b) in w.as_bytes().iter().enumerate().skip(open) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    fn parts(body: &str) -> Vec<&str> {
+        let (mut out, mut start, mut depth) = (Vec::new(), 0, 0i32);
+        for (i, b) in body.as_bytes().iter().enumerate() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    out.push(&body[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(&body[start..]);
+        out
+    }
+    fn walk(w: &str, out: &mut Vec<String>) -> Result<(), String> {
+        let Some(open) = w.find('{') else {
+            out.push(w.to_string());
+            return Ok(());
+        };
+        let Some(close) = matching(w, open) else {
+            out.push(w.to_string());
+            return Ok(());
+        };
+        let (head, body, tail) = (&w[..open], &w[open + 1..close], &w[close + 1..]);
+        let mut tails = Vec::new();
+        walk(tail, &mut tails)?;
+        for alt in parts(body) {
+            let mut expanded = Vec::new();
+            walk(alt, &mut expanded)?;
+            for e in expanded {
+                for t in &tails {
+                    if out.len() >= 64 {
+                        return Err("too many alternatives".into());
+                    }
+                    out.push(format!("{head}{e}{t}"));
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(w, &mut out)?;
+    Ok(out)
 }
 
 /// An `Alt` from one brace-free alternative.
@@ -1036,33 +1130,41 @@ fn normalized(s: &str, form: isize) -> Option<String> {
     }
 }
 
-/// Split on spaces, keeping "double quoted" runs together.
-fn split_words(s: &str) -> Vec<String> {
-    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
-    for c in s.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            ' ' if !quoted => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
+/// A query's words as written, quotes and all: split at (ASCII) whitespace,
+/// "double quoted" runs kept together.
+pub fn raw_words(s: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    s.split(move |c: char| {
+        quoted ^= c == '"';
+        !quoted && c.is_ascii_whitespace()
+    })
+    .filter(|w| !w.is_empty())
 }
 
-fn range(v: &str, p: fn(&str) -> Option<u64>) -> Result<(u64, u64), String> {
+/// `raw_words`, unquoted.
+pub fn split_words(s: &str) -> Vec<String> {
+    raw_words(s).map(|w| w.replace('"', "")).filter(|w| !w.is_empty()).collect()
+}
+
+/// The whole numbers a range takes; `p` reads a bound, which may lie between
+/// two (1.5kb is whole, 1.5b isn't): the one at or below it, and whether it
+/// is that one.
+fn range(v: &str, p: fn(&str) -> Option<(u64, bool)>) -> Result<(u64, u64), String> {
     let bad = || format!("bad range {v}");
-    if let Some(r) = v.strip_prefix(">=").or(v.strip_prefix('>')) {
+    let below = |s: &str| p(s).map(|(x, whole)| if whole { x.checked_sub(1) } else { Some(x) });
+    let p = |s: &str| p(s).map(|(x, _)| x);
+    if let Some(r) = v.strip_prefix(">=") {
         return Ok((p(r).ok_or_else(bad)?, u64::MAX));
     }
-    if let Some(r) = v.strip_prefix("<=").or(v.strip_prefix('<')) {
+    // Strict bounds past the ends are empty, (1, 0).
+    if let Some(r) = v.strip_prefix('>') {
+        return Ok(p(r).ok_or_else(bad)?.checked_add(1).map_or((1, 0), |lo| (lo, u64::MAX)));
+    }
+    if let Some(r) = v.strip_prefix("<=") {
         return Ok((0, p(r).ok_or_else(bad)?));
+    }
+    if let Some(r) = v.strip_prefix('<') {
+        return Ok(below(r).ok_or_else(bad)?.map_or((1, 0), |hi| (0, hi)));
     }
     if let Some((a, b)) = v.split_once("..") {
         return Ok((p(a).ok_or_else(bad)?, p(b).ok_or_else(bad)?));
@@ -1071,37 +1173,57 @@ fn range(v: &str, p: fn(&str) -> Option<u64>) -> Result<(u64, u64), String> {
     Ok((x, x))
 }
 
-fn split_unit(s: &str) -> (f64, String) {
+fn split_unit(s: &str) -> (&str, String) {
     let i = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
-    (s[..i].parse().unwrap_or(f64::NAN), s[i..].to_ascii_lowercase())
+    (&s[..i], s[i..].to_ascii_lowercase())
 }
 
-fn parse_size(s: &str) -> Option<u64> {
-    let (n, u) = split_unit(s);
-    let m = match u.as_str() {
-        "" | "b" => 1.0,
-        "k" | "kb" => 1e3,
-        "m" | "mb" => 1e6,
-        "g" | "gb" => 1e9,
-        "t" | "tb" => 1e12,
-        _ => return None,
-    };
-    (!n.is_nan()).then_some((n * m) as u64)
+/// The decimal `n` (digits, maybe a point) times `m`: the whole number at or
+/// below it (u64::MAX past that), and whether it is that number. In decimal,
+/// as typed: a float's 1.001 * 1000 is a hair below 1001.
+fn times(n: &str, m: u64) -> Option<(u64, bool)> {
+    let (int, frac) = n.split_once('.').unwrap_or((n, ""));
+    if int.len() + frac.len() == 0 || frac.contains('.') {
+        return None;
+    }
+    // The fraction, multiplied as by hand, last digit first: what is carried
+    // past the point (always less than `m`), and whether only zeros stay
+    // behind it. Exact however many digits there are.
+    let (carry, whole) = frac.bytes().rev().fold((0, true), |(carry, whole), b| {
+        let t = (b - b'0') as u64 * m + carry;
+        (t / 10, whole && t % 10 == 0)
+    });
+    let int = int.bytes().fold(0u128, |x, b| x.saturating_mul(10).saturating_add((b - b'0') as u128));
+    let x = int.saturating_mul(m as u128).saturating_add(carry as u128);
+    Some(u64::try_from(x).map_or((u64::MAX, false), |x| (x, whole)))
 }
 
-fn parse_age(s: &str) -> Option<u64> {
+fn parse_size(s: &str) -> Option<(u64, bool)> {
     let (n, u) = split_unit(s);
     let m = match u.as_str() {
-        "s" => 1.0,
-        "m" | "min" => 60.0,
-        "h" => 3600.0,
-        "" | "d" => 86400.0,
-        "w" => 604800.0,
-        "mo" => 2592000.0,
-        "y" => 31536000.0,
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "m" | "mb" => 1_000_000,
+        "g" | "gb" => 1_000_000_000,
+        "t" | "tb" => 1_000_000_000_000,
         _ => return None,
     };
-    (!n.is_nan()).then_some((n * m) as u64)
+    times(n, m)
+}
+
+fn parse_age(s: &str) -> Option<(u64, bool)> {
+    let (n, u) = split_unit(s);
+    let m = match u.as_str() {
+        "s" => 1,
+        "m" | "min" => 60,
+        "h" => 3600,
+        "" | "d" => 86400,
+        "w" => 604800,
+        "mo" => 2592000,
+        "y" => 31536000,
+        _ => return None,
+    };
+    times(n, m)
 }
 
 pub fn now_secs() -> u32 {
@@ -3218,7 +3340,7 @@ impl Searcher<'_> {
             slots.iter().enumerate().fold(0, |m, (i, &s)| m | (allow[s as usize / 64] >> (s % 64) & 1) << i)
         };
         let (dot, app) = (idx.bitmap(crate::index::BM_DOT), idx.bitmap(crate::index::BM_APP));
-        let (joined, all) = (q.joined(), (1u8 << pos.len().min(8)).wrapping_sub(1));
+        let (joined, all) = (q.joined(), ((1u16 << pos.len().min(8)) - 1) as u8);
         // Name k is bit i of lane j of `per` (each token's
         // `TokenBits::words`). `re` is the task's own copy of `name_re`:
         // sharing one regex's cache pool across threads costs more than the
@@ -3481,11 +3603,8 @@ impl<'a> Scan<'a> {
         if !q.kind_ok(k) || self.ranges.is_some_and(|r| !in_ranges(r, i as u32)) {
             return None;
         }
-        if q.size != (0, u64::MAX) {
-            let sz = crate::index::dec_size(idx.size_raw(i));
-            if sz < q.size.0 || sz > q.size.1 {
-                return None;
-            }
+        if q.size != (0, u64::MAX) && !crate::index::bucket_holds(idx.size_raw(i), q.size.0, q.size.1) {
+            return None;
         }
         let mtime = idx.mtime(i);
         if q.mtime != (0, u32::MAX) && (mtime < q.mtime.0 || mtime > q.mtime.1) {
@@ -3541,7 +3660,7 @@ impl<'a> Scan<'a> {
         // are skipped whole.
         let filtered = q.kind.is_some() || q.size != (0, u64::MAX) || q.mtime != (0, u32::MAX);
         let zone_ok = |z: &Zone| {
-            crate::index::dec_size(z.max_size) >= q.size.0
+            crate::index::bucket_reaches(z.max_size, q.size.0)
                 && z.max_mtime >= q.mtime.0
                 && z.min_mtime <= q.mtime.1
                 && q.kind.is_none_or(|k| z.kinds & (1 << k) != 0 || (q.apps && z.kinds & (1 << KIND_LINK) != 0))
@@ -4063,7 +4182,7 @@ mod tests {
     /// An index of "/" holding files `abc` and `abd`.
     fn live() -> Live {
         let ent = |off| RawEnt { name_off: off, name_len: 3, kind: KIND_FILE, size: 1, mtime: 1, child: NONE };
-        Live::new(Index::build(vec![Listing { id: 0, names: b"abcabd".to_vec(), ents: vec![ent(0), ent(3)] }], 0, 0, b"/h"))
+        Live::new(Index::build(vec![Listing { id: 0, names: b"abcabd".to_vec(), ents: vec![ent(0), ent(3)], failed: false }], 0, 0, b"/h"))
     }
 
     /// limit: takes any number; the largest overflowed `TopK`.
@@ -4072,6 +4191,70 @@ mod tests {
         let l = live();
         let q = Query::parse(&format!("limit:{} ab", usize::MAX), "/h").unwrap();
         assert_eq!(Searcher { live: &l }.search(&q).len(), 2);
+    }
+
+    /// Strict bounds leave the bound out: size:>5 and size:<5 don't take 5.
+    #[test]
+    fn strict_bounds() {
+        let size = |s| Query::parse(s, "/h").unwrap().size;
+        assert_eq!((size("size:>5"), size("size:<5")), ((6, u64::MAX), (0, 4)));
+        assert_eq!((size("size:>=5"), size("size:<=5")), ((5, u64::MAX), (0, 5)));
+        assert_eq!((range(">1h", parse_age), range("<1h", parse_age)), (Ok((3601, u64::MAX)), Ok((0, 3599))));
+        let hit = |s: &str, size| Query::parse(s, "/h").unwrap().match_path(b"/f", KIND_FILE, size, 1).is_some();
+        assert_eq!((hit("size:>0", 0), hit("size:>0", 1), hit("size:<100", 100), hit("size:<100", 99)), (false, true, false, true));
+        assert!(!hit("size:<0", 0));
+        // A bound between two whole numbers: the one below it is below it.
+        assert_eq!((size("size:<1.5"), size("size:>1.5"), size("size:<0.5")), ((0, 1), (2, u64::MAX), (0, 0)));
+        assert_eq!((size("size:<1.5kb"), size("size:<0.0015kb"), size("size:<16.1kb")), ((0, 1499), (0, 1), (0, 16099)));
+        assert_eq!((range("<1.5s", parse_age), range(">1.5s", parse_age)), (Ok((0, 1)), Ok((2, u64::MAX))));
+        assert_eq!((size("size:<=1.5"), size("size:0.5..1.5")), ((0, 1), (0, 1)));
+    }
+
+    /// Bounds are the decimals typed, however long: as floats, some whole
+    /// ones are a hair off, and a digit far down can tip one past a whole.
+    #[test]
+    fn decimal_bounds_are_exact() {
+        let size = |s: &str| range(s, parse_size).unwrap();
+        for (s, n) in [("1.001kb", 1001), ("16.1kb", 16100), ("4.35kb", 4350), ("1.000001mb", 1_000_001), ("1.000000000001tb", 1_000_000_000_001)] {
+            let of = |op: &str| size(&format!("{op}{s}"));
+            assert_eq!((of(">"), of("<")), ((n + 1, u64::MAX), (0, n - 1)), "{s}");
+            assert_eq!((of(">="), of("<="), of("")), ((n, u64::MAX), (0, n), (n, n)), "{s}");
+        }
+        assert_eq!(Query::parse("size:>1.001kb", "/h").unwrap().size, (1002, u64::MAX));
+        let age = |s: &str| range(s, parse_age).unwrap();
+        assert_eq!((age(">2.05m"), age("<2.05m"), age("2.05m")), ((124, u64::MAX), (0, 122), (123, 123)));
+        // A sixtieth of a minute, rounded up and down: over a second, under it.
+        assert_eq!((age(">0.016666666666666666667m"), age("<0.016666666666666666667m")), ((2, u64::MAX), (0, 1)));
+        assert_eq!((age(">0.016666666666666666666m"), age("<0.016666666666666666666m")), ((1, u64::MAX), (0, 0)));
+        let sixes = "6".repeat(500);
+        assert_eq!((age(&format!(">0.01{sixes}7m")), age(&format!(">0.01{sixes}m"))), ((2, u64::MAX), (1, u64::MAX)));
+        let zeros = "0".repeat(500);
+        assert_eq!((size(&format!("<1.{zeros}")), size(&format!("<1.{zeros}1"))), ((0, 0), (0, 1)));
+        // Past what is counted: nothing is over it, everything under it.
+        assert_eq!((size(">99999999999tb"), size("<99999999999tb")), ((1, 0), (0, u64::MAX)));
+        assert_eq!((size(">18446744073709551614"), size("<18446744073709551615")), ((u64::MAX, u64::MAX), (0, u64::MAX - 1)));
+        assert_eq!((size("<.5kb"), size(">1.kb")), ((0, 499), (1001, u64::MAX)));
+        for s in ["", ".", "kb", "1.2.3", "-1", "1x"] {
+            assert!(range(s, parse_size).is_err() && range(&format!(">{s}"), parse_size).is_err(), "{s:?}");
+        }
+    }
+
+    /// Eight words, the most kept, are all of a u8's bits: a name matching
+    /// them all is seen to (and gets what spelling them out adds).
+    #[test]
+    fn eight_words_fill_the_mask() {
+        let names = b"ab_cd_ef_gh_ij_kl_mn_op.rs";
+        let ent = RawEnt { name_off: 0, name_len: names.len() as u16, kind: KIND_FILE, size: 1, mtime: 1, child: NONE };
+        let l = Live::new(Index::build(vec![Listing { id: 0, names: names.to_vec(), ents: vec![ent], failed: false }], 0, 0, b"/h"));
+        let score = |s: &str| {
+            let q = Query::parse(s, "/h").unwrap();
+            let pos: Vec<&Token> = q.tokens.iter().collect();
+            let table = Searcher { live: &l }.score_names(&q, &pos, &[], None, None);
+            (0..l.base.u as u32).filter_map(|k| table.get(k)).map(|h| (h.bits, h.score)).max().unwrap()
+        };
+        let (in_order, shuffled) = (score("ab cd ef gh ij kl mn op"), score("cd ab ef gh ij kl mn op"));
+        assert_eq!((in_order.0, shuffled.0), (0xFF, 0xFF));
+        assert_eq!(in_order.1 - shuffled.1, 100);
     }
 
     /// An age past what a u32 of seconds holds (136 years) is older than
@@ -4087,5 +4270,46 @@ mod tests {
     fn app_links_only_as_folders() {
         assert!(Query::parse("type:app", "/h").unwrap().kind_ok(KIND_LINK));
         assert!(!Query::parse("type:app kind:file", "/h").unwrap().kind_ok(KIND_LINK));
+    }
+
+    /// type:image,app is images or apps. A normal image is still a file.
+    #[test]
+    fn type_app_does_not_hide_other_types() {
+        for src in ["type:image,app", "type:image type:app", "type:app type:image"] {
+            let q = Query::parse(src, "/h").unwrap();
+            assert!(q.kind_ok(KIND_FILE), "{src}");
+            assert!(q.apps);
+            assert!(q.exts.iter().any(|e| e == b"png"));
+            assert!(q.exts.iter().any(|e| e == b"app"));
+        }
+        let only = Query::parse("type:app", "/h").unwrap();
+        assert!(!only.kind_ok(KIND_FILE));
+        assert!(only.kind_ok(KIND_DIR) && only.kind_ok(KIND_LINK));
+    }
+
+    /// `{a,{b,c}}` is a, b and c. A flat group still expands, and 65 alternatives is an error.
+    #[test]
+    fn nested_braces_expand() {
+        assert_eq!(expand_braces("{a,{b,c}}").unwrap(), ["a", "b", "c"]);
+        assert_eq!(expand_braces("*.{c,h}").unwrap(), ["*.c", "*.h"]);
+        assert_eq!(expand_braces("{src,include/{foo,bar}}").unwrap(), ["src", "include/foo", "include/bar"]);
+        let wide = format!("{{{}}}", (0..65).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+        assert!(expand_braces(&wide).is_err());
+    }
+
+    /// Above 2 GiB the stored size is a 2 MiB bucket. A file in the bucket that
+    /// contains 3 GB matches `size:>3gb`, and a bucket that ends below the bound does not.
+    #[test]
+    fn size_bucket_above_2gib() {
+        let ent = |size| RawEnt { name_off: 0, name_len: 3, kind: KIND_FILE, size, mtime: 1, child: NONE };
+        let live =
+            Live::new(Index::build(vec![Listing { id: 0, names: b"big".to_vec(), ents: vec![ent(3_001_000_000)], failed: false }], 0, 0, b"/h"));
+        let n = |q: &str| Searcher { live: &live }.search(&Query::parse(q, "/h").unwrap()).len();
+        assert_eq!(n("size:>3gb big"), 1);
+        assert_eq!(n("size:>3011mb big"), 0);
+        let small = Live::new(Index::build(vec![Listing { id: 0, names: b"big".to_vec(), ents: vec![ent(1000)], failed: false }], 0, 0, b"/h"));
+        let n = |q: &str| Searcher { live: &small }.search(&Query::parse(q, "/h").unwrap()).len();
+        assert_eq!(n("size:>500b big"), 1);
+        assert_eq!(n("size:>2000b big"), 0);
     }
 }

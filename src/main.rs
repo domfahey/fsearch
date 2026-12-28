@@ -203,6 +203,35 @@ fn domain() -> String {
     format!("gui/{}", unsafe { libc::getuid() })
 }
 
+fn launch_agent_plist(bin: &std::path::Path, log: &std::path::Path) -> String {
+    let escape = |p: &std::path::Path| p.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\r', "&#13;");
+    let (bin, log) = (escape(bin), escape(log));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key><array><string>{bin}</string><string>serve</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+#[test]
+fn launch_agent_escapes_paths() {
+    let bin = PathBuf::from("/A&B/<bin>");
+    let log = PathBuf::from("/A&B/daemon.log");
+    let xml = launch_agent_plist(&bin, &log);
+    assert!(xml.contains("<string>/A&amp;B/&lt;bin&gt;</string>"));
+    assert_eq!(xml.matches("<string>/A&amp;B/daemon.log</string>").count(), 2);
+}
+
 fn install(login: bool) {
     // A plain reinstall keeps an existing login agent.
     let login = login || plist_path().exists();
@@ -225,24 +254,7 @@ fn install(login: bool) {
         return;
     }
     let log = data_dir().join("daemon.log");
-    let plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{LABEL}</string>
-  <key>ProgramArguments</key><array><string>{}</string><string>serve</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>{}</string>
-  <key>StandardErrorPath</key><string>{}</string>
-</dict>
-</plist>
-"#,
-        bin.display(),
-        log.display(),
-        log.display()
-    );
+    let plist = launch_agent_plist(&bin, &log);
     std::fs::write(plist_path(), plist).unwrap();
     // bootout returns before the old job is fully gone; bootstrap fails
     // until it is.

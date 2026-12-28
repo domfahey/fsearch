@@ -7,7 +7,7 @@
 //! definitions first.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -279,7 +279,7 @@ impl Session {
             }
         }
         // Nothing the project tracks: maybe in what git ignores (build output).
-        let r = self.ask(&req(&p.words, false)).unwrap_or_default();
+        let r = value_of(self.ask(&req(&p.words, false)))?;
         let hits = r["hits"].as_array().cloned().unwrap_or_default();
         if !hits.is_empty() {
             return Ok(v.list_files(&hits, &p.words, r["next"].as_u64(), Some("0 matches outside git-ignored files; ignored:".into())));
@@ -336,7 +336,8 @@ impl Session {
         if let Some(s) = scope {
             (changed["in"], recent["in"]) = (s.as_str().into(), s.as_str().into());
         }
-        let mut hits = self.ask(&changed).ok().and_then(|r| r["hits"].as_array().cloned()).unwrap_or_default();
+        let changed_v = value_of(self.ask(&changed))?;
+        let mut hits = changed_v["hits"].as_array().cloned().unwrap_or_default();
         hits.truncate(max);
         for h in self.ask(&recent)?["hits"].as_array().cloned().unwrap_or_default() {
             if hits.len() < max && !hits.iter().any(|o| o["path"] == h["path"]) {
@@ -570,6 +571,11 @@ fn lead(r: &mut Value, defs: &[Value]) {
     }
 }
 
+/// A daemon answer, or its error. An error is not an empty success.
+fn value_of(r: Result<Value, String>) -> Result<Value, String> {
+    r
+}
+
 /// How a call shows paths (see `Session::view`).
 struct View {
     base: String,
@@ -723,8 +729,12 @@ impl View {
                 }
             }
         }
-        if r["next"].as_u64().is_some() || taken < ranked.len() {
-            out.push(format!("cursor: {}", offset + taken));
+        if taken > 0 && (r["next"].as_u64().is_some() || taken < ranked.len()) {
+            // The daemon's pages end at MAX_FETCH, whatever is left.
+            out.push(match offset + taken {
+                n if n <= crate::server::MAX_FETCH => format!("cursor: {n}"),
+                _ => "(no pages past this one: narrow it down to see the rest)".into(),
+            });
         }
         if r["complete"] == false {
             out.push("(stopped early: more files may match; narrow it down)".into());
@@ -1204,8 +1214,10 @@ fn clip(line: &str, pat: &str, max: usize) -> String {
 
 /// A file's text (for context lines), if it reads as text.
 fn read_text(path: &str) -> String {
-    match std::fs::read(path) {
-        Ok(b) if b.len() <= 8 << 20 => String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    const MAX: u64 = 8 << 20;
+    let mut b = Vec::new();
+    match std::fs::File::open(path).and_then(|f| f.take(MAX + 1).read_to_end(&mut b)) {
+        Ok(n) if n as u64 <= MAX => String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
         _ => String::new(),
     }
 }
@@ -1253,6 +1265,30 @@ fn file_uri(u: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Context lines come from files of up to 8 MB; one that turns out
+    /// longer is not read to its end first.
+    #[test]
+    fn context_reads_are_bounded() {
+        let f = std::env::temp_dir().join(format!("fsearch-context-{}", std::process::id()));
+        let _ = std::fs::remove_file(&f);
+        let c = std::ffi::CString::new(f.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let to = f.clone();
+        let writer = std::thread::spawn(move || {
+            let mut w = std::fs::OpenOptions::new().write(true).open(to).unwrap();
+            let chunk = [b'x'; 64 << 10];
+            (0..512).take_while(|_| w.write_all(&chunk).is_ok()).count() * chunk.len()
+        });
+        let text = read_text(f.to_str().unwrap());
+        let wrote = writer.join().unwrap();
+        std::fs::remove_file(&f).unwrap();
+        assert!(text.is_empty() && wrote < 9 << 20, "read {wrote} bytes");
+        std::fs::write(&f, "a\nb\n").unwrap();
+        let text = read_text(f.to_str().unwrap());
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(text, "a\nb\n");
+    }
 
     #[test]
     fn splits_queries() {
@@ -1326,6 +1362,42 @@ mod tests {
         let r = json!({"files": [d, f("/p/src/b.rs", "parse")], "next": 1});
         let out = v.list_matches(&r, "parse", false, Some("parse"), Out::Content, 2, 0, 0, None);
         assert_ne!(out.lines().find_map(|l| l.strip_prefix("cursor: ")), Some("0"));
+    }
+
+    /// A git-status failure is not an empty file list.
+    #[test]
+    fn git_status_error_is_not_an_empty_list() {
+        let err = value_of(Err("still reading the git status".into()));
+        assert!(err.is_err(), "{err:?}");
+        let ok = value_of(Ok(json!({"ok": true, "hits": []}))).unwrap();
+        assert!(ok["hits"].as_array().unwrap().is_empty());
+    }
+
+    /// An empty page whose `next` is the cursor the client already sent does not ask for that page again.
+    #[test]
+    fn empty_page_does_not_repeat_the_cursor() {
+        let r = json!({"files": [], "next": 5});
+        let out = View { base: "/p".into(), head: None }.list_matches(&r, "x", false, None, Out::Content, 10, 0, 5, None);
+        assert!(out.lines().all(|l| !l.starts_with("cursor:")), "{out}");
+    }
+
+    /// A page that shows only some of the daemon's files gives no cursor past
+    /// the last offset the daemon takes (it would give nothing), and says so.
+    #[test]
+    fn no_cursor_past_the_last_offset() {
+        let last = crate::server::MAX_FETCH;
+        let lines: Vec<Value> = (1..=5).map(|n| json!({"line": n, "text": "x"})).collect();
+        let fs: Vec<Value> = (0..11).map(|i| json!({"path": format!("/p/{i}.rs"), "matches": lines})).collect();
+        let v = View { base: "/p".into(), head: None };
+        let page = |offset: usize| v.list_matches(&json!({"files": fs}), "x", false, None, Out::Content, 20, 0, offset, None);
+        let cursor = |out: &str| out.lines().find_map(|l| l.strip_prefix("cursor: ")).map(str::to_string);
+        // Four files of five lines fill the twenty.
+        assert_eq!(cursor(&page(last - 4)), Some(last.to_string()));
+        for offset in [last - 3, last] {
+            let out = page(offset);
+            assert_eq!(cursor(&out), None, "{out}");
+            assert!(out.contains("no pages past this one"), "{out}");
+        }
     }
 
     #[test]

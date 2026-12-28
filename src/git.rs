@@ -285,6 +285,10 @@ impl Git {
     pub fn status(&self, path: &[u8]) -> Option<u8> {
         let r = self.repo(path)?;
         let s = r.snap(Duration::ZERO)?;
+        // An unread repo is not a clean tree.
+        if s.untrusted {
+            return None;
+        }
         Some(s.status(r.rel(path)?))
     }
 
@@ -443,17 +447,29 @@ impl Git {
         Some(s)
     }
 
-    /// Whether git can be run in the repo: not if its own config names a
-    /// filter (`git status` runs clean filters on changed files), which
-    /// would then run with the daemon's Full Disk Access. Such a repo gets
-    /// no status.
+    /// Whether git can be run in the repo: not if its own config (the
+    /// repo's, the worktree's, or a file either includes) names a filter
+    /// (`git status` runs clean filters on changed files), which would then
+    /// run with the daemon's Full Disk Access; nor if that can't be told.
+    /// Such a repo gets no status.
     fn trusted(&self, root: &[u8]) -> bool {
-        let filters = self.run(root, &["config", "--local", "--includes", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"], &[]);
-        if filters.as_ref().is_some_and(|f| !f.is_empty()) {
-            eprintln!("{} git: {} configures its own filters; not reading its status", fsearch::query::now_secs(), String::from_utf8_lossy(root));
-            return false;
-        }
-        true
+        let args = ["config", "--show-scope", "--includes", "-z", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"];
+        // Each a scope, then the key and value, both ending in a NUL: None
+        // if there is none, or the last is cut short.
+        let scopes = |out: &[u8]| {
+            let f: Vec<Vec<u8>> = out.strip_suffix(b"\0")?.split(|&b| b == 0).map(<[u8]>::to_vec).collect();
+            f.len().is_multiple_of(2).then(|| f.into_iter().step_by(2).collect::<Vec<_>>())
+        };
+        let why = match self.run_code(root, &args, &[]).map(|(out, code)| (scopes(&out), code)) {
+            // Yours are fine.
+            Some((Some(s), Some(0))) if s.iter().all(|s| matches!(&s[..], b"system" | b"global" | b"command")) => return true,
+            Some((Some(_), Some(0))) => "configures its own filters",
+            // No such key.
+            Some((_, Some(1))) => return true,
+            _ => "has a config git can't check",
+        };
+        eprintln!("{} git: {} {why}; not reading its status", fsearch::query::now_secs(), String::from_utf8_lossy(root));
+        false
     }
 
     /// The commit HEAD is at (empty before the first).
@@ -465,6 +481,10 @@ impl Git {
         if old.untrusted {
             // Until its config changes (`.git` did).
             return if head { self.read_all(r) } else { None };
+        }
+        // Every time: a file its config includes changes with no event here.
+        if !self.trusted(&r.root) {
+            return Some(Snap { untrusted: true, ..Snap::default() });
         }
         let mut s = old.clone();
         // A changed .gitignore re-decides everything below it.
@@ -506,9 +526,6 @@ impl Git {
         // again, `git add` after more edits, stays staged but its worktree
         // is no longer modified); your commits again if HEAD moved.
         if head {
-            if !self.trusted(&r.root) {
-                return Some(Snap { untrusted: true, ..Snap::default() });
-            }
             let cached = self.run(&r.root, &["diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv"], &[])?;
             let now: HashSet<&[u8]> = cached.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
             let was: HashSet<&[u8]> = s.files.iter().filter(|(_, b)| **b & STAGED != 0).map(|(p, _)| &p[..]).collect();
@@ -522,19 +539,19 @@ impl Git {
         if specs.is_empty() {
             return Some(s);
         }
-        let found = parse(&self.run(&r.root, &status_args(), &specs)?);
-        // Out with what the pathspecs covered, in with what git says now.
-        let covered = |p: &[u8]| {
-            let parent = &p[..p.iter().rposition(|&b| b == b'/').unwrap_or(0)];
-            dirs.iter().any(|(d, rec)| if *rec { d.is_empty() || p == &d[..] || p.starts_with(&[&d[..], b"/"].concat()) } else { parent == &d[..] })
-        };
         let restaged: HashSet<Vec<u8>> = specs.iter().filter_map(|s| s.strip_prefix(b":(literal)")).map(<[u8]>::to_vec).collect();
-        s.files.retain(|p, _| !covered(p) && !restaged.contains(&p[..]));
-        s.dirs.retain(|p, _| !covered(p));
-        for (path, bits) in found {
-            insert(&mut s, path, bits);
+        // A directory mark this read will drop has to be asked about, or an untracked
+        // folder under it (which `:(glob)dir/*` does not re-report) disappears with the mark.
+        for d in s.dirs.keys() {
+            if !d.is_empty() && dir_mark_drops(d, &dirs, &restaged) {
+                let spec = [b":(literal)", &d[..]].concat();
+                if !specs.contains(&spec) {
+                    specs.push(spec);
+                }
+            }
         }
-        Some(s)
+        let found = parse(&self.run(&r.root, &status_args(), &specs)?);
+        Some(apply_status(&s, &dirs, &restaged, found))
     }
 
     /// See `Snap::history`. By author time (a rebase isn't new work), as
@@ -561,10 +578,15 @@ impl Git {
     }
 
     /// Run git in `root` (never taking its locks, nor running a program the
-    /// repo's config names: no fsmonitor hook, no signature checks; below
-    /// normal priority, killed after GIT_TIMEOUT); its output if it
-    /// succeeded.
+    /// repo's config names: no fsmonitor hook, no signature checks, nothing
+    /// fetched from a remote; below normal priority, killed after
+    /// GIT_TIMEOUT); its output if it succeeded.
     fn run(&self, root: &[u8], args: &[&str], specs: &[Vec<u8>]) -> Option<Vec<u8>> {
+        self.run_code(root, args, specs).filter(|(_, code)| *code == Some(0)).map(|(out, _)| out)
+    }
+
+    /// `run`, with git's exit code (None: a signal ended it).
+    fn run_code(&self, root: &[u8], args: &[&str], specs: &[Vec<u8>]) -> Option<(Vec<u8>, Option<i32>)> {
         let mut c = std::process::Command::new(self.bin.as_ref()?);
         c.arg("-C").arg(OsStr::from_bytes(root));
         let safe = ["-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
@@ -573,6 +595,12 @@ impl Git {
             c.arg("--").args(specs.iter().map(|s| OsStr::from_bytes(s)));
         }
         c.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0");
+        // A partial clone fetches the objects it lacks: not here. Older gits
+        // don't know the first, but the second allows no transport: a word
+        // there would allow the helper of that name, which the repo's config
+        // can define (as an alias), and an empty list the one with no name;
+        // none has a slash in its name.
+        c.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "/");
         c.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).stdout(std::process::Stdio::piped());
         unsafe {
             c.pre_exec(|| {
@@ -580,27 +608,67 @@ impl Git {
                 Ok(())
             });
         }
-        c.process_group(0);
-        let mut child = c.spawn().ok()?;
-        RUNNING.store(child.id() as i32, Ordering::Relaxed);
-        let mut stdout = child.stdout.take()?;
-        // Read on another thread, so a git that hangs is killed through its
-        // handle before it is waited for (its pid can't have been reused).
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
-            let _ = tx.send(out);
-        });
-        let out = rx.recv_timeout(GIT_TIMEOUT).ok();
-        // Before it's waited for: a signal must never find a reaped pid here.
-        RUNNING.store(0, Ordering::Relaxed);
-        if out.is_none() {
-            let _ = child.kill();
-        }
-        let ok = child.wait().is_ok_and(|s| s.success());
-        out.filter(|_| ok)
+        output(c, GIT_TIMEOUT)
     }
+}
+
+/// What `c`, in a process group of its own, printed, and its exit code;
+/// None if it (or what it started) hadn't closed its output by `timeout`, or
+/// reading that failed.
+fn output(mut c: std::process::Command, timeout: Duration) -> Option<(Vec<u8>, Option<i32>)> {
+    c.process_group(0);
+    let mut child = c.spawn().ok()?;
+    RUNNING.store(child.id() as i32, Ordering::Relaxed);
+    let stdout = child.stdout.take()?;
+    // Read on another thread, so a git that hangs is killed, with whatever
+    // it started that holds the pipe too, before it is waited for (its pid
+    // can't have been reused).
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_all_of(stdout));
+    });
+    let out = rx.recv_timeout(timeout).ok().flatten();
+    // Before it's waited for: a signal must never find a reaped pid here.
+    RUNNING.store(0, Ordering::Relaxed);
+    if out.is_none() {
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    }
+    let code = child.wait().ok()?.code();
+    Some((out?, code))
+}
+
+/// All `r` holds; None if reading it fails, not the part read by then.
+fn read_all_of(mut r: impl std::io::Read) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    r.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+/// A pathspec covers `p` (a file, or a directory mark without its slash).
+/// A non-recursive spec covers the directory itself, not only its children.
+fn covers(p: &[u8], dirs: &HashMap<Vec<u8>, bool>) -> bool {
+    let parent = &p[..p.iter().rposition(|&b| b == b'/').unwrap_or(0)];
+    dirs.iter().any(
+        |(d, rec)| {
+            if *rec { d.is_empty() || p == &d[..] || p.starts_with(&[&d[..], b"/"].concat()) } else { parent == &d[..] || p == &d[..] }
+        },
+    )
+}
+
+/// A directory mark this update will drop, so status must be asked about it again.
+fn dir_mark_drops(p: &[u8], dirs: &HashMap<Vec<u8>, bool>, restaged: &HashSet<Vec<u8>>) -> bool {
+    covers(p, dirs) || (!p.is_empty() && restaged.iter().any(|r| r.starts_with(&[p, b"/"].concat())))
+}
+
+/// Merge one status read into `old`: drop what the pathspecs covered, keep the rest, insert `found`.
+fn apply_status(old: &Snap, dirs: &HashMap<Vec<u8>, bool>, restaged: &HashSet<Vec<u8>>, found: Vec<(Vec<u8>, u8)>) -> Snap {
+    let mut s = old.clone();
+    s.files.retain(|p, _| !covers(p, dirs) && !restaged.contains(&p[..]));
+    s.dirs.retain(|p, _| !dir_mark_drops(p, dirs, restaged));
+    for (path, bits) in found {
+        insert(&mut s, path, bits);
+    }
+    s
 }
 
 fn status_args() -> [&'static str; 6] {
@@ -725,5 +793,250 @@ mod tests {
         assert_eq!(pending(), (vec![(Vec::new(), true)], false), "FSEvents lost track of /");
         g.changed(&[(&b"/p/repo/.git"[..], false)]);
         assert_eq!(pending(), (Vec::new(), true));
+    }
+
+    /// A repo whose status was deliberately not read is unknown, not clean.
+    #[test]
+    fn untrusted_snapshot_is_unknown() {
+        if git_bin().is_none() {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("fsearch-untrusted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        let d = d.canonicalize().unwrap();
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let snap = Snap { untrusted: true, ..Snap::default() };
+        *r.snap.write().unwrap() = Some(Arc::new(snap));
+        let file = [d.as_os_str().as_bytes(), b"/a.rs"].concat();
+        assert_eq!(g.status(&file), None);
+        *r.snap.write().unwrap() = Some(Arc::new(Snap::default()));
+        assert_eq!(g.status(&file), Some(0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A directory git no longer reports is not left marked, including the
+    /// folder a non-recursive event named and a folder above a restaged file.
+    #[test]
+    fn stale_directory_marks_drop() {
+        let mut old = Snap::default();
+        insert(&mut old, b"newlib/".to_vec(), UNTRACKED);
+        insert(&mut old, b"newlib/a".to_vec(), UNTRACKED);
+        insert(&mut old, b"src/x.rs".to_vec(), MODIFIED);
+        let mut dirs = HashMap::new();
+        dirs.insert(b"newlib".to_vec(), false);
+        let s = apply_status(&old, &dirs, &HashSet::new(), vec![(b"newlib/b".to_vec(), UNTRACKED)]);
+        assert!(!s.dirs.contains_key(&b"newlib"[..]), "non-recursive update kept the directory mark");
+        assert_eq!(s.files.get(&b"newlib/a"[..]), None);
+        assert_eq!(s.files.get(&b"newlib/b"[..]), Some(&UNTRACKED));
+        assert_eq!(s.files.get(&b"src/x.rs"[..]), Some(&MODIFIED));
+
+        let mut old = Snap::default();
+        insert(&mut old, b"newlib/".to_vec(), UNTRACKED);
+        insert(&mut old, b"other/".to_vec(), UNTRACKED);
+        let restaged = HashSet::from([b"newlib/a".to_vec()]);
+        assert!(dir_mark_drops(b"newlib", &HashMap::new(), &restaged));
+        let s = apply_status(&old, &HashMap::new(), &restaged, vec![(b"newlib/b".to_vec(), UNTRACKED)]);
+        assert!(!s.dirs.contains_key(&b"newlib"[..]), "ancestor of a restaged path");
+        assert_eq!(s.dirs.get(&b"other"[..]), Some(&UNTRACKED));
+        assert_eq!(s.files.get(&b"newlib/b"[..]), Some(&UNTRACKED));
+    }
+
+    /// A repo in the temp folder with a changed file, and a runner of git in
+    /// it that takes nothing from the user's own config.
+    fn test_repo(name: &str) -> Option<(std::path::PathBuf, impl Fn(&[&str]) -> Vec<u8>)> {
+        let bin = git_bin()?;
+        let d = std::env::temp_dir().join(format!("fsearch-git-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let at = d.clone();
+        let git = move |args: &[&str]| {
+            let mut c = std::process::Command::new(&bin);
+            c.arg("-C").arg(&at).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args);
+            let o = c.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null").output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            o.stdout
+        };
+        git(&["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "one"]);
+        std::fs::write(d.join("a.txt"), "changed\n").unwrap();
+        Some((d, git))
+    }
+
+    /// A shell command that leaves `mark` behind, then passes its input on.
+    fn leaves(mark: &std::path::Path) -> String {
+        format!("touch '{}'; cat", mark.display())
+    }
+
+    /// The root folder changed, not all below it.
+    fn root_changed() -> HashMap<Vec<u8>, bool> {
+        HashMap::from([(Vec::new(), false)])
+    }
+
+    /// A command out of time goes with what it started: a helper left behind
+    /// would run on, holding the pipe and the thread reading it.
+    #[test]
+    fn timeout_kills_the_whole_group() {
+        let pid = std::env::temp_dir().join(format!("fsearch-git-group-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pid);
+        let mut c = std::process::Command::new("/bin/sh");
+        c.arg("-c").arg(format!("sleep 20 & echo $! > '{}'; wait", pid.display())).stdout(std::process::Stdio::piped());
+        assert!(output(c, Duration::from_secs(1)).is_none());
+        let helper: i32 = std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+        let _ = std::fs::remove_file(&pid);
+        // (Reaped by launchd, a moment after it dies.)
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            unsafe { libc::kill(helper, 0) != 0 }
+        });
+        assert!(gone, "the helper outlived the timeout");
+    }
+
+    /// An ordinary repo is read, whole and folder by folder.
+    #[test]
+    fn plain_repo_is_read() {
+        let Some((d, _git)) = test_repo("plain") else { return };
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let s = g.read_all(&r).unwrap();
+        let again = g.update(&r, &s, root_changed(), false).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(!s.untrusted && s.status(b"a.txt") == MODIFIED);
+        assert!(!again.untrusted && again.status(b"a.txt") == MODIFIED);
+    }
+
+    /// A filter named only in the worktree's own config, or a file that
+    /// includes, runs in `git status` like one in `.git/config`.
+    #[test]
+    fn worktree_filters_are_untrusted() {
+        let Some((d, git)) = test_repo("worktree") else { return };
+        let (mark, inc) = (d.join(".git/ran"), d.join(".git/inc"));
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let before = g.read_all(&r).unwrap();
+        std::fs::write(d.join(".gitattributes"), "* filter=x\n").unwrap();
+        git(&["config", "-f", inc.to_str().unwrap(), "filter.x.clean", &leaves(&mark)]);
+        git(&["config", "extensions.worktreeConfig", "true"]);
+        git(&["config", "--worktree", "include.path", inc.to_str().unwrap()]);
+        let s = g.read_all(&r).unwrap();
+        // One folder's change checks too: an included file can change with
+        // no event in `.git`.
+        let after = g.update(&r, &before, root_changed(), false).unwrap();
+        let ran = mark.exists();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(!ran, "the repo's filter ran");
+        assert!(s.untrusted && after.untrusted);
+    }
+
+    /// A config that can't be checked hasn't passed.
+    #[test]
+    fn unreadable_config_is_untrusted() {
+        let Some((d, _git)) = test_repo("badconfig") else { return };
+        std::fs::write(d.join(".git/config"), "[core\n").unwrap();
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let s = g.read_all(&r);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(s.is_some_and(|s| s.untrusted));
+    }
+
+    /// A git that exits well but prints nothing, or only part of its answer,
+    /// hasn't shown that the repo's config names no filter.
+    #[test]
+    fn incomplete_config_is_untrusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let sh = std::env::temp_dir().join(format!("fsearch-git-fake-{}", std::process::id()));
+        let work = Mutex::new(std::sync::mpsc::channel().0);
+        let g = Git { home: Vec::new(), bin: Some(sh.clone()), repos: Mutex::default(), dirs: Mutex::default(), work };
+        let trusted = |out: &str| {
+            std::fs::write(&sh, format!("#!/bin/sh\nprintf '{out}'\n")).unwrap();
+            std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            g.trusted(b"/")
+        };
+        let x = r"filter.x.clean\ncat\000";
+        let whole = [format!(r"global\000{x}"), format!(r"system\000{x}global\000{x}"), format!(r"global\000{x}local\000{x}")];
+        let cut = ["", "global", r"global\000", r"global\000filter.x.cl"].map(trusted);
+        let whole = whole.map(|out| trusted(&out));
+        let _ = std::fs::remove_file(&sh);
+        assert_eq!(whole, [true, true, false]);
+        assert_eq!(cut, [false; 4]);
+    }
+
+    /// Output cut short by a read error is no output.
+    #[test]
+    fn failed_read_is_no_output() {
+        struct Fails(bool);
+        impl std::io::Read for Fails {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::Error::other("cut short"));
+                }
+                b[0] = b'x';
+                Ok(1)
+            }
+        }
+        assert_eq!(read_all_of(&b"all of it"[..]).as_deref(), Some(&b"all of it"[..]));
+        assert_eq!(read_all_of(Fails(false)), None);
+    }
+
+    /// A git too old for GIT_NO_LAZY_FETCH runs no transport either, not even
+    /// a remote helper the repo's config defines, named "none" or nothing.
+    #[test]
+    fn older_gits_allow_no_transport() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some((d, git)) = test_repo("oldgit") else { return };
+        let (old, mark) = (d.join(".git/oldgit"), d.join(".git/ran"));
+        std::fs::write(&old, format!("#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec '{}' \"$@\"\n", git_bin().unwrap().display())).unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["none", ""] {
+            git(&["config", &format!("alias.remote-{name}"), &format!("!touch '{}'; false", mark.display())]);
+        }
+        let tree = String::from_utf8(git(&["rev-parse", "HEAD^{tree}"])).unwrap();
+        std::fs::remove_file(d.join(".git/objects").join(&tree[..2]).join(tree[2..].trim())).unwrap();
+        git(&["config", "core.repositoryFormatVersion", "1"]);
+        git(&["config", "extensions.partialClone", "origin"]);
+        git(&["config", "remote.origin.promisor", "true"]);
+        let work = Mutex::new(std::sync::mpsc::channel().0);
+        let g = Git { home: Vec::new(), bin: Some(old.clone()), repos: Mutex::default(), dirs: Mutex::default(), work };
+        let ran = [("none::x", "none"), ("::x", "")].map(|(url, allow)| {
+            git(&["config", "remote.origin.url", url]);
+            // Allowed, the helper does run: that is what is kept out here.
+            let _ = std::process::Command::new(&old).arg("-C").arg(&d).args(status_args()).env("GIT_ALLOW_PROTOCOL", allow).output();
+            let allowed = std::fs::remove_file(&mark).is_ok();
+            let _ = g.run(d.as_os_str().as_bytes(), &status_args(), &[]);
+            (url, allowed, std::fs::remove_file(&mark).is_ok())
+        });
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(ran.iter().all(|r| r.1), "nothing here makes git fetch: {ran:?}");
+        assert!(ran.iter().all(|r| !r.2), "a remote helper ran: {ran:?}");
+    }
+
+    /// An object missing from a partial clone isn't fetched: that would run
+    /// the program the repo names for its remote.
+    #[test]
+    fn missing_objects_are_not_fetched() {
+        let Some((d, git)) = test_repo("promisor") else { return };
+        let mark = d.join(".git/ran");
+        let tree = String::from_utf8(git(&["rev-parse", "HEAD^{tree}"])).unwrap();
+        std::fs::remove_file(d.join(".git/objects").join(&tree[..2]).join(tree[2..].trim())).unwrap();
+        git(&["config", "core.repositoryFormatVersion", "1"]);
+        git(&["config", "extensions.partialClone", "origin"]);
+        git(&["config", "remote.origin.promisor", "true"]);
+        git(&["config", "remote.origin.url", d.to_str().unwrap()]);
+        git(&["config", "remote.origin.uploadpack", &format!("touch '{}'; false", mark.display())]);
+        // A plain git status does fetch it: that is what is kept out here.
+        let _ = std::process::Command::new(git_bin().unwrap()).arg("-C").arg(&d).args(status_args()).output();
+        let fetches = std::fs::remove_file(&mark).is_ok();
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let _ = g.read_all(&r);
+        let ran = mark.exists();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(fetches, "nothing here makes git fetch");
+        assert!(!ran, "the repo's uploadpack ran");
     }
 }
