@@ -2991,7 +2991,8 @@ impl Dirty {
             .map(|(p, _, mtime)| (*mtime, p))
             .collect();
         out.sort_unstable_by(|a, b| b.cmp(a));
-        out.dedup_by(|a, b| a.1 == b.1);
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|&(_, p)| seen.insert(p));
         out.into_iter().map(|(_, p)| p.clone()).collect()
     }
 }
@@ -5073,6 +5074,16 @@ fn open_ahead_sized(path: &[u8]) -> Option<(std::fs::File, u64)> {
 mod tests {
     use super::*;
     use crate::walk::{Listing, RawEnt};
+
+    #[test]
+    fn overlapping_dirty_folders_keep_each_path_once() {
+        let dirty = Dirty::default();
+        let mut changes = dirty.0.lock().unwrap();
+        changes.insert((b"/p".to_vec(), true), vec![(b"/p/src/a".to_vec(), 1, 1)]);
+        changes.insert((b"/p/src".to_vec(), false), vec![(b"/p/src/a".to_vec(), 3, 3), (b"/p/src/b".to_vec(), 2, 2)]);
+        drop(changes);
+        assert_eq!(dirty.files(&Query::parse("", "/p").unwrap()), [b"/p/src/a", b"/p/src/b"]);
+    }
 
     #[test]
     fn literal_matches_agree_with_single_pattern_or() {
