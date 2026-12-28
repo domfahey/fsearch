@@ -1054,12 +1054,15 @@ fn spelling(r: &Value, re: &str) -> Option<String> {
 fn variants(id: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut prev = '_';
-    for c in id.chars() {
+    let mut chars = id.chars().peekable();
+    while let Some(c) = chars.next() {
         if c == '_' || c == '-' {
             prev = '_';
             continue;
         }
-        let boundary = prev == '_' || (c.is_ascii_uppercase() && !prev.is_ascii_uppercase()) || (c.is_ascii_digit() != prev.is_ascii_digit());
+        // In HTTPResponse the R starts the next word.
+        let capital = c.is_ascii_uppercase() && (!prev.is_ascii_uppercase() || chars.peek().is_some_and(char::is_ascii_lowercase));
+        let boundary = prev == '_' || capital || (c.is_ascii_digit() != prev.is_ascii_digit());
         if boundary || parts.is_empty() {
             parts.push(String::new());
         }
@@ -1487,6 +1490,15 @@ mod tests {
             {"text": "return getID()"}
         ]}]});
         assert_eq!(spelling(&r, &variants("getId")).as_deref(), Some("getID"));
+    }
+
+    #[test]
+    fn acronym_spelling_boundaries() {
+        let re = regex::Regex::new(&variants("parseHTTPResponse")).unwrap();
+        assert!(re.is_match("parse_http_response"));
+        assert!(re.is_match("PARSE-HTTP-RESPONSE"));
+        assert!(re.is_match("parseHTTPResponse"));
+        assert!(!re.is_match("parse_h_t_t_p_response"));
     }
 
     #[test]
