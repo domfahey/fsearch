@@ -312,7 +312,8 @@ impl Git {
 
     /// Repos already known at or under `dir`.
     pub fn known_under(&self, dir: &[u8]) -> Vec<Arc<Repo>> {
-        self.repos.lock().unwrap().iter().filter(|r| r.root.starts_with(dir) && r.root.get(dir.len()).is_none_or(|&b| b == b'/')).cloned().collect()
+        let under = |r: &&Arc<Repo>| r.root.starts_with(dir) && (dir.ends_with(b"/") || r.root.get(dir.len()).is_none_or(|&b| b == b'/'));
+        self.repos.lock().unwrap().iter().filter(under).cloned().collect()
     }
 
     /// FSEvents saw these folders change (`Engine::on_change`; true: and
@@ -1102,5 +1103,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         assert!(fetches, "nothing here makes git fetch");
         assert!(!ran, "the repo's uploadpack ran");
+    }
+
+    #[test]
+    fn whole_disk_includes_known_repos() {
+        let g = Git::new("/nonexistent-fsearch-home");
+        g.add(b"/p/app");
+        g.add(b"/p/apple/tools");
+        assert_eq!(g.known_under(b"/").len(), 2);
+        assert_eq!(g.known_under(b"/p/app").len(), 1);
+        assert_eq!(g.known_under(b"/p/").len(), 2);
     }
 }
