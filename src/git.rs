@@ -561,11 +561,21 @@ impl Git {
         let me = self.run(root, &["config", "user.email"], &[]).map(|e| String::from_utf8_lossy(&e).trim().to_string());
         let Some(me) = me.filter(|e| !e.is_empty()) else { return (out, now) };
         let author = format!("--author=<{me}>");
-        let args = ["log", "-F", &author, "--since=60.days", "-n", "1000", "--no-merges", "--name-only", "--format=%x00%at"];
-        for commit in self.run(root, &args, &[]).unwrap_or_default().split(|&b| b == 0).filter(|c| !c.is_empty()) {
-            let mut lines = commit.split(|&b| b == b'\n');
-            let t: u32 = lines.next().and_then(|l| std::str::from_utf8(l).ok()?.trim().parse().ok()).unwrap_or(0);
-            let files: Vec<&[u8]> = lines.filter(|l| !l.is_empty()).collect();
+        let args = ["log", "-F", &author, "--since=60.days", "-n", "1000", "--no-merges", "--name-only", "-z", "--format=%x00%at"];
+        let log = self.run(root, &args, &[]).unwrap_or_default();
+        // An empty NUL field introduces each timestamp. Git puts one
+        // newline before the first path, which may itself start with one.
+        let mut fields = log.split(|&b| b == 0).peekable();
+        while let Some(field) = fields.next() {
+            if !field.is_empty() {
+                continue;
+            }
+            let Some(time) = fields.next() else { break };
+            let mut files = Vec::new();
+            while let Some(f) = fields.next_if(|f| !f.is_empty()) {
+                files.push(if files.is_empty() { f.strip_prefix(b"\n").unwrap_or(f) } else { f });
+            }
+            let Some(t) = std::str::from_utf8(time).ok().and_then(|s| s.parse().ok()) else { continue };
             if files.len() > 50 {
                 continue;
             }
@@ -748,6 +758,26 @@ fn git_bin() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_keeps_raw_names() {
+        let Some((d, git)) = test_repo("history") else { return };
+        git(&["config", "user.email", "t@example.com"]);
+        let names = ["\nfirst", "café\tfile", "with\"quote", "back\\slash"];
+        for name in names {
+            std::fs::write(d.join(name), "test").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "two"]);
+        git(&["commit", "--allow-empty", "-q", "-m", "empty"]);
+        let (history, _) = Git::new("/nonexistent-fsearch-home").history_of(d.as_os_str().as_bytes());
+        std::fs::remove_dir_all(d).unwrap();
+        for name in names {
+            assert!(history.contains_key(name.as_bytes()), "{name:?}");
+        }
+        assert_eq!(history.len(), 5);
+        assert!(history[b"a.txt".as_slice()] > 1.0);
+    }
 
     #[test]
     fn parses_status() {
