@@ -3469,6 +3469,8 @@ pub struct Grep {
     pub max_per_file: usize,
     /// Stop reading candidates after this long (None = read them all).
     pub budget: Option<std::time::Duration>,
+    /// Count from here across candidate selection and retries, if supplied.
+    pub budget_start: Option<std::time::Instant>,
     /// Lines of context to give before and after each matched line.
     pub before: usize,
     pub after: usize,
@@ -3525,6 +3527,7 @@ impl Grep {
             mode,
             max_per_file: 5,
             budget: Some(std::time::Duration::from_millis(250)),
+            budget_start: None,
             before: 0,
             after: 0,
             max_bytes: usize::MAX,
@@ -3784,6 +3787,7 @@ fn verify_from<'a>(
     path: impl Fn(usize) -> Option<std::borrow::Cow<'a, [u8]>> + Sync,
 ) -> (GrepResult, usize) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let t = g.budget_start.unwrap_or(t);
     let (scan, text) = (how.scan(), how.text_test());
     let (next, found, read, opening) = (AtomicUsize::new(from), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     let hits = std::sync::Mutex::new(Vec::new());
@@ -3796,7 +3800,7 @@ fn verify_from<'a>(
             let depth = if deep { AHEAD } else { 1 };
             while taken.len() < depth {
                 if run.is_empty() {
-                    if found.load(Relaxed) >= limit || held.load(Relaxed) >= g.max_bytes || g.budget.is_some_and(|b| t.elapsed() > b) {
+                    if found.load(Relaxed) >= limit || held.load(Relaxed) >= g.max_bytes || g.budget.is_some_and(|b| t.elapsed() >= b) {
                         break;
                     }
                     let k = if deep { SCAN_RUN } else { 1 };

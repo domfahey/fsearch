@@ -904,29 +904,28 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
     } else if x.listed() {
         // Only the files git lists (modified...), newest first: read them.
         x.ready(cx, &q)?;
+        let budget = files_first(&mut g);
         let mut paths = from_git(cx, &q.clone_for_scan(), &x, MAX_GREP);
         paths.retain(|f| listed_text(f) && x.keep(&cx.git, f.path.as_os_str().as_bytes()));
         paths.sort_by_key(|f| std::cmp::Reverse(f.mtime));
         let paths: Vec<Vec<u8>> = paths.into_iter().map(|f| f.path.as_os_str().as_bytes().to_vec()).collect();
-        let left = files_first(&mut g);
-        g.budget = left(FINDING);
         let r = fsearch::content::verify(&g, &paths, x.offset.saturating_add(q.limit).saturating_add(1));
-        let (r, next) = read_page(&mut g, &x, q.limit, r, left(1.0));
+        let (r, next) = read_page(&mut g, &x, q.limit, r, budget);
         (r, "scan", next)
     } else {
         x.ready(cx, &q)?;
         let limit = q.limit;
         let mut last: Option<(fsearch::GrepResult, bool)> = None;
-        let left = files_first(&mut g);
+        let budget = files_first(&mut g);
         let (files, _) = fetch_kept(
             &x,
             x.offset.saturating_add(limit),
             MAX_GREP,
             |f: &fsearch::FileMatches| x.keep(&cx.git, &f.path),
             |n| {
-                // Every search counts toward one budget: what is left of it.
-                g.budget = left(FINDING);
-                if let Some((r, _)) = last.as_mut().filter(|_| g.budget.is_some_and(|b| b.is_zero())) {
+                if let Some((r, _)) = &mut last
+                    && g.budget_start.zip(g.budget).is_some_and(|(t, b)| t.elapsed() >= b)
+                {
                     r.complete = false;
                     return Ok((Vec::new(), true));
                 }
@@ -939,7 +938,7 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         )?;
         let (mut r, indexed) = last.expect("page searched");
         r.files = files;
-        let (r, next) = read_page(&mut g, &x, limit, r, left(1.0));
+        let (r, next) = read_page(&mut g, &x, limit, r, budget);
         (r, source(indexed), next)
     };
     let files: Vec<Value> = r
@@ -986,30 +985,32 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
 /// many searches that takes: the rest is for `read_page`.
 const FINDING: f64 = 0.75;
 
-/// Have `g` only find which files match. Tells how much is left of a share
-/// (1: all) of its time, counted from now (None: no limit).
-fn files_first(g: &mut fsearch::Grep) -> impl Fn(f64) -> Option<Duration> + use<> {
-    let (began, budget) = (Instant::now(), g.budget);
+/// Start the clock before choosing candidates. Reserve the rest of the
+/// original budget for collecting the page's lines.
+fn files_first(g: &mut fsearch::Grep) -> Option<Duration> {
+    let budget = g.budget;
     g.files_only = true;
-    move |share| budget.map(|b| b.mul_f64(share).saturating_sub(began.elapsed()))
+    g.budget_start = Some(Instant::now());
+    g.budget = budget.map(|b| b.mul_f64(FINDING));
+    budget
 }
 
 /// The page at the offset of `r`, every file so far that matches and passes
 /// the filters (found by `files_only`), now read for its lines; and where
 /// the next page starts. Only the page's own lines count toward `max_bytes`,
 /// so a page that fills it still leaves the rest to the pages after. Reading
-/// stops after `left`, what remains of the request's time (None: no limit),
+/// stops at the original request budget (None: no limit),
 /// but not before the first file: an empty page would end the paging.
 fn read_page(
     g: &mut fsearch::Grep,
     x: &Extras,
     limit: usize,
     mut r: fsearch::GrepResult,
-    left: Option<Duration>,
+    budget: Option<Duration>,
 ) -> (fsearch::GrepResult, Option<usize>) {
     let next = x.cut(&mut r.files, limit);
     let paths: Vec<Vec<u8>> = std::mem::take(&mut r.files).into_iter().map(|f| f.path).collect();
-    (g.files_only, g.budget) = (false, left);
+    (g.files_only, g.budget) = (false, budget);
     let mut page = fsearch::content::verify(g, &paths, paths.len());
     if page.next == Some(0) {
         // Out of time before any was read.
@@ -1374,6 +1375,21 @@ mod tests {
             };
             assert_eq!(pages(json!({"ignored": false})), names);
             assert_eq!(pages(json!({"glob": ["*.txt", "!a*"]})), names[20..]);
+        });
+    }
+
+    #[test]
+    fn filtered_grep_charges_candidate_selection_to_discovery() {
+        with_files("selection", &[("a.txt".into(), "needle".into())], |cx, dir| {
+            let (q, _) = parse_request(&json!({"in": dir}), "/h").unwrap();
+            let mut g = fsearch::Grep::new("needle", GrepMode::Literal).unwrap();
+            g.budget = Some(Duration::from_millis(20));
+            let _ = files_first(&mut g);
+            // Stand in for a slow listing between setting the budget and verification.
+            *g.budget_start.as_mut().unwrap() -= Duration::from_millis(25);
+            let (r, _) = cx.engine.grep(&q, &g).unwrap();
+            assert_eq!(r.candidates, 1);
+            assert_eq!((r.read, r.complete, r.next), (0, false, Some(0)));
         });
     }
 
