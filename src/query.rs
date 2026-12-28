@@ -626,10 +626,11 @@ impl Query {
                 // mtime:<7d means "modified within the last 7 days".
                 let now = now_secs();
                 let (lo, hi) = range(v, parse_age)?;
-                self.mtime = (now.saturating_sub(hi.min(now as u64) as u32), now.saturating_sub(lo.min(now as u64) as u32));
-                if hi == u64::MAX {
-                    self.mtime.0 = 0;
-                }
+                self.mtime = if lo > now as u64 {
+                    (1, 0)
+                } else {
+                    (now - hi.min(now as u64) as u32, now - lo as u32)
+                };
             }
             "re" => self.name_re = Some(regex::bytes::Regex::new(&format!("(?i){v}")).map_err(|e| e.to_string())?),
             "path" => self.path_re = Some(regex::bytes::Regex::new(&format!("(?i){v}")).map_err(|e| e.to_string())?),
@@ -4270,6 +4271,15 @@ mod tests {
         assert_eq!(range(">=1.5s", parse_age), Ok((2, u64::MAX)));
         assert_eq!(range(">=1.5kb", parse_size), Ok((1500, u64::MAX)));
         assert_eq!(range(">=18446744073709551615.1", parse_size), Ok((1, 0)));
+    }
+
+    #[test]
+    fn ages_before_epoch_are_empty() {
+        for filter in ["mtime:>200y", "mtime:200y", "mtime:200y..300y"] {
+            let q = Query::parse(filter, "/h").unwrap();
+            assert!(q.match_path(b"/f", KIND_FILE, 1, 0).is_none(), "{filter}");
+        }
+        assert!(Query::parse("mtime:<200y", "/h").unwrap().match_path(b"/f", KIND_FILE, 1, 0).is_some());
     }
 
     /// Strict bounds leave the bound out: size:>5 and size:<5 don't take 5.
