@@ -283,7 +283,7 @@ fn wait_built(e: &Engine, t0: Instant) -> (f64, f64) {
             ready = Some(t0.elapsed().as_secs_f64());
             READY.store(true, Ordering::Relaxed);
         }
-        if s.ready && s.content_docs > 0 && s.content_pending == 0 {
+        if s.ready && e.content_ready() && s.content_pending == 0 {
             return (ready.unwrap(), t0.elapsed().as_secs_f64());
         }
         std::thread::sleep(Duration::from_millis(20));

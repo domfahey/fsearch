@@ -28,7 +28,7 @@ fn main() {
     let t0 = Instant::now();
     loop {
         let s = e.status();
-        if s.ready && s.content_docs > 0 && s.content_pending == 0 {
+        if s.ready && e.content_ready() && s.content_pending == 0 {
             break;
         }
         assert!(t0.elapsed() < Duration::from_secs(120), "no content index after 2 min");

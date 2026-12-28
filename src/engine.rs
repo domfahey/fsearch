@@ -481,6 +481,11 @@ impl Engine {
         Ok((content::verify(g, &paths, q.limit), false))
     }
 
+    /// Whether unscoped grep can use the content index.
+    pub fn content_ready(&self) -> bool {
+        self.s.content_holds(None)
+    }
+
     pub fn status(&self) -> Status {
         let l = self.s.live.read().unwrap();
         let c = self.s.content.read().unwrap();
@@ -1594,6 +1599,20 @@ mod tests {
         let e = Engine::start(Options { dir: d.clone(), home: home.into(), skip }).unwrap();
         let _ = std::fs::remove_dir_all(&d);
         e
+    }
+
+    #[test]
+    fn empty_index_can_finish_the_first_build() {
+        let d = std::env::temp_dir().join(format!("fsearch-empty-build-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let (s, _) = owner(&d, Index::build(vec![Listing::default()], 0, 0, b"/h"));
+        let e = Engine { s };
+        std::fs::remove_dir_all(d).unwrap();
+        e.s.content_ready.store(false, Ordering::Release);
+        assert!(!e.content_ready());
+        e.s.content_ready.store(true, Ordering::Release);
+        assert_eq!(e.status().content_docs, 0);
+        assert!(e.content_ready());
     }
 
     #[test]
