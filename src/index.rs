@@ -189,7 +189,8 @@ fn put_nibbles(out: &mut Vec<u8>, d: &[u8]) {
 }
 
 /// Append name `s` packed, if it has a hash-like run (hex digits of one
-/// case, HEX_RUN or more; a UUID) and packing makes it shorter.
+/// case, HEX_RUN or more; a UUID) and packing makes it shorter. A raw
+/// name starting with PACKED must always use the segment encoding.
 fn pack_name(s: &[u8], out: &mut Vec<u8>) -> bool {
     let start = out.len();
     out.push(PACKED);
@@ -222,7 +223,7 @@ fn pack_name(s: &[u8], out: &mut Vec<u8>) -> bool {
         i += k.max(1);
     }
     flush(out, lit, s.len());
-    if !any || out.len() - start >= s.len() {
+    if s.first() != Some(&PACKED) && (!any || out.len() - start >= s.len()) {
         out.truncate(start);
         return false;
     }
@@ -1555,6 +1556,36 @@ fn prior_adjust(name: &[u8], depth: u8) -> i32 {
 mod tests {
     use super::*;
     use crate::walk::RawEnt;
+
+    #[test]
+    fn byte_names_round_trip() {
+        let mut listing = Listing::default();
+        let mut names = vec![b"\xff".to_vec(), b"\xff\x01z".to_vec(), "猫.txt".as_bytes().to_vec()];
+        for n in [15, 16, 17, 61, 62, 63, 64, 65, 127, 128, 254] {
+            for byte in [b'A', b'f', b'x'] {
+                let mut name = vec![0xff];
+                name.extend(std::iter::repeat_n(byte, n));
+                names.push(name);
+            }
+        }
+        for name in &names {
+            let e = RawEnt { name_off: listing.names.len() as u32, name_len: name.len() as u16, kind: 0, size: 1, mtime: 0, child: NONE };
+            listing.ents.push(e);
+            listing.names.extend(name);
+        }
+        let idx = Index::build(vec![listing], 0, 0, b"/h");
+        let path = std::env::temp_dir().join(format!("fsearch-byte-names-{}", std::process::id()));
+        idx.save(&path).unwrap();
+        let loaded = Index::load(&path);
+        std::fs::remove_file(path).unwrap();
+        names.sort();
+        for index in [&idx, &loaded.unwrap()] {
+            for (i, name) in names.iter().enumerate() {
+                assert_eq!(&*index.name(i + 1), name);
+                assert_eq!(index.lookup_exact(name), Some(i as u32 + 1));
+            }
+        }
+    }
 
     /// A path 300 folders deep keeps its top folders.
     #[test]
