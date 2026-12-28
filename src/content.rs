@@ -1878,6 +1878,7 @@ fn ignore_line(line: &[u8]) -> Option<(String, bool, bool)> {
     if line.starts_with(b"#") {
         return None;
     }
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
     let mut l = if line.ends_with(b"\\ ") { line } else { line.trim_ascii_end() };
     let (mut white, mut anchored, mut dir) = (false, false, false);
     if l.starts_with(b"\\!") || l.starts_with(b"\\#") {
@@ -5083,6 +5084,16 @@ mod tests {
         changes.insert((b"/p/src".to_vec(), false), vec![(b"/p/src/a".to_vec(), 3, 3), (b"/p/src/b".to_vec(), 2, 2)]);
         drop(changes);
         assert_eq!(dirty.files(&Query::parse("", "/p").unwrap()), [b"/p/src/a", b"/p/src/b"]);
+    }
+
+    #[test]
+    fn ignore_escaped_space_with_crlf() {
+        for end in ["\n", "\r\n"] {
+            let rules = Globs::parse(format!("*.tmp{end}!keep.tmp{end}space\\ {end}").as_bytes()).unwrap();
+            assert_eq!(rules.decide(b"dir/space ", false), Some(true));
+            assert_eq!(rules.decide(b"dir/space", false), None);
+            assert_eq!(rules.decide(b"dir/keep.tmp", false), Some(false));
+        }
     }
 
     #[test]
