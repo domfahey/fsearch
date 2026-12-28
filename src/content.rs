@@ -2017,7 +2017,7 @@ fn glob_regex(g: &[u8]) -> Option<String> {
                 T::Pre => write!(re, "(?:/?|.*/)"),
                 T::Suf => write!(re, "/.*"),
                 T::Mid => write!(re, "(?:/|/.*/)"),
-                T::Class(c) => write!(re, "{c}"),
+                T::Class(c) => write!(re, "[{c}&&[^/]]"),
                 T::Alt(parts) => {
                     let parts: Vec<String> = (parts.iter())
                         .map(|p| {
@@ -5113,6 +5113,15 @@ mod tests {
         changes.insert((b"/p/src".to_vec(), false), vec![(b"/p/src/a".to_vec(), 3, 3), (b"/p/src/b".to_vec(), 2, 2)]);
         drop(changes);
         assert_eq!(dirty.files(&Query::parse("", "/p").unwrap()), [b"/p/src/a", b"/p/src/b"]);
+    }
+
+    #[test]
+    fn ignore_class_stops_at_separator() {
+        for pattern in ["a[!x]b", "a[.-0]b"] {
+            let rules = Globs::parse(pattern.as_bytes()).unwrap();
+            assert_eq!(rules.decide(b"dir/a.b", false), Some(true));
+            assert_eq!(rules.decide(b"dir/a/b", false), None, "{pattern}");
+        }
     }
 
     #[test]
