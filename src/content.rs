@@ -1851,6 +1851,7 @@ struct Globs {
 
 impl Globs {
     fn parse(text: &[u8]) -> Option<Globs> {
+        let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
         let (mut res, mut kinds): (Vec<String>, Vec<(bool, bool)>) = (Vec::new(), Vec::new());
         for (re, white, dir) in text.split(|&b| b == b'\n').filter_map(ignore_line) {
             res.push(re);
@@ -5137,6 +5138,14 @@ mod tests {
         let re = glob_regex(&pattern).unwrap();
         assert_eq!(re.matches(r"\x5b").count(), 32_000);
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn ignore_utf8_bom_only_at_start() {
+        let rules = Globs::parse("\u{feff}猫.log\r\n\u{feff}literal\n".as_bytes()).unwrap();
+        assert_eq!(rules.decide("猫.log".as_bytes(), false), Some(true));
+        assert_eq!(rules.decide(b"literal", false), None);
+        assert_eq!(rules.decide("\u{feff}literal".as_bytes(), false), Some(true));
     }
 
     #[test]
