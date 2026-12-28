@@ -185,16 +185,15 @@ unsafe impl GlobalAlloc for Alloc {
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
-        // A thread that keeps blocks moves one to grow it: malloc's realloc
-        // is slow in its space-efficient mode.
+        // Move on shrink too: freeing the result charges its new size class.
         if l.size() < BIG && new_size < BIG && l.align() <= 16 && FREE.with(|f| unsafe { (*f.get()).on }) {
-            if new_size <= l.size() {
+            if new_size == l.size() {
                 return p;
             }
             let q = unsafe { self.alloc(Layout::from_size_align_unchecked(new_size, l.align())) };
             if !q.is_null() {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(p, q, l.size());
+                    std::ptr::copy_nonoverlapping(p, q, l.size().min(new_size));
                     self.dealloc(p, l);
                 }
             }
@@ -219,6 +218,25 @@ unsafe impl GlobalAlloc for Alloc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shrink_does_not_cache_large_blocks_as_small() {
+        keep_on_this_thread();
+        let large = Layout::from_size_align(512 * 1024, 8).unwrap();
+        let tiny = Layout::from_size_align(16, 8).unwrap();
+        unsafe {
+            let p = Alloc.alloc(large);
+            assert!(!p.is_null());
+            p.write_bytes(42, tiny.size());
+            let q = Alloc.realloc(p, large, tiny.size());
+            assert!(!q.is_null());
+            assert_eq!(std::slice::from_raw_parts(q, tiny.size()), &[42; 16]);
+            let bytes = libc::malloc_size(q.cast());
+            Alloc.dealloc(q, tiny);
+            drain();
+            assert!(bytes < 32, "cached {bytes} bytes as 16");
+        }
+    }
 
     /// Blocks handed between threads (some keeping, some not) come back
     /// intact and the right size, through drains and thread exits.
