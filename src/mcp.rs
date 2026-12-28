@@ -593,7 +593,7 @@ struct View {
 
 impl View {
     fn show<'a>(&self, path: &'a str) -> &'a str {
-        match path.strip_prefix(self.base.as_str()) {
+        match path.strip_prefix(self.base.trim_end_matches('/')) {
             Some(rest) if rest.starts_with('/') => &rest[1..],
             _ => path,
         }
@@ -1255,7 +1255,7 @@ fn read_context(file: impl Read) -> String {
 
 /// Is `path` `dir` or inside it?
 fn within(path: &str, dir: &str) -> bool {
-    path.strip_prefix(dir).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    path.strip_prefix(dir.trim_end_matches('/')).is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
 /// The repo holding `dir` (its top folder), unless that's the home folder
@@ -1535,6 +1535,18 @@ mod tests {
         assert!(is_def("packet_t\tpacket (int n)", Some("packet")));
         assert!(!is_def("packet_t unpack_packet(int n)", Some("packet")));
         assert!(!is_def("packet_t x = packet(n)", Some("packet")));
+    }
+
+    #[test]
+    fn root_workspace_displays_project_relative_paths() {
+        let mut s = Session::new(PathBuf::new());
+        s.root = "/".into();
+        let view = s.view(&Some("/src".into()));
+        assert_eq!(view.head, None);
+        assert_eq!(view.show("/src/猫.rs"), "src/猫.rs");
+        assert_eq!(s.view(&None).show("/README"), "README");
+        s.root = "/src".into();
+        assert_eq!(s.view(&None).show("/src2/a"), "/src2/a");
     }
 
     #[test]
