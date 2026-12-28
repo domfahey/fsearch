@@ -786,7 +786,11 @@ fn folder_listings(dir: &[u8]) -> Vec<Listing> {
     let (mut out, mut path) = (Vec::new(), b"/".to_vec());
     for (i, &c) in comps.iter().enumerate() {
         let found = walk::list_one(&path).and_then(|l| l.ents.iter().copied().find(|e| &l.names[e.name_off as usize..][..e.name_len as usize] == c));
-        let Some(e) = found else { return out };
+        let Some(e) = found else {
+            // Finish the chain even when its first listing (root) is empty.
+            out.push(Listing { id: i as u32, ..Listing::default() });
+            return out;
+        };
         path = crate::live::join(&path, c);
         let descend = e.kind & 3 == KIND_DIR && e.kind & walk::FLAG_MOUNT == 0 && !walk::blocked(&path);
         let child = if descend { i as u32 + 1 } else { NONE };
@@ -1590,6 +1594,14 @@ mod tests {
         let e = Engine::start(Options { dir: d.clone(), home: home.into(), skip }).unwrap();
         let _ = std::fs::remove_dir_all(&d);
         e
+    }
+
+    #[test]
+    fn missing_top_level_scope_builds_an_empty_early_index() {
+        let dir = b"/nonexistent-fsearch-early-scope/src";
+        let idx = Index::build(folder_listings(dir), 0, 0, b"/h");
+        assert_eq!(idx.n, 1);
+        assert_eq!(idx.lookup(dir), None);
     }
 
     /// The same event id with a newer file is a new save. An equal mtime is not.
