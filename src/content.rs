@@ -1678,10 +1678,11 @@ impl<'a> Scope<'a> {
         let p = if dir == self.home {
             Some(self.enter(dir, Place { rules: None, repo: false }))
         } else {
-            let cut = dir.iter().rposition(|&b| b == b'/').filter(|&c| dir.starts_with(self.home) && c >= self.home.len())?;
-            let up = self.place(&dir[..cut])?;
+            let prefix = if self.home == b"/" { 0 } else { self.home.len() };
+            let cut = dir.iter().rposition(|&b| b == b'/').filter(|&c| dir.starts_with(self.home) && c >= prefix)?;
+            let up = self.place(&dir[..cut.max(1)])?;
             let name = &dir[cut + 1..];
-            let skip = if up.repo { name == b".git" } else { skipped(&dir[self.home.len() + 1..], name, |m| (self.look)(&join(dir, m)).is_some()) };
+            let skip = if up.repo { name == b".git" } else { skipped(&dir[prefix + 1..], name, |m| (self.look)(&join(dir, m)).is_some()) };
             let skip = skip || self.skips.iter().any(|s| s == dir) || self.linked_worktree(dir);
             (!skip && !ignored(&up.rules, self.global.as_deref(), dir, true)).then(|| self.enter(dir, up))
         };
@@ -1708,7 +1709,7 @@ impl<'a> Scope<'a> {
     /// Should the file at `path` be indexed?
     fn file(&mut self, path: &[u8], size: u64) -> bool {
         let cut = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        let (dir, name) = (&path[..cut], &path[cut + 1..]);
+        let (dir, name) = (&path[..cut.max(1)], &path[cut + 1..]);
         let place = match &self.last {
             Some((d, p)) if d == dir => p.clone(),
             _ => {
@@ -3601,13 +3602,11 @@ impl Grep {
             GrepMode::Symbol if plain_identifier(self.pattern.as_bytes()) && !self.case_insensitive => {
                 return TQ::Tri(symbol_key(self.pattern.as_bytes()));
             }
-            GrepMode::Literal | GrepMode::Symbol if self.odd_fold(self.pattern.as_bytes()) => {
-                regex_syntax::ParserBuilder::new()
-                    .case_insensitive(true)
-                    .build()
-                    .parse(&regex::escape(&self.pattern))
-                    .map_or(TQ::All, |h| regex_plan(&h))
-            }
+            GrepMode::Literal | GrepMode::Symbol if self.odd_fold(self.pattern.as_bytes()) => regex_syntax::ParserBuilder::new()
+                .case_insensitive(true)
+                .build()
+                .parse(&regex::escape(&self.pattern))
+                .map_or(TQ::All, |h| regex_plan(&h)),
             GrepMode::Literal | GrepMode::Symbol => literal_plan(self.pattern.as_bytes()),
             GrepMode::Regex => {
                 // Apply folding after decoding escapes, just as the verifier does.
@@ -4839,7 +4838,8 @@ fn exact_query(set: Option<Set>) -> TQ {
     let Some(set) = set.filter(|set| !set.is_empty() && set.iter().all(|s| s.len() >= 3)) else { return TQ::All };
     let tris: Vec<Vec<u32>> = set.iter().map(|s| trigrams_small(s)).collect();
     let common: Vec<u32> = tris[0].iter().copied().filter(|t| tris.iter().all(|ts| ts.binary_search(t).is_ok())).collect();
-    let rest: Vec<TQ> = tris.iter().map(|ts| TQ::And(ts.iter().filter(|t| common.binary_search(t).is_err()).map(|&t| TQ::Tri(t)).collect())).collect();
+    let rest: Vec<TQ> =
+        tris.iter().map(|ts| TQ::And(ts.iter().filter(|t| common.binary_search(t).is_err()).map(|&t| TQ::Tri(t)).collect())).collect();
     let mut q = TQ::And(common.into_iter().map(TQ::Tri).collect());
     if rest.iter().all(|r| !matches!(r, TQ::And(v) if v.is_empty())) {
         q = and(q, TQ::Or(rest));
@@ -5108,6 +5108,15 @@ mod tests {
         assert!(plan.exact.is_none());
         assert!(plan.prefix.unwrap()[0].len() <= MAX_CROSS_BYTES);
         assert!(plan.suffix.unwrap()[0].len() <= MAX_CROSS_BYTES);
+    }
+
+    #[test]
+    fn root_home_indexes_files_at_each_depth() {
+        let mut scope = Scope::new(b"/", &|_| None);
+        for path in ["/a.txt", "/Users/a.txt", "/Users/me/a.txt"] {
+            assert!(scope.file(path.as_bytes(), 42), "{path}");
+        }
+        assert!(!scope.file(b"/node_modules/pkg/a.txt", 42));
     }
 
     #[test]
