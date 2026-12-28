@@ -875,9 +875,9 @@ fn cursor(a: &Value) -> Result<usize, String> {
 fn patterns(v: &Value) -> Vec<String> {
     match v {
         Value::Array(a) => a.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).collect(),
-        Value::String(s) if s.trim_start().starts_with('[') => match serde_json::from_str(s) {
-            Ok(list @ Value::Array(_)) => patterns(&list),
-            _ => vec![s.clone()],
+        Value::String(s) if s.trim_start().starts_with('[') => match serde_json::from_str::<Vec<Option<String>>>(s) {
+            Ok(list) => list.into_iter().flatten().filter(|s| !s.is_empty()).collect(),
+            Err(_) => vec![s.clone()],
         },
         Value::String(s) if !s.is_empty() => vec![s.clone()],
         _ => Vec::new(),
@@ -1483,6 +1483,13 @@ mod tests {
             assert_eq!(patterns(&json!(list.to_string())), patterns(&list));
         }
         assert_eq!(patterns(&json!("[literal]")), ["[literal]"]);
+    }
+
+    #[test]
+    fn numeric_arrays_are_literal_patterns() {
+        for literal in ["[0]", "[1, 2]", r#"["x", 1]"#] {
+            assert_eq!(patterns(&json!(literal)), [literal]);
+        }
     }
 
     #[test]
