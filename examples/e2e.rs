@@ -243,7 +243,7 @@ fn cli(a: &[String]) {
             .stderr(std::process::Stdio::null())
             .output()
             .unwrap();
-        (t.elapsed(), String::from_utf8_lossy(&out.stdout).into_owned())
+        (t.elapsed(), json!({"ok": out.status.success(), "status": out.status.code(), "stdout": String::from_utf8_lossy(&out.stdout)}).to_string())
     };
     for k in 0..2 {
         for (_, q) in &names {
@@ -265,6 +265,23 @@ fn cli(a: &[String]) {
     out.insert("B".into(), Value::Object(recs[1].res.clone()));
     std::fs::write(&a[5], serde_json::to_string(&out).unwrap()).unwrap();
     compare(&recs[0].res, &recs[1].res);
+}
+
+#[test]
+fn cli_distinguishes_no_hits_from_failure() {
+    let dir = std::env::temp_dir().join(format!("e2e-cli-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let corpus = dir.join("corpus");
+    let out = dir.join("out");
+    std::fs::write(&corpus, r#"{"names":[{"cat":"exact","q":"猫"}]}"#).unwrap();
+    let home = dir.to_str().unwrap();
+    cli(&["/usr/bin/true", "/usr/bin/false", home, home, corpus.to_str().unwrap(), out.to_str().unwrap(), "1"].map(String::from));
+    let data: Value = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let (a, b) = (&data["A"]["cli 猫"], &data["B"]["cli 猫"]);
+    assert_eq!(a["ok"], true);
+    assert_eq!(b["ok"], false);
+    assert_ne!(a["digest"], b["digest"]);
 }
 
 fn compare(ra: &serde_json::Map<String, Value>, rb: &serde_json::Map<String, Value>) {
