@@ -829,17 +829,21 @@ impl Part {
         if s == "**" {
             return Ok(Part::Any);
         }
-        if !s.contains(['*', '?', '[']) {
+        // Past the last ']', every '[' is literal. Repeatedly searching
+        // that suffix for a closing bracket would be quadratic.
+        let last_close = s.rfind(']').unwrap_or(0);
+        let simple = !s.contains('?') && !s[..last_close].contains('[');
+        if simple && !s.contains('*') {
             return Ok(Part::Lit(s.to_ascii_lowercase().into_bytes()));
         }
-        if !s.contains(['?', '[']) {
+        if simple {
             return Ok(Part::Star(s.split('*').map(|p| p.to_ascii_lowercase().into_bytes()).collect()));
         }
         // `*` any run, `?` one byte, `[..]` (or `[!..]`) a class; ASCII case.
         let (mut re, mut run, mut longest) = (String::from("(?is-u)^"), String::new(), String::new());
         let mut cs = s.char_indices();
         while let Some((i, c)) = cs.next() {
-            let close = if c == '[' { s[i + 1..].find(']') } else { None };
+            let close = if c == '[' && i < last_close { s[i + 1..].find(']') } else { None };
             if matches!(c, '*' | '?') || close.is_some() {
                 if run.len() > longest.len() {
                     longest = std::mem::take(&mut run);
@@ -4302,6 +4306,16 @@ mod tests {
         for (path, want) in [("/src/a.rs", true), ("/docs/b.md", true), ("/src/b.md", false), ("/docs/a.rs", false)] {
             assert_eq!(q.match_path(path.as_bytes(), KIND_FILE, 0, 0).is_some(), want, "{path}");
         }
+    }
+
+    #[test]
+    fn unmatched_brackets_use_literal_matching() {
+        let name = "[".repeat(64_000);
+        let part = Part::of(&name).unwrap();
+        assert!(part.matches(name.as_bytes()));
+        assert!(matches!(part, Part::Lit(_)), "unclosed brackets need no regex");
+        assert!(Part::of("a[?").unwrap().matches(b"a[b"));
+        assert!(Part::of("[ab][[").unwrap().matches(b"a[["));
     }
 
     #[test]
