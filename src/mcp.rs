@@ -864,7 +864,7 @@ fn arg_num(a: &Value, key: &str, default: usize) -> usize {
 fn cursor(a: &Value) -> Result<usize, String> {
     match &a["cursor"] {
         Value::Null => Ok(0),
-        Value::Number(n) => Ok(n.as_u64().unwrap_or(0) as usize),
+        Value::Number(n) => n.as_u64().map(|n| n as usize).ok_or_else(|| format!("bad cursor {n}")),
         Value::String(s) if s.trim().is_empty() => Ok(0),
         Value::String(s) => s.trim().parse().map_err(|_| format!("bad cursor {s}")),
         other => Err(format!("bad cursor {other}")),
@@ -1470,5 +1470,14 @@ mod tests {
             assert_eq!(patterns(&json!(list.to_string())), patterns(&list));
         }
         assert_eq!(patterns(&json!("[literal]")), ["[literal]"]);
+    }
+
+    #[test]
+    fn reject_invalid_page_offsets() {
+        for value in [json!(-1), json!(0.5), json!("-1"), json!("0.5")] {
+            assert!(cursor(&json!({"cursor": value})).is_err(), "{value}");
+        }
+        let last = crate::server::MAX_FETCH;
+        assert_eq!(cursor(&json!({"cursor": last.to_string()})), Ok(last));
     }
 }
