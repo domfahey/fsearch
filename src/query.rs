@@ -956,11 +956,27 @@ impl Glob {
 
 /// Do `parts` spell the folder names `names` exactly (`**` any run)?
 fn parts_match(parts: &[Part], names: &[&[u8]]) -> bool {
-    match parts.split_first() {
-        None => names.is_empty(),
-        Some((Part::Any, rest)) => (0..=names.len()).any(|k| parts_match(rest, &names[k..])),
-        Some((p, rest)) => names.split_first().is_some_and(|(n, more)| p.matches(n) && parts_match(rest, more)),
+    // Only the last ** needs to grow: it can absorb anything that
+    // shifting an earlier ** would leave before the remaining suffix.
+    let (mut i, mut j, mut star) = (0, 0, None);
+    while j < names.len() {
+        match parts.get(i) {
+            Some(Part::Any) => {
+                i += 1;
+                star = Some((i, j));
+            }
+            Some(p) if p.matches(names[j]) => {
+                i += 1;
+                j += 1;
+            }
+            _ => {
+                let Some((resume, start)) = star else { return false };
+                (i, j) = (resume, start + 1);
+                star = Some((i, j));
+            }
+        }
     }
+    parts[i..].iter().all(|p| matches!(p, Part::Any))
 }
 
 /// `~` and `~/...` expand against `home`. `~user` is left as written.
@@ -4379,6 +4395,17 @@ mod tests {
         let nested = format!("{}a,b{}", "{".repeat(12000), "}".repeat(12000));
         assert_eq!(expand_braces(&nested).unwrap(), ["a", "b"]);
         assert_eq!(expand_braces("α{a,b}{}x{b,{c,d}").unwrap(), ["αax{b,{c,d}", "αbx{b,{c,d}"]);
+    }
+
+    #[test]
+    fn many_globstars_match_without_backtracking_over_partitions() {
+        assert!(parts_match(&vec![Part::Any; 20000], &[]));
+        let mut parts = (0..16).flat_map(|_| [Part::Any, Part::of("a").unwrap()]).collect::<Vec<_>>();
+        parts.push(Part::of("z").unwrap());
+        let mut names = vec![&b"a"[..]; 40];
+        assert!(!parts_match(&parts, &names));
+        names.push(b"z");
+        assert!(parts_match(&parts, &names));
     }
 
     /// `{a,{b,c}}` is a, b and c. A flat group still expands, and 65 alternatives is an error.
