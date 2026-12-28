@@ -680,7 +680,7 @@ impl Query {
             return None;
         }
         let cut = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        let name = &path[cut + 1..];
+        let name = path.get(cut + 1..)?;
         if name.is_empty()
             || !self.kind_ok(kind)
             || (!self.exts.is_empty() && !ext_ok(name, &self.exts))
@@ -4184,6 +4184,14 @@ fn rank_tweaks(flags: u8, kind: u8, mtime: u32, now: u32) -> i32 {
 mod tests {
     use super::*;
     use crate::walk::{Listing, NONE, RawEnt};
+
+    #[test]
+    fn empty_path_is_not_a_hit() {
+        let q = Query::parse("", "/h").unwrap();
+        assert_eq!(q.match_path(b"", KIND_FILE, 0, 0), None);
+        assert_eq!(q.match_path(b"/", KIND_FILE, 0, 0), None);
+        assert!(q.match_path(b"/a", KIND_FILE, 0, 0).is_some());
+    }
 
     #[test]
     fn cached_scores_distinguish_paths_from_words() {
