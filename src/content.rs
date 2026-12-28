@@ -3985,7 +3985,7 @@ fn lines_at(
             counted = start;
             ls = memchr::memrchr(b'\n', &buf[..start]).map_or(0, |p| p + 1);
             le = memchr::memchr(b'\n', &buf[start..]).map_or(buf.len(), |p| start + p);
-            raw = &buf[ls..le.min(ls + 400)];
+            raw = snippet(&buf[ls..le]);
             let text = String::from_utf8_lossy(raw);
             utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
             let text = text.trim_end().to_string();
@@ -4051,9 +4051,29 @@ fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, us
     .take_while(move |m| m.0 < lines_end)
 }
 
-/// A line as shown: its first 400 bytes, trailing space trimmed.
+/// At most 400 bytes, without splitting a UTF-8 character at the cut.
+fn snippet(line: &[u8]) -> &[u8] {
+    if line.len() <= 400 {
+        return line;
+    }
+    for start in (397..400).rev() {
+        let width = match line[start] {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => continue,
+        };
+        if start + width > 400 && line.get(start..start + width).is_some_and(|s| std::str::from_utf8(s).is_ok())
+        {
+            return &line[..start];
+        }
+    }
+    &line[..400]
+}
+
+/// A line as shown, trailing space trimmed.
 fn shown(line: &[u8]) -> String {
-    String::from_utf8_lossy(&line[..line.len().min(400)]).trim_end().to_string()
+    String::from_utf8_lossy(snippet(line)).trim_end().to_string()
 }
 
 /// Up to `n` lines before the line starting at `ls`, in order.
@@ -5266,6 +5286,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(found, 0, "opened");
         assert_eq!(changed, vec![d.as_os_str().as_bytes().to_vec()]);
+    }
+
+    #[test]
+    fn snippet_boundary_keeps_utf8_intact() {
+        let prefix = "a".repeat(399);
+        let buf = format!("{prefix}界\nhit\n{prefix}界");
+        let mut g = Grep::new("a|hit", GrepMode::Regex).unwrap();
+        (g.before, g.after) = (1, 1);
+        let f = matches_in(&g, b"/f", buf.as_bytes(), false, &AtomicUsize::new(0)).unwrap();
+        assert_eq!(f.lines[0].1, prefix);
+        assert_eq!(f.hits[1].before, [prefix.clone()]);
+        assert_eq!(f.hits[1].after, [prefix]);
+        assert_eq!(shown(b"a\xffb"), "a�b");
     }
 
     /// `$` ends a line before a \r\n as before a \n.
