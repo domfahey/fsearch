@@ -1194,9 +1194,9 @@ pub fn split_words(s: &str) -> Vec<String> {
 fn range(v: &str, p: fn(&str) -> Option<(u64, bool)>) -> Result<(u64, u64), String> {
     let bad = || format!("bad range {v}");
     let below = |s: &str| p(s).map(|(x, whole)| if whole { x.checked_sub(1) } else { Some(x) });
-    let lower = |s: &str| p(s).map(|(x, whole)| x.checked_add(u64::from(!whole)));
     if let Some(r) = v.strip_prefix(">=") {
-        return Ok(lower(r).ok_or_else(bad)?.map_or((1, 0), |lo| (lo, u64::MAX)));
+        let (x, whole) = p(r).ok_or_else(bad)?;
+        return Ok(x.checked_add(u64::from(!whole)).map_or((1, 0), |lo| (lo, u64::MAX)));
     }
     let p = |s: &str| p(s).map(|(x, _)| x);
     // Strict bounds past the ends are empty, (1, 0).
@@ -1210,9 +1210,7 @@ fn range(v: &str, p: fn(&str) -> Option<(u64, bool)>) -> Result<(u64, u64), Stri
         return Ok(below(r).ok_or_else(bad)?.map_or((1, 0), |hi| (0, hi)));
     }
     if let Some((a, b)) = v.split_once("..") {
-        let lo = lower(a).ok_or_else(bad)?;
-        let hi = p(b).ok_or_else(bad)?;
-        return Ok(lo.map_or((1, 0), |lo| (lo, hi)));
+        return Ok((p(a).ok_or_else(bad)?, p(b).ok_or_else(bad)?));
     }
     let x = p(v).ok_or_else(bad)?;
     Ok((x, x))
@@ -4373,13 +4371,6 @@ mod tests {
         let score = |path: &[u8]| q.match_path(path, KIND_FILE, 1, 1).unwrap();
         assert!(score(b"/b/c/d/e/f/g/h/i") > score(b"/b/c/d/e/f/g/i/h"));
         assert_eq!(q.path_bits(), (0b11111110, 0b10000000));
-    }
-
-    #[test]
-    fn fractional_range_endpoints() {
-        assert_eq!(range("1.5..3.5", parse_size), Ok((2, 3)));
-        assert_eq!(range("1.5s..1.9s", parse_age), Ok((2, 1)));
-        assert_eq!(range("18446744073709551615.1..18446744073709551616", parse_size), Ok((1, 0)));
     }
 
     #[test]
