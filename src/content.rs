@@ -1708,6 +1708,9 @@ impl<'a> Scope<'a> {
 
     /// Should the file at `path` be indexed?
     fn file(&mut self, path: &[u8], size: u64) -> bool {
+        if path.is_empty() || path.ends_with(b"/") {
+            return false;
+        }
         let cut = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
         let (dir, name) = (&path[..cut.max(1)], &path[cut + 1..]);
         let place = match &self.last {
@@ -5117,6 +5120,15 @@ mod tests {
             assert!(scope.file(path.as_bytes(), 42), "{path}");
         }
         assert!(!scope.file(b"/node_modules/pkg/a.txt", 42));
+    }
+
+    #[test]
+    fn reject_missing_content_filenames() {
+        let mut scope = Scope::new(b"/h", &|_| None);
+        for path in ["", "/", "/h/", "/h/src/"] {
+            assert!(!scope.file(path.as_bytes(), 0), "{path}");
+        }
+        assert!(scope.file(b"/h/a.txt", 0));
     }
 
     #[test]
