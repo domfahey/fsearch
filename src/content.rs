@@ -3595,7 +3595,14 @@ impl Grep {
                 return TQ::Tri(symbol_key(self.pattern.as_bytes()));
             }
             GrepMode::Literal | GrepMode::Symbol => literal_plan(self.pattern.as_bytes()),
-            GrepMode::Regex => regex_syntax::Parser::new().parse(&self.pattern).map_or(TQ::All, |h| regex_plan(&h)),
+            GrepMode::Regex => {
+                // Apply folding after decoding escapes, just as the verifier does.
+                return regex_syntax::ParserBuilder::new()
+                    .case_insensitive(self.case_insensitive)
+                    .build()
+                    .parse(&self.pattern)
+                    .map_or(TQ::All, |h| regex_plan(&h));
+            }
         };
         // The index folds ASCII only: a non-ASCII letter's other case is
         // other bytes.
@@ -5217,9 +5224,11 @@ mod tests {
             f.sort();
             f
         };
+        let escaped = found(r"\x{e9}mile", GrepMode::Regex);
         let r = [found("émile", GrepMode::Literal), found("é", GrepMode::Regex)];
         let _ = std::fs::remove_dir_all(&d);
         let e = vec!["b.txt".to_string(), "c.txt".into()];
+        assert_eq!(escaped, e);
         assert_eq!(r, [e.clone(), e]);
         let plan = |p: &str| format!("{:?}", Grep::new(p, GrepMode::Literal).unwrap().plan());
         assert_eq!(plan("hello world"), format!("{:?}", literal_plan(b"hello world")));
