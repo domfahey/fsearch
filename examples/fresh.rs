@@ -23,6 +23,7 @@ fn main() {
         skip.extend(std::fs::read_dir(&at).unwrap().flatten().map(|e| e.path()).filter(|p| *p != next));
         at = next;
     }
+    let old = held_file(Path::new(&home));
     let e = Engine::start(Options { dir: data, home: home.clone(), skip: Some(skip) }).unwrap();
     let t0 = Instant::now();
     loop {
@@ -35,7 +36,6 @@ fn main() {
     }
     // Let the first sync's own FSEvents settle.
     std::thread::sleep(Duration::from_secs(3));
-    let old = Path::new(&home).join("held.txt");
     let mut ms = Vec::new();
     for trial in 0..trials {
         let token = format!("zqfresh{trial}x{}", t0.elapsed().as_nanos());
@@ -77,4 +77,25 @@ fn append_preserves_non_utf8_content() {
     let bytes = std::fs::read(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     assert_eq!(bytes, b"old\xff\na line with token in it\n");
+}
+
+fn held_file(home: &Path) -> PathBuf {
+    let path = home.join("held.txt");
+    // The initial wait needs an indexed document even in an empty scratch folder.
+    if !path.exists() {
+        append_token(&path, "initial");
+    }
+    path
+}
+
+#[test]
+fn empty_home_has_a_file_for_the_initial_index() {
+    let home = std::env::temp_dir().join(format!("fresh-home-{}", std::process::id()));
+    std::fs::create_dir(&home).unwrap();
+    let old = held_file(&home);
+    let ready = old.is_file();
+    std::fs::write(&old, "existing").unwrap();
+    assert_eq!(std::fs::read(held_file(&home)).unwrap(), b"existing");
+    std::fs::remove_dir_all(home).unwrap();
+    assert!(ready);
 }
