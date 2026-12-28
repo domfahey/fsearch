@@ -6,7 +6,7 @@
 //! Chromium 0.05-0.13 s vs 7.5 s).
 
 use crate::frecency::decay;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -544,15 +544,12 @@ impl Git {
         if specs.is_empty() {
             return Some(s);
         }
-        let restaged: HashSet<Vec<u8>> = specs.iter().filter_map(|s| s.strip_prefix(b":(literal)")).map(<[u8]>::to_vec).collect();
+        let restaged: BTreeSet<Vec<u8>> = specs.iter().filter_map(|s| s.strip_prefix(b":(literal)")).map(<[u8]>::to_vec).collect();
         // A directory mark this read will drop has to be asked about, or an untracked
         // folder under it (which `:(glob)dir/*` does not re-report) disappears with the mark.
         for d in s.dirs.keys() {
-            if !d.is_empty() && dir_mark_drops(d, &dirs, &restaged) {
-                let spec = [b":(literal)", &d[..]].concat();
-                if !specs.contains(&spec) {
-                    specs.push(spec);
-                }
+            if !d.is_empty() && !restaged.contains(&d[..]) && dir_mark_drops(d, &dirs, &restaged) {
+                specs.push([b":(literal)", &d[..]].concat());
             }
         }
         let found = parse(&self.run(&r.root, &status_args(), &specs)?);
@@ -671,12 +668,18 @@ fn covers(p: &[u8], dirs: &HashMap<Vec<u8>, bool>) -> bool {
 }
 
 /// A directory mark this update will drop, so status must be asked about it again.
-fn dir_mark_drops(p: &[u8], dirs: &HashMap<Vec<u8>, bool>, restaged: &HashSet<Vec<u8>>) -> bool {
-    covers(p, dirs) || (!p.is_empty() && restaged.iter().any(|r| r.starts_with(&[p, b"/"].concat())))
+fn dir_mark_drops(p: &[u8], dirs: &HashMap<Vec<u8>, bool>, restaged: &BTreeSet<Vec<u8>>) -> bool {
+    if covers(p, dirs) || restaged.contains(p) {
+        return true;
+    }
+    // All descendants are adjacent in byte order. Seek once per mark
+    // instead of scanning every staged path for each directory.
+    let prefix = [p, b"/"].concat();
+    restaged.range(prefix.clone()..).next().is_some_and(|r| r.starts_with(&prefix))
 }
 
 /// Merge one status read into `old`: drop what the pathspecs covered, keep the rest, insert `found`.
-fn apply_status(old: &Snap, dirs: &HashMap<Vec<u8>, bool>, restaged: &HashSet<Vec<u8>>, found: Vec<(Vec<u8>, u8)>) -> Snap {
+fn apply_status(old: &Snap, dirs: &HashMap<Vec<u8>, bool>, restaged: &BTreeSet<Vec<u8>>, found: Vec<(Vec<u8>, u8)>) -> Snap {
     let mut s = old.clone();
     s.files.retain(|p, _| !covers(p, dirs) && !restaged.contains(&p[..]));
     s.dirs.retain(|p, _| !dir_mark_drops(p, dirs, restaged));
@@ -891,7 +894,7 @@ mod tests {
         insert(&mut old, b"src/x.rs".to_vec(), MODIFIED);
         let mut dirs = HashMap::new();
         dirs.insert(b"newlib".to_vec(), false);
-        let s = apply_status(&old, &dirs, &HashSet::new(), vec![(b"newlib/b".to_vec(), UNTRACKED)]);
+        let s = apply_status(&old, &dirs, &BTreeSet::new(), vec![(b"newlib/b".to_vec(), UNTRACKED)]);
         assert!(!s.dirs.contains_key(&b"newlib"[..]), "non-recursive update kept the directory mark");
         assert_eq!(s.files.get(&b"newlib/a"[..]), None);
         assert_eq!(s.files.get(&b"newlib/b"[..]), Some(&UNTRACKED));
@@ -900,7 +903,7 @@ mod tests {
         let mut old = Snap::default();
         insert(&mut old, b"newlib/".to_vec(), UNTRACKED);
         insert(&mut old, b"other/".to_vec(), UNTRACKED);
-        let restaged = HashSet::from([b"newlib/a".to_vec()]);
+        let restaged = BTreeSet::from([b"newlib/a".to_vec()]);
         assert!(dir_mark_drops(b"newlib", &HashMap::new(), &restaged));
         let s = apply_status(&old, &HashMap::new(), &restaged, vec![(b"newlib/b".to_vec(), UNTRACKED)]);
         assert!(!s.dirs.contains_key(&b"newlib"[..]), "ancestor of a restaged path");
@@ -1113,5 +1116,17 @@ mod tests {
         assert_eq!(g.known_under(b"/").len(), 2);
         assert_eq!(g.known_under(b"/p/app").len(), 1);
         assert_eq!(g.known_under(b"/p/").len(), 2);
+    }
+
+    #[test]
+    fn restaged_file_replaces_directory_mark() {
+        let mut old = Snap::default();
+        for i in 0..3000 {
+            insert(&mut old, format!("dir{i}/").into_bytes(), UNTRACKED);
+        }
+        let restaged = (0..3000).map(|i| if i % 2 == 0 { format!("dir{i}/file") } else { format!("dir{i}") }.into_bytes()).collect();
+        let s = apply_status(&old, &HashMap::new(), &restaged, vec![(b"dir1".to_vec(), STAGED)]);
+        assert!(s.dirs.is_empty());
+        assert_eq!(s.status(b"dir1"), STAGED);
     }
 }
