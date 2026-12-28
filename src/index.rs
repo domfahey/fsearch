@@ -189,7 +189,8 @@ fn put_nibbles(out: &mut Vec<u8>, d: &[u8]) {
 }
 
 /// Append name `s` packed, if it has a hash-like run (hex digits of one
-/// case, HEX_RUN or more; a UUID) and packing makes it shorter.
+/// case, HEX_RUN or more; a UUID) and packing makes it shorter. A raw
+/// name starting with PACKED must always use the segment encoding.
 fn pack_name(s: &[u8], out: &mut Vec<u8>) -> bool {
     let start = out.len();
     out.push(PACKED);
@@ -222,7 +223,7 @@ fn pack_name(s: &[u8], out: &mut Vec<u8>) -> bool {
         i += k.max(1);
     }
     flush(out, lit, s.len());
-    if !any || out.len() - start >= s.len() {
+    if s.first() != Some(&PACKED) && (!any || out.len() - start >= s.len()) {
         out.truncate(start);
         return false;
     }
@@ -1391,16 +1392,15 @@ pub fn dec_size(v: u32) -> u64 {
 }
 
 /// The stored size meets inclusive `[lo, hi]`. Below 2 GiB it is exact.
-/// Above, it is the start of a 2 MiB bucket, and the true size is anywhere in that bucket.
+/// Above, buckets span 2 MiB except the last, which holds all larger sizes too.
 pub fn bucket_holds(raw: u32, lo: u64, hi: u64) -> bool {
-    let dec = dec_size(raw);
-    if raw & (1 << 31) == 0 { dec >= lo && dec <= hi } else { dec <= hi && dec.saturating_add(1 << 21) > lo }
+    lo <= hi && dec_size(raw) <= hi && bucket_reaches(raw, lo)
 }
 
 /// The stored size can be at least `lo` (a zone whose largest bucket is entirely below `lo` cannot).
 pub fn bucket_reaches(raw: u32, lo: u64) -> bool {
     let dec = dec_size(raw);
-    if raw & (1 << 31) == 0 { dec >= lo } else { dec.saturating_add(1 << 21) > lo }
+    if raw & (1 << 31) == 0 { dec >= lo } else { raw == u32::MAX || dec.saturating_add(1 << 21) > lo }
 }
 
 /// FxHash: interning 7.5M names wants a hasher cheaper than SipHash.
@@ -1555,6 +1555,55 @@ fn prior_adjust(name: &[u8], depth: u8) -> i32 {
 mod tests {
     use super::*;
     use crate::walk::RawEnt;
+
+    #[test]
+    fn empty_ranges_cannot_intersect_large_files() {
+        let base = 1u64 << 31;
+        let raw = enc_size(base);
+        assert!(bucket_holds(raw, base + 1, base + 1));
+        assert!(!bucket_holds(raw, base + 2, base + 1));
+    }
+
+    #[test]
+    fn saturated_size_bucket_keeps_its_files() {
+        for size in [(1u64 << 52) - 1, 1 << 52, i64::MAX as u64] {
+            let raw = enc_size(size);
+            assert!(bucket_reaches(raw, size), "{size}");
+            assert!(bucket_holds(raw, size, size));
+            assert!(!bucket_holds(raw, 0, dec_size(raw) - 1));
+        }
+        assert!(!bucket_reaches(enc_size(1 << 31), (1 << 31) + (1 << 21)));
+    }
+
+    #[test]
+    fn byte_names_round_trip() {
+        let mut listing = Listing::default();
+        let mut names = vec![b"\xff".to_vec(), b"\xff\x01z".to_vec(), "猫.txt".as_bytes().to_vec()];
+        for n in [15, 16, 17, 61, 62, 63, 64, 65, 127, 128, 254] {
+            for byte in [b'A', b'f', b'x'] {
+                let mut name = vec![0xff];
+                name.extend(std::iter::repeat_n(byte, n));
+                names.push(name);
+            }
+        }
+        for name in &names {
+            let e = RawEnt { name_off: listing.names.len() as u32, name_len: name.len() as u16, kind: 0, size: 1, mtime: 0, child: NONE };
+            listing.ents.push(e);
+            listing.names.extend(name);
+        }
+        let idx = Index::build(vec![listing], 0, 0, b"/h");
+        let path = std::env::temp_dir().join(format!("fsearch-byte-names-{}", std::process::id()));
+        idx.save(&path).unwrap();
+        let loaded = Index::load(&path);
+        std::fs::remove_file(path).unwrap();
+        names.sort();
+        for index in [&idx, &loaded.unwrap()] {
+            for (i, name) in names.iter().enumerate() {
+                assert_eq!(&*index.name(i + 1), name);
+                assert_eq!(index.lookup_exact(name), Some(i as u32 + 1));
+            }
+        }
+    }
 
     /// A path 300 folders deep keeps its top folders.
     #[test]

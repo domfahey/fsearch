@@ -1519,13 +1519,14 @@ pub fn in_scope(path: &[u8], home: &[u8]) -> bool {
     }
     let rel = rest.strip_prefix(b"/").unwrap_or(rest);
     let mut at = 0;
-    for c in rel.split(|&b| b == b'/') {
+    let mut components = rel.split(|&b| b == b'/');
+    while let Some(c) = components.next() {
         if c == b".git" {
             return false;
         }
         if skipped(&rel[..at + c.len()], c, |m| on_disk(&join(&path[..home.len() + 1 + at + c.len()], m)).is_some()) {
             let mut above = (0..at).filter(|&i| rel[i] == b'/');
-            return above.any(|i| on_disk(&join(&path[..home.len() + 1 + i], b".git")).is_some());
+            return !components.any(|c| c == b".git") && above.any(|i| on_disk(&join(&path[..home.len() + 1 + i], b".git")).is_some());
         }
         at += c.len() + 1;
     }
@@ -1617,6 +1618,8 @@ struct Rules {
 
 impl<'a> Scope<'a> {
     fn new(home: &'a [u8], look: Look<'a>) -> Scope<'a> {
+        // Parent traversal must stop at the root even for an empty home.
+        let home = if home.is_empty() { b"/" } else { home };
         let mut s = Scope { home, look, global: None, skips: skip_list(home), dirs: HashMap::new(), last: None };
         s.global = s.globs(&excludes_file(home));
         s
@@ -1678,10 +1681,11 @@ impl<'a> Scope<'a> {
         let p = if dir == self.home {
             Some(self.enter(dir, Place { rules: None, repo: false }))
         } else {
-            let cut = dir.iter().rposition(|&b| b == b'/').filter(|&c| dir.starts_with(self.home) && c >= self.home.len())?;
-            let up = self.place(&dir[..cut])?;
+            let prefix = if self.home == b"/" { 0 } else { self.home.len() };
+            let cut = dir.iter().rposition(|&b| b == b'/').filter(|&c| dir.starts_with(self.home) && c >= prefix)?;
+            let up = self.place(&dir[..cut.max(1)])?;
             let name = &dir[cut + 1..];
-            let skip = if up.repo { name == b".git" } else { skipped(&dir[self.home.len() + 1..], name, |m| (self.look)(&join(dir, m)).is_some()) };
+            let skip = if up.repo { name == b".git" } else { skipped(&dir[prefix + 1..], name, |m| (self.look)(&join(dir, m)).is_some()) };
             let skip = skip || self.skips.iter().any(|s| s == dir) || self.linked_worktree(dir);
             (!skip && !ignored(&up.rules, self.global.as_deref(), dir, true)).then(|| self.enter(dir, up))
         };
@@ -1707,8 +1711,11 @@ impl<'a> Scope<'a> {
 
     /// Should the file at `path` be indexed?
     fn file(&mut self, path: &[u8], size: u64) -> bool {
+        if path.is_empty() || path.ends_with(b"/") {
+            return false;
+        }
         let cut = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        let (dir, name) = (&path[..cut], &path[cut + 1..]);
+        let (dir, name) = (&path[..cut.max(1)], &path[cut + 1..]);
         let place = match &self.last {
             Some((d, p)) if d == dir => p.clone(),
             _ => {
@@ -1845,6 +1852,7 @@ struct Globs {
 
 impl Globs {
     fn parse(text: &[u8]) -> Option<Globs> {
+        let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
         let (mut res, mut kinds): (Vec<String>, Vec<(bool, bool)>) = (Vec::new(), Vec::new());
         for (re, white, dir) in text.split(|&b| b == b'\n').filter_map(ignore_line) {
             res.push(re);
@@ -1878,7 +1886,14 @@ fn ignore_line(line: &[u8]) -> Option<(String, bool, bool)> {
     if line.starts_with(b"#") {
         return None;
     }
-    let mut l = if line.ends_with(b"\\ ") { line } else { line.trim_ascii_end() };
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let mut l = line;
+    while let Some(rest) = l.strip_suffix(b" ") {
+        if rest.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1 {
+            break;
+        }
+        l = rest;
+    }
     let (mut white, mut anchored, mut dir) = (false, false, false);
     if l.starts_with(b"\\!") || l.starts_with(b"\\#") {
         l = &l[1..];
@@ -1923,6 +1938,7 @@ fn glob_regex(g: &[u8]) -> Option<String> {
     }
     // The tokens read so far; inside {}, one list per alternative after it.
     let mut stack: Vec<Vec<T>> = vec![Vec::new()];
+    let mut no_more_classes = false;
     let mut i = 0;
     while i < g.len() {
         let depth = stack.len();
@@ -1949,7 +1965,7 @@ fn glob_regex(g: &[u8]) -> Option<String> {
                     }
                 }
             }
-            b'[' => {
+            b'[' if !no_more_classes => {
                 // A class; unclosed, a literal '['.
                 let neg = matches!(g.get(i + 1), Some(b'!' | b'^'));
                 let start = i + 1 + neg as usize;
@@ -1958,13 +1974,12 @@ fn glob_regex(g: &[u8]) -> Option<String> {
                         let mut ranges: Vec<(u8, u8)> = Vec::new();
                         let mut j = start;
                         while j < end {
-                            if g[j] == b'-' && j > start && j + 1 < end {
-                                let last = ranges.last_mut()?;
-                                last.1 = g[j + 1];
-                                if last.1 < last.0 {
+                            if j + 2 < end && g[j + 1] == b'-' {
+                                if g[j + 2] < g[j] {
                                     return None;
                                 }
-                                j += 2;
+                                ranges.push((g[j], g[j + 2]));
+                                j += 3;
                             } else {
                                 ranges.push((g[j], g[j]));
                                 j += 1;
@@ -1978,7 +1993,11 @@ fn glob_regex(g: &[u8]) -> Option<String> {
                         top.push(T::Class(re));
                         i = end;
                     }
-                    None => top.push(T::Lit(b'[')),
+                    None => {
+                        // Later classes would search a suffix of the same bytes.
+                        no_more_classes = true;
+                        top.push(T::Lit(b'['));
+                    }
                 }
             }
             b'{' if depth > 1 => return None,
@@ -2010,7 +2029,7 @@ fn glob_regex(g: &[u8]) -> Option<String> {
                 T::Pre => write!(re, "(?:/?|.*/)"),
                 T::Suf => write!(re, "/.*"),
                 T::Mid => write!(re, "(?:/|/.*/)"),
-                T::Class(c) => write!(re, "{c}"),
+                T::Class(c) => write!(re, "[{c}&&[^/]]"),
                 T::Alt(parts) => {
                     let parts: Vec<String> = (parts.iter())
                         .map(|p| {
@@ -2202,13 +2221,14 @@ impl Content {
     pub fn open_shared(dir: PathBuf) -> Content {
         let manifest: Vec<u64> =
             std::fs::read_to_string(dir.join("manifest")).unwrap_or_default().split_whitespace().filter_map(|s| s.parse().ok()).collect();
-        let mut segs: Vec<Segment> = manifest.iter().filter_map(|&id| Segment::load(&dir, id)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut segs: Vec<Segment> = manifest.into_iter().filter(|&id| seen.insert(id)).filter_map(|id| Segment::load(&dir, id)).collect();
         // Segments owning the same gid: one is corrupt, and which can't be
         // told, so none is kept (their docs are indexed again).
         let shared = sharing(segs.iter().zip(0..).flat_map(|(s, si)| s.runs.iter().map(move |&(_, g, n)| (g, n, si))).collect());
         let mut si = 0..;
         segs.retain(|_| !shared.contains(&si.next().unwrap()));
-        let next_id = segs.iter().map(|s| s.id + 1).max().unwrap_or(1);
+        let next_id = segs.iter().map(|s| s.id).max().unwrap_or(0).wrapping_add(1);
         #[rustfmt::skip]
         let mut c = Content { dir, segs, next_id, gids: Vec::new(), base: Vec::new(), blocks: Vec::new(), copies: Vec::new(), users: Vec::new(), sources: Vec::new() };
         c.link();
@@ -2473,8 +2493,13 @@ impl Content {
     }
 
     pub fn alloc_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id - 1
+        loop {
+            let id = self.next_id;
+            self.next_id = id.wrapping_add(1);
+            if !self.segs.iter().any(|s| s.id == id) {
+                return id;
+            }
+        }
     }
 
     pub fn push(&mut self, seg: Segment) {
@@ -2991,7 +3016,8 @@ impl Dirty {
             .map(|(p, _, mtime)| (*mtime, p))
             .collect();
         out.sort_unstable_by(|a, b| b.cmp(a));
-        out.dedup_by(|a, b| a.1 == b.1);
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|&(_, p)| seen.insert(p));
         out.into_iter().map(|(_, p)| p.clone()).collect()
     }
 }
@@ -3513,7 +3539,8 @@ impl Grep {
             GrepMode::Regex => case.regex_insensitive(pattern),
             _ => case.insensitive(pattern),
         };
-        let short = (1..=4096).contains(&pattern.len());
+        // Keep patterns containing a newline on the line-by-line regex path.
+        let short = (1..=4096).contains(&pattern.len()) && !pattern.contains('\n');
         let literal = match mode {
             GrepMode::Symbol if short && !case_insensitive => Some(Literal::Definition(memchr::memmem::Finder::new(pattern.as_bytes()).into_owned())),
             GrepMode::Literal if short && pattern.is_ascii() => Some(match case_insensitive {
@@ -3575,7 +3602,7 @@ impl Grep {
             let mut out: Vec<u32> = if self.mode == GrepMode::Regex {
                 Vec::new()
             } else {
-                let grams = self.pattern.as_bytes().windows(n).filter(|w| !cased || w.is_ascii());
+                let grams = self.pattern.as_bytes().windows(n).filter(|w| (!cased || w.is_ascii()) && !self.odd_fold(w));
                 grams.map(|w| gram_hash(w.iter().fold(0, |g, &b| g << 8 | fold(b) as u64))).collect()
             };
             out.sort_unstable();
@@ -3583,6 +3610,11 @@ impl Grep {
             out
         };
         Probes { short: grams(SHORT) }
+    }
+
+    // ASCII s and k can also match ſ and K, which have different index bytes.
+    fn odd_fold(&self, bytes: &[u8]) -> bool {
+        self.case_insensitive && bytes.iter().any(|&b| matches!(fold(b), b's' | b'k'))
     }
 
     fn plan(&self) -> TQ {
@@ -3593,8 +3625,20 @@ impl Grep {
             GrepMode::Symbol if plain_identifier(self.pattern.as_bytes()) && !self.case_insensitive => {
                 return TQ::Tri(symbol_key(self.pattern.as_bytes()));
             }
+            GrepMode::Literal | GrepMode::Symbol if self.odd_fold(self.pattern.as_bytes()) => regex_syntax::ParserBuilder::new()
+                .case_insensitive(true)
+                .build()
+                .parse(&regex::escape(&self.pattern))
+                .map_or(TQ::All, |h| regex_plan(&h)),
             GrepMode::Literal | GrepMode::Symbol => literal_plan(self.pattern.as_bytes()),
-            GrepMode::Regex => regex_syntax::Parser::new().parse(&self.pattern).map_or(TQ::All, |h| regex_plan(&h)),
+            GrepMode::Regex => {
+                // Apply folding after decoding escapes, just as the verifier does.
+                return regex_syntax::ParserBuilder::new()
+                    .case_insensitive(self.case_insensitive)
+                    .build()
+                    .parse(&self.pattern)
+                    .map_or(TQ::All, |h| regex_plan(&h));
+            }
         };
         // The index folds ASCII only: a non-ASCII letter's other case is
         // other bytes.
@@ -3959,7 +4003,7 @@ fn lines_at(
             counted = start;
             ls = memchr::memrchr(b'\n', &buf[..start]).map_or(0, |p| p + 1);
             le = memchr::memchr(b'\n', &buf[start..]).map_or(buf.len(), |p| start + p);
-            raw = &buf[ls..le.min(ls + 400)];
+            raw = snippet(&buf[ls..le]);
             let text = String::from_utf8_lossy(raw);
             utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
             let text = text.trim_end().to_string();
@@ -3996,10 +4040,10 @@ fn lines_at(
 /// newline (or in an empty file) there is no line, so no match either.
 fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, usize)> + 'a {
     let lines_end = buf.len() + buf.last().is_some_and(|&b| b != b'\n') as usize;
-    let (mut at, mut last, mut queue) = (0, None, std::collections::VecDeque::new());
+    let (mut at, mut last, mut retry) = (0, None, None);
     std::iter::from_fn(move || {
         loop {
-            if let Some(m) = queue.pop_front() {
+            if let Some(m) = retry.as_mut().and_then(Iterator::next) {
                 return Some(m);
             }
             let m = re.find_at(buf, at.min(buf.len())).filter(|_| at <= buf.len())?;
@@ -4014,20 +4058,41 @@ fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, us
             }
             let mut ls = memchr::memrchr(b'\n', &buf[..m.start()]).map_or(0, |p| p + 1);
             let end = memchr::memchr(b'\n', &buf[m.end()..]).map_or(buf.len(), |p| m.end() + p);
-            for line in buf[ls..end].split(|&b| b == b'\n') {
-                let found = re.find_iter(line).map(|x| (ls + x.start(), ls + x.end()));
-                queue.extend(found.filter(|x| x.0 >= at && (x.1 > at || last != Some(at))));
+            // Stream the retry: a single crossing can include millions of
+            // matches on later lines that the caller may never request.
+            retry = Some(buf[ls..end].split(|&b| b == b'\n').flat_map(move |line| {
+                let base = ls;
                 ls += line.len() + 1;
-            }
+                re.find_iter(line).map(move |x| (base + x.start(), base + x.end())).filter(move |x| x.0 >= at && (x.1 > at || last != Some(at)))
+            }));
             (at, last) = (end + 1, None);
         }
     })
     .take_while(move |m| m.0 < lines_end)
 }
 
-/// A line as shown: its first 400 bytes, trailing space trimmed.
+/// At most 400 bytes, without splitting a UTF-8 character at the cut.
+fn snippet(line: &[u8]) -> &[u8] {
+    if line.len() <= 400 {
+        return line;
+    }
+    for start in (397..400).rev() {
+        let width = match line[start] {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => continue,
+        };
+        if start + width > 400 && line.get(start..start + width).is_some_and(|s| std::str::from_utf8(s).is_ok()) {
+            return &line[..start];
+        }
+    }
+    &line[..400]
+}
+
+/// A line as shown, trailing space trimmed.
 fn shown(line: &[u8]) -> String {
-    String::from_utf8_lossy(&line[..line.len().min(400)]).trim_end().to_string()
+    String::from_utf8_lossy(snippet(line)).trim_end().to_string()
 }
 
 /// Up to `n` lines before the line starting at `ls`, in order.
@@ -4776,6 +4841,9 @@ struct Info {
 type Set = Vec<Vec<u8>>;
 
 const MAX_EXACT: usize = 16;
+// Limit repeated prefix/suffix copying. Longer matches are planned in
+// pieces, just like alternatives that exceed MAX_EXACT.
+const MAX_CROSS_BYTES: usize = 256;
 
 impl Info {
     fn exact(set: Set) -> Info {
@@ -4798,7 +4866,7 @@ impl Info {
 /// Every string of `a` followed by one of `b`, if that's few enough.
 fn cross(a: &Option<Set>, b: &Option<Set>) -> Option<Set> {
     let (a, b) = (a.as_ref()?, b.as_ref()?);
-    if a.len() * b.len() > MAX_EXACT {
+    if a.len() * b.len() > MAX_EXACT || a.iter().map(Vec::len).max()? + b.iter().map(Vec::len).max()? > MAX_CROSS_BYTES {
         return None;
     }
     let mut set: Set = a.iter().flat_map(|x| b.iter().map(move |y| [x.as_slice(), y].concat())).collect();
@@ -4814,7 +4882,8 @@ fn exact_query(set: Option<Set>) -> TQ {
     let Some(set) = set.filter(|set| !set.is_empty() && set.iter().all(|s| s.len() >= 3)) else { return TQ::All };
     let tris: Vec<Vec<u32>> = set.iter().map(|s| trigrams_small(s)).collect();
     let common: Vec<u32> = tris[0].iter().copied().filter(|t| tris.iter().all(|ts| ts.binary_search(t).is_ok())).collect();
-    let rest: Vec<TQ> = tris.iter().map(|ts| TQ::And(ts.iter().filter(|t| !common.contains(t)).map(|&t| TQ::Tri(t)).collect())).collect();
+    let rest: Vec<TQ> =
+        tris.iter().map(|ts| TQ::And(ts.iter().filter(|t| common.binary_search(t).is_err()).map(|&t| TQ::Tri(t)).collect())).collect();
     let mut q = TQ::And(common.into_iter().map(TQ::Tri).collect());
     if rest.iter().all(|r| !matches!(r, TQ::And(v) if v.is_empty())) {
         q = and(q, TQ::Or(rest));
@@ -5055,6 +5124,131 @@ mod tests {
     use crate::walk::{Listing, RawEnt};
 
     #[test]
+    fn overlapping_dirty_folders_keep_each_path_once() {
+        let dirty = Dirty::default();
+        let mut changes = dirty.0.lock().unwrap();
+        changes.insert((b"/p".to_vec(), true), vec![(b"/p/src/a".to_vec(), 1, 1)]);
+        changes.insert((b"/p/src".to_vec(), false), vec![(b"/p/src/a".to_vec(), 3, 3), (b"/p/src/b".to_vec(), 2, 2)]);
+        drop(changes);
+        assert_eq!(dirty.files(&Query::parse("", "/p").unwrap()), [b"/p/src/a", b"/p/src/b"]);
+    }
+
+    #[test]
+    fn ignore_class_stops_at_separator() {
+        for pattern in ["a[!x]b", "a[.-0]b"] {
+            let rules = Globs::parse(pattern.as_bytes()).unwrap();
+            assert_eq!(rules.decide(b"dir/a.b", false), Some(true));
+            assert_eq!(rules.decide(b"dir/a/b", false), None, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn ignore_unclosed_classes_scan_once() {
+        let mut pattern = b"[ab]".to_vec();
+        pattern.extend_from_slice(&[b'['; 32_000]);
+        let start = std::time::Instant::now();
+        let re = glob_regex(&pattern).unwrap();
+        assert_eq!(re.matches(r"\x5b").count(), 32_000);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn ignore_utf8_bom_only_at_start() {
+        let rules = Globs::parse("\u{feff}猫.log\r\n\u{feff}literal\n".as_bytes()).unwrap();
+        assert_eq!(rules.decide("猫.log".as_bytes(), false), Some(true));
+        assert_eq!(rules.decide(b"literal", false), None);
+        assert_eq!(rules.decide("\u{feff}literal".as_bytes(), false), Some(true));
+    }
+
+    #[test]
+    fn ignore_hyphen_after_range() {
+        let rules = Globs::parse(b"[a-c-e].txt").unwrap();
+        for name in [b"a.txt", b"b.txt", b"c.txt", b"-.txt", b"e.txt"] {
+            assert_eq!(rules.decide(name, false), Some(true), "{name:?}");
+        }
+        assert_eq!(rules.decide(b"d.txt", false), None);
+    }
+
+    #[test]
+    fn ignore_trailing_space_escape_parity() {
+        let rules = Globs::parse(b"foo\\   \r\nbar\\\\ \nbaz\\ \\  \n").unwrap();
+        for name in ["foo ", "bar\\", "baz  "] {
+            assert_eq!(rules.decide(name.as_bytes(), false), Some(true), "{name:?}");
+        }
+        assert_eq!(rules.decide(b"bar\\ ", false), None);
+    }
+
+    #[test]
+    fn repo_exception_does_not_include_nested_git_metadata() {
+        let home = std::env::temp_dir().join(format!("fsearch-scope-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("repo/.git")).unwrap();
+        let inside = |p: &str| in_scope(home.join(p).as_os_str().as_bytes(), home.as_os_str().as_bytes());
+        let source = inside("repo/vendor/猫/.github/file");
+        let metadata = inside("repo/vendor/猫/.git/config");
+        std::fs::remove_dir_all(home).unwrap();
+        assert!(source);
+        assert!(!metadata);
+    }
+
+    #[test]
+    fn ignore_escaped_space_with_crlf() {
+        for end in ["\n", "\r\n"] {
+            let rules = Globs::parse(format!("*.tmp{end}!keep.tmp{end}space\\ {end}").as_bytes()).unwrap();
+            assert_eq!(rules.decide(b"dir/space ", false), Some(true));
+            assert_eq!(rules.decide(b"dir/space", false), None);
+            assert_eq!(rules.decide(b"dir/keep.tmp", false), Some(false));
+        }
+    }
+
+    #[test]
+    fn long_regex_keeps_bounded_intermediate_strings() {
+        // Each class folds to one byte. Growing the exact prefix on every
+        // concatenation copies quadratic bytes.
+        let h = regex_syntax::Parser::new().parse(&"[aA]".repeat(8192)).unwrap();
+        let plan = info(&h);
+        assert!(plan.exact.is_none());
+        assert!(plan.prefix.unwrap()[0].len() <= MAX_CROSS_BYTES);
+        assert!(plan.suffix.unwrap()[0].len() <= MAX_CROSS_BYTES);
+    }
+
+    #[test]
+    fn root_home_indexes_files_at_each_depth() {
+        let mut scope = Scope::new(b"/", &|_| None);
+        for path in ["/a.txt", "/Users/a.txt", "/Users/me/a.txt"] {
+            assert!(scope.file(path.as_bytes(), 42), "{path}");
+        }
+        assert!(!scope.file(b"/node_modules/pkg/a.txt", 42));
+    }
+
+    #[test]
+    fn reject_missing_content_filenames() {
+        let mut scope = Scope::new(b"/h", &|_| None);
+        for path in ["", "/", "/h/", "/h/src/"] {
+            assert!(!scope.file(path.as_bytes(), 0), "{path}");
+        }
+        assert!(scope.file(b"/h/a.txt", 0));
+    }
+
+    #[test]
+    fn empty_home_uses_root_for_content() {
+        let mut scope = Scope::new(b"", &|_| None);
+        assert_eq!(scope.home, b"/");
+        assert!(scope.file(b"/a.txt", 42));
+        assert!(scope.file(b"/src/a.txt", 42));
+    }
+
+    #[test]
+    fn literal_matches_agree_with_single_pattern_or() {
+        for pat in ["a\nb", "A\nB", "é\nb", "a", "k", "ab", "ſ"] {
+            let single = Grep::new(pat, GrepMode::Literal).unwrap();
+            let union = Grep::any_of(&[pat], Case::Smart).unwrap();
+            for buf in ["", "a\nb\n", "A\nB", "é\nb", "abAB\r\nK k\nsſ"] {
+                assert_eq!(lines(&single, buf.as_bytes()), lines(&union, buf.as_bytes()), "{pat:?} in {buf:?}");
+            }
+        }
+    }
+
+    #[test]
     fn skip_paths_expand_only_home_and_trim_slashes() {
         let paths = parse_skips(b"~/big//\n~other/x\n~\n/abs///\nlocal/\n", b"/h");
         assert_eq!(paths, [b"/h/big".as_slice(), b"/h/~other/x", b"/h", b"/abs", b"/h/local"]);
@@ -5170,6 +5364,31 @@ mod tests {
         assert_eq!(changed, vec![d.as_os_str().as_bytes().to_vec()]);
     }
 
+    #[test]
+    fn snippet_boundary_keeps_utf8_intact() {
+        let prefix = "a".repeat(399);
+        let buf = format!("{prefix}界\nhit\n{prefix}界");
+        let mut g = Grep::new("a|hit", GrepMode::Regex).unwrap();
+        (g.before, g.after) = (1, 1);
+        let f = matches_in(&g, b"/f", buf.as_bytes(), false, &AtomicUsize::new(0)).unwrap();
+        assert_eq!(f.lines[0].1, prefix);
+        assert_eq!(f.hits[1].before, [prefix.clone()]);
+        assert_eq!(f.hits[1].after, [prefix]);
+        assert_eq!(shown(b"a\xffb"), "a�b");
+    }
+
+    #[test]
+    fn cross_line_retry_streams_the_first_match() {
+        let re = Regex::new(r"x\n|.").unwrap();
+        let all = on_lines(&re, b"ax\nbc\nx\nd").collect::<Vec<_>>();
+        assert_eq!(all, [(0, 1), (1, 2), (3, 4), (4, 5), (6, 7), (8, 9)]);
+        let mut buf = b"x\n".to_vec();
+        buf.resize(8 << 20, b'a');
+        let start = std::time::Instant::now();
+        assert_eq!(on_lines(&re, &buf).next(), Some((0, 1)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "queued the whole second line");
+    }
+
     /// `$` ends a line before a \r\n as before a \n.
     #[test]
     fn crlf_line_ends() {
@@ -5188,7 +5407,7 @@ mod tests {
         let mut docs = Docs::default();
         // Real, as the index holds paths: files are opened refusing links.
         let d = d.canonicalize().unwrap();
-        for (name, text) in [("b.txt", "dear ÉMILE\n"), ("c.txt", "a key for émile\n"), ("d.txt", "none\n")] {
+        for (name, text) in [("b.txt", "dear ÉMILE\n"), ("c.txt", "a key for émile\n"), ("d.txt", "ſpare Keyboard\n")] {
             let p = d.join(name);
             std::fs::write(&p, text).unwrap();
             docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
@@ -5205,9 +5424,13 @@ mod tests {
             f.sort();
             f
         };
+        let odd = ["spare", "keyboard"].map(|s| found(s, GrepMode::Literal));
+        let escaped = found(r"\x{e9}mile", GrepMode::Regex);
         let r = [found("émile", GrepMode::Literal), found("é", GrepMode::Regex)];
         let _ = std::fs::remove_dir_all(&d);
         let e = vec!["b.txt".to_string(), "c.txt".into()];
+        assert_eq!(odd, [vec!["d.txt"], vec!["d.txt"]]);
+        assert_eq!(escaped, e);
         assert_eq!(r, [e.clone(), e]);
         let plan = |p: &str| format!("{:?}", Grep::new(p, GrepMode::Literal).unwrap().plan());
         assert_eq!(plan("hello world"), format!("{:?}", literal_plan(b"hello world")));
@@ -5391,6 +5614,34 @@ mod tests {
         // (A new file: the old one is still mapped.)
         std::fs::remove_file(seg_path(dir, seg.id)).unwrap();
         std::fs::write(seg_path(dir, seg.id), b).unwrap();
+    }
+
+    fn segment_fixture(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fsearch-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn repeated_manifest_ids_load_once() {
+        let d = segment_fixture("repeated_manifest_ids_load_once");
+        common_segment(&d, 1, 2);
+        std::fs::write(d.join("manifest"), "1\n1\n").unwrap();
+        assert_eq!(dense_search(&d).unwrap().0, vec![1]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn segment_ids_wrap_without_reusing_live_files() {
+        let d = segment_fixture("segment_ids_wrap_without_reusing_live_files");
+        common_segment(&d, u64::MAX, 1);
+        std::fs::write(d.join("manifest"), u64::MAX.to_string()).unwrap();
+        let mut c = Content::open_shared(d.clone());
+        assert_eq!(c.docs(), 1);
+        assert_ne!(c.alloc_id(), u64::MAX);
+        c.next_id = u64::MAX;
+        assert_ne!(c.alloc_id(), u64::MAX);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// Open the index as a reader does and find "common" in bulk: the
