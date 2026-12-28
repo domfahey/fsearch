@@ -485,12 +485,7 @@ impl Query {
                 continue;
             }
             for (i, piece) in word.split('/').filter(|p| !p.is_empty()).enumerate() {
-                let n = q.tokens.len();
-                q.push_token(piece);
-                let grew = q.tokens.len() > n;
-                if let Some(t) = q.tokens.last_mut().filter(|t| i > 0 && grew && !t.negate) {
-                    t.under = true;
-                }
+                q.push_piece(piece, i > 0);
             }
         }
         q.fold_glob_exts();
@@ -529,6 +524,10 @@ impl Query {
     }
 
     pub fn push_token(&mut self, w: &str) {
+        self.push_piece(w, false);
+    }
+
+    fn push_piece(&mut self, w: &str, under: bool) {
         let (mut t, mut negate, mut mode) = (w, false, Mode::Fuzzy);
         if let Some(r) = t.strip_prefix('!') {
             (t, negate, mode) = (r, true, Mode::Exact);
@@ -554,7 +553,7 @@ impl Query {
         }
         let text: Vec<u8> = t.bytes().map(|b| b.to_ascii_lowercase()).collect();
         let mask = text.iter().fold(0, |m, &b| m | char_bit(b));
-        let mut t = Token { text, mask, mode, negate, edits: 0, deep: false, start: 0, rest: 0, under: false };
+        let mut t = Token { text, mask, mode, negate, edits: 0, deep: false, start: 0, rest: 0, under: under && !negate };
         t.set_typos(false);
         self.tokens.push(t);
     }
@@ -4326,6 +4325,14 @@ mod tests {
         let l = live();
         let q = Query::parse(&format!("limit:{} ab", usize::MAX), "/h").unwrap();
         assert_eq!(Searcher { live: &l }.search(&q).len(), 2);
+    }
+
+    #[test]
+    fn long_paths_rank_the_actual_leaf_first() {
+        let q = Query::parse("a/b/c/d/e/f/g/h/i", "/h").unwrap();
+        let score = |path: &[u8]| q.match_path(path, KIND_FILE, 1, 1).unwrap();
+        assert!(score(b"/b/c/d/e/f/g/h/i") > score(b"/b/c/d/e/f/g/i/h"));
+        assert_eq!(q.path_bits(), (0b11111110, 0b10000000));
     }
 
     #[test]
