@@ -1311,10 +1311,16 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                         }
                         continue;
                     }
+                    // Only the relist should notify hooks and queue content work for this drop.
+                    rebuild = true;
                     root_flags |= e.flags;
+                    if e.stream == current {
+                        seen_max = seen_max.max(e.id);
+                    }
                     // Recovered by a relist that may wait out RELIST_COOLDOWN:
                     // hold the watermark at the last safe id until it has run.
                     gap = Some((gap.map_or(last_good, |(g, _)| g.min(last_good)), Instant::now()));
+                    continue;
                 }
                 // (A replaced stream's stragglers are applied, but the
                 // replay hasn't delivered what lies between.)
@@ -1781,6 +1787,12 @@ mod tests {
         };
         let event_id = || s.live.read().unwrap().as_ref().unwrap().event_id;
         let kernel_drop = |id| fsevents::Event { path: b"/".to_vec(), flags: MUST_SCAN_SUBDIRS | KERNEL_DROPPED, id, stream: 0 };
+        let (seen, notifications) = std::sync::mpsc::channel();
+        s.on_change.write().unwrap().push(Box::new(move |paths| {
+            for &(path, _) in paths {
+                let _ = seen.send(path.to_vec());
+            }
+        }));
         // The first drop is relisted at once, which starts the cooldown, and
         // the watermark then catches up to it.
         s.wake.send(vec![kernel_drop(150)]).unwrap();
@@ -1789,18 +1801,17 @@ mod tests {
         wait("the watermark to catch up", &|| event_id() == 150);
         // The second waits the cooldown out. Once the loop has it in hand,
         // a save is asked for.
-        let (seen, loop_has_it) = std::sync::mpsc::channel();
-        s.on_change.write().unwrap().push(Box::new(move |_| {
-            let _ = seen.send(());
-        }));
-        s.wake.send(vec![kernel_drop(200)]).unwrap();
-        loop_has_it.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(notifications.recv_timeout(Duration::from_secs(10)).unwrap(), b"/");
+        let marker = b"/nonexistent-fsearch-marker".to_vec();
+        s.wake.send(vec![kernel_drop(200), fsevents::Event { path: marker.clone(), flags: 0, id: 201, stream: 0 }]).unwrap();
+        assert_eq!(notifications.recv_timeout(Duration::from_secs(10)).unwrap(), marker);
         s.save_requested.store(true, Ordering::Relaxed);
         s.wake.send(Vec::new()).unwrap();
         let path = d.join("index.bin");
         wait("the save", &|| Index::saved_event_id(&path).is_some());
         let saved = Index::saved_event_id(&path).unwrap();
         let _ = std::fs::remove_dir_all(&d);
+        assert!(notifications.try_recv().is_err(), "unexpected root notification during cooldown");
         assert!(saved < 200, "saved watermark {saved} is past the kernel drop at 200 whose relist is still pending");
     }
     /// The folders above `path`, as listings of an index that holds nothing
