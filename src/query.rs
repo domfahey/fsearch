@@ -626,11 +626,7 @@ impl Query {
                 // mtime:<7d means "modified within the last 7 days".
                 let now = now_secs();
                 let (lo, hi) = range(v, parse_age)?;
-                self.mtime = if lo > now as u64 {
-                    (1, 0)
-                } else {
-                    (now - hi.min(now as u64) as u32, now - lo as u32)
-                };
+                self.mtime = if lo > now as u64 { (1, 0) } else { (now - hi.min(now as u64) as u32, now - lo as u32) };
             }
             "re" => self.name_re = Some(regex::bytes::Regex::new(&format!("(?i){v}")).map_err(|e| e.to_string())?),
             "path" => self.path_re = Some(regex::bytes::Regex::new(&format!("(?i){v}")).map_err(|e| e.to_string())?),
@@ -983,66 +979,63 @@ pub fn expand_home(p: &str, home: &str) -> String {
 /// `w` with its brace groups expanded: `*.{c,h}` is `*.c` and `*.h`.
 /// Groups nest. More than 64 alternatives is an error. An unclosed `{` is left as written.
 fn expand_braces(w: &str) -> Result<Vec<String>, String> {
-    fn matching(w: &str, open: usize) -> Option<usize> {
-        let mut depth = 0i32;
-        for (i, b) in w.as_bytes().iter().enumerate().skip(open) {
-            match b {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+    if !w.contains('{') {
+        return Ok(vec![w.to_string()]);
     }
-    fn parts(body: &str) -> Vec<&str> {
-        let (mut out, mut start, mut depth) = (Vec::new(), 0, 0i32);
-        for (i, b) in body.as_bytes().iter().enumerate() {
-            match b {
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                b',' if depth == 0 => {
-                    out.push(&body[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
+    // Link each opener and comma to the next separator in its group.
+    // Unmatched closing braces are literal, as is the first unclosed group.
+    let mut next = vec![0; w.len()];
+    let mut stack = Vec::new();
+    for (i, b) in w.bytes().enumerate() {
+        match b {
+            b'{' => stack.push((i, i)),
+            b',' if let Some((_, prev)) = stack.last_mut() => {
+                next[*prev] = i;
+                *prev = i;
             }
-        }
-        out.push(&body[start..]);
-        out
-    }
-    fn walk(w: &str, out: &mut Vec<String>) -> Result<(), String> {
-        let Some(open) = w.find('{') else {
-            out.push(w.to_string());
-            return Ok(());
-        };
-        let Some(close) = matching(w, open) else {
-            out.push(w.to_string());
-            return Ok(());
-        };
-        let (head, body, tail) = (&w[..open], &w[open + 1..close], &w[close + 1..]);
-        let mut tails = Vec::new();
-        walk(tail, &mut tails)?;
-        for alt in parts(body) {
-            let mut expanded = Vec::new();
-            walk(alt, &mut expanded)?;
-            for e in expanded {
-                for t in &tails {
-                    if out.len() >= 64 {
-                        return Err("too many alternatives".into());
-                    }
-                    out.push(format!("{head}{e}{t}"));
-                }
+            b'}' if let Some((_, prev)) = stack.pop() => {
+                next[prev] = i;
+                next[i] = i;
             }
+            _ => {}
         }
-        Ok(())
     }
+    let end = stack.first().map_or(w.len(), |&(open, _)| open);
     let mut out = Vec::new();
-    walk(w, &mut out)?;
+    let mut pending = vec![(0, String::new())];
+    while let Some((mut i, mut text)) = pending.pop() {
+        while i < end {
+            match w.as_bytes()[i] {
+                b'{' => {
+                    let base = pending.len();
+                    let mut sep = next[i];
+                    while sep != next[sep] {
+                        if pending.len() + out.len() >= 63 {
+                            return Err("too many alternatives".into());
+                        }
+                        pending.push((sep + 1, text.clone()));
+                        sep = next[sep];
+                    }
+                    pending[base..].reverse();
+                }
+                b',' if next[i] != 0 => {
+                    while i != next[i] {
+                        i = next[i];
+                    }
+                }
+                b'}' if next[i] != 0 => {}
+                _ => {
+                    let c = w[i..].chars().next().unwrap();
+                    text.push(c);
+                    i += c.len_utf8();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        text.push_str(&w[end..]);
+        out.push(text);
+    }
     Ok(out)
 }
 
@@ -4374,6 +4367,18 @@ mod tests {
         let only = Query::parse("type:app", "/h").unwrap();
         assert!(!only.kind_ok(KIND_FILE));
         assert!(only.kind_ok(KIND_DIR) && only.kind_ok(KIND_LINK));
+    }
+
+    #[test]
+    fn long_brace_sequences_stay_on_the_heap() {
+        let choices = expand_braces(&"{0,1}".repeat(6)).unwrap();
+        assert_eq!(choices, (0..64).map(|n| format!("{n:06b}")).collect::<Vec<_>>());
+        assert!(expand_braces(&"{0,1}".repeat(7)).is_err());
+        let repeated = "{x}".repeat(12000);
+        assert_eq!(expand_braces(&repeated).unwrap(), ["x".repeat(12000)]);
+        let nested = format!("{}a,b{}", "{".repeat(12000), "}".repeat(12000));
+        assert_eq!(expand_braces(&nested).unwrap(), ["a", "b"]);
+        assert_eq!(expand_braces("α{a,b}{}x{b,{c,d}").unwrap(), ["αax{b,{c,d}", "αbx{b,{c,d}"]);
     }
 
     /// `{a,{b,c}}` is a, b and c. A flat group still expands, and 65 alternatives is an error.
