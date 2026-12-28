@@ -830,7 +830,7 @@ impl Part {
         let (mut re, mut run, mut longest) = (String::from("(?is-u)^"), String::new(), String::new());
         let mut cs = s.char_indices();
         while let Some((i, c)) = cs.next() {
-            let close = s[i + 1..].find(']').filter(|_| c == '[');
+            let close = if c == '[' { s[i + 1..].find(']') } else { None };
             if matches!(c, '*' | '?') || close.is_some() {
                 if run.len() > longest.len() {
                     longest = std::mem::take(&mut run);
@@ -4177,6 +4177,15 @@ fn rank_tweaks(flags: u8, kind: u8, mtime: u32, now: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unicode_glob_literals() {
+        for (glob, name) in [("é?.rs", "éA.rs"), ("[ab]猫*", "B猫.txt"), ("?🦀", "x🦀")] {
+            let part = Part::of(glob).unwrap();
+            assert!(part.matches(name.as_bytes()), "{glob}");
+            assert!(!part.matches(b"x"), "{glob}");
+        }
+    }
+
     use crate::walk::{Listing, NONE, RawEnt};
 
     /// An index of "/" holding files `abc` and `abd`.
