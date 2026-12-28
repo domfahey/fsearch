@@ -745,6 +745,7 @@ fn nearness(near: &[u8], path: &[u8]) -> i32 {
 /// that's in it (`tests/`). `**` spans folders, `*` and `?` stay within one,
 /// `[...]` and `{a,b}` as in a shell.
 fn glob_regex(glob: &str, base: &[u8]) -> Result<Regex, String> {
+    let base = base.strip_suffix(b"/").unwrap_or(base);
     let g = glob.strip_prefix("./").unwrap_or(glob);
     let (body, dir) = g.strip_suffix('/').map_or((g, false), |b| (b, true));
     let mut re = String::from("(?is)^");
@@ -834,13 +835,13 @@ fn glob_split<'a>(g: &'a str, base: &[u8]) -> Option<(Vec<u8>, &'a str)> {
     let parts: Vec<&str> = body.split('/').collect();
     let lit: Vec<&str> = parts[..parts.len() - 1].iter().take_while(|p| !p.contains(['*', '?', '[', '{', '\\'])).copied().collect();
     let rest = &body[lit.iter().map(|p| p.len() + 1).sum()..];
-    let mut dir = if abs { Vec::new() } else { base.to_vec() };
+    let mut dir = if abs { Vec::new() } else { base.strip_suffix(b"/").unwrap_or(base).to_vec() };
     for p in lit {
         dir.push(b'/');
         dir.extend_from_slice(p.as_bytes());
     }
     let real = std::fs::canonicalize(std::ffi::OsStr::from_bytes(&dir)).map_or(dir, |p| p.as_os_str().as_bytes().to_vec());
-    Some((real, rest))
+    Some((if real == b"/" { Vec::new() } else { real }, rest))
 }
 
 /// The extensions a glob's name part allows, if it names them all (`*.rs`,
@@ -1689,5 +1690,13 @@ mod tests {
         let re = glob_regex("a[.-0]b", b"/p").unwrap();
         assert!(re.is_match(b"/p/a0b"));
         assert!(!re.is_match(b"/p/a/b"));
+    }
+
+    #[test]
+    fn root_globs_use_one_separator() {
+        for g in ["*.rs", "**/*.rs", "src/*.rs"] {
+            assert!(glob_regex(g, b"/").unwrap().is_match(b"/src/a.rs"), "{g}");
+        }
+        assert!(glob_regex("/../*.rs", b"/").unwrap().is_match(b"/a.rs"));
     }
 }
