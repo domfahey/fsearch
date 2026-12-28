@@ -609,10 +609,7 @@ fn is_content_query(op: &str, v: &Value) -> bool {
         return true;
     }
     let q = v.get("q").and_then(Value::as_str).unwrap_or("");
-    fsearch::query::split_words(q).iter().any(|tok| {
-        let t = tok.strip_prefix('!').unwrap_or(tok);
-        ["grep:", "regex:", "sym:", "content:", "symbol:"].iter().any(|k| t.starts_with(k))
-    })
+    fsearch::query::split_words(q).iter().any(|t| ["grep:", "regex:", "sym:", "content:", "symbol:"].iter().any(|k| t.starts_with(k)))
 }
 
 /// `~` and `~/` expand to `home`. A relative path joins `cwd` when the request has one, else `home`.
@@ -1258,6 +1255,17 @@ mod tests {
     }
 
     /// A grep field selects grep. A path whose text contains `content:` does not.
+    #[test]
+    fn excluded_names_do_not_request_a_grep() {
+        for key in ["grep", "regex", "sym", "content", "symbol"] {
+            let v = json!({"q": format!("main !{key}:old")});
+            let q = parse_request(&v, "/h").unwrap().0;
+            assert!(q.grep.is_none() && q.tokens[1].negate);
+            assert!(!is_content_query("search", &v), "{key}");
+            assert!(is_content_query("search", &json!({"q": format!("!{key}:old grep:new")})));
+        }
+    }
+
     #[test]
     fn grep_field_selects_grep_and_a_path_does_not() {
         assert!(is_content_query("search", &json!({"q": "main", "grep": "foo"})));
