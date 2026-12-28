@@ -253,7 +253,7 @@ impl Engine {
         std::fs::create_dir_all(&opts.dir).map_err(|e| e.to_string())?;
         // Home as paths are compared to it: "/h/" put nothing in content scope.
         if opts.home.len() > 1 && opts.home.ends_with('/') {
-            opts.home = opts.home.trim_end_matches('/').to_string();
+            opts.home.truncate(opts.home.trim_end_matches('/').len().max(1));
         }
         // One writer per index: a second one would race index writes. The
         // lock dies with the process.
@@ -1620,6 +1620,7 @@ mod tests {
     fn home_with_trailing_slash() {
         assert_eq!(gated("/h/")[0], b"/h/Desktop");
         assert_eq!(follower("home", "/h//").home(), "/h");
+        assert_eq!(follower("root-home", "///").home(), "/");
     }
 
     /// Skip entries are folders however written: "/a/" is /a, and an empty
