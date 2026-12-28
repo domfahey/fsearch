@@ -267,10 +267,13 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
         "recent" => {
             // What you worked on lately (under `in:`, passing the query),
             // best first: opens and your commits (see `frecent`).
-            let (q, _) = parse_request(v, engine.home())?;
+            let (mut q, sels) = parse_request(v, engine.home())?;
+            let x = Extras::parse(v, &mut q, sels, false, false, engine.home())?;
+            x.ready(cx, &q)?;
             let top = frecent(cx, q.scope.as_deref(), fsearch::query::now_secs());
-            let hits = top.into_iter().filter_map(|(p, s)| Some(Found { score: (s * 100.0) as i32, ..found(&q, &p)? }));
-            Ok(Reply::Hits(hits.take(q.limit).collect(), 0, None, v.get("git") == Some(&Value::Bool(true))))
+            let hits =
+                top.into_iter().filter(|(p, _)| x.keep(&cx.git, p)).filter_map(|(p, s)| Some(Found { score: (s * 100.0) as i32, ..found(&q, &p)? }));
+            Ok(Reply::Hits(hits.take(q.limit).collect(), 0, None, x.annotate))
         }
         "git" => {
             // The repo holding a folder, its status read in the background
@@ -1197,6 +1200,28 @@ mod tests {
         assert!(stop(&file).is_err());
         let missing = std::env::temp_dir().join(format!("fsearch-absent-{}", std::process::id()));
         assert!(stop(&missing).is_ok());
+    }
+
+    #[test]
+    fn recent_applies_git_filters() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-recent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = std::fs::File::create(dir.join("daemon.lock")).unwrap();
+        assert!(try_lock(&lock));
+        let home = dir.to_str().unwrap();
+        let engine = Engine::start(Options { dir: dir.clone(), home: home.into(), skip: Some(Vec::new()) }).unwrap();
+        let file = dir.join("猫.rs");
+        std::fs::write(&file, "").unwrap();
+        let history = dir.join("frecency");
+        std::fs::write(&history, format!("1\t{}\t{}\n", fsearch::query::now_secs(), file.display())).unwrap();
+        let cx = Ctx { engine, git: Git::new(home), frecency: Frecency::load(history) };
+        let count = |q| {
+            let Reply::Hits(h, ..) = run(&json!({"op":"recent", "q":q, "in":home}), &cx).unwrap() else { panic!() };
+            h.len()
+        };
+        let counts = (count(""), count("git:staged"), count("!git:staged"));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(counts, (1, 0, 1));
     }
 
     #[test]
