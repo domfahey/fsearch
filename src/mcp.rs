@@ -95,7 +95,9 @@ impl Session {
                 return Some(error(id.unwrap_or(&Value::Null), -32600, "invalid request: no method"));
             }
             // A reply to one of our requests (roots/list).
-            if let Some(roots) = m.pointer("/result/roots").and_then(Value::as_array)
+            if self.asked_roots > 1
+                && m["id"] == format!("fsearch-roots-{}", self.asked_roots)
+                && let Some(roots) = m.pointer("/result/roots").and_then(Value::as_array)
                 && let Some(p) = roots.iter().find_map(|r| r["uri"].as_str().and_then(file_uri))
             {
                 self.root = std::fs::canonicalize(&p).map_or(p, |c| c.to_string_lossy().into_owned());
@@ -1429,5 +1431,17 @@ mod tests {
         assert!(re.is_match("prepare_upload") && re.is_match("PrepareUpload") && re.is_match("PREPARE-UPLOAD"));
         assert!(looks_like_regex("foo|bar") && looks_like_regex("\\bfoo") && !looks_like_regex("|x| x + 1") && !looks_like_regex("a || b"));
         assert!(!looks_like_regex("arr[0]") && looks_like_regex("[a-z]+"));
+    }
+
+    #[test]
+    fn latest_roots_reply_wins() {
+        let mut s = Session::new(PathBuf::new());
+        s.asked_roots = 1;
+        s.ask_roots();
+        s.ask_roots();
+        let reply = |i, path| json!({"id": format!("fsearch-roots-{i}"), "result": {"roots": [{"uri": path}]}});
+        s.message(&reply(3, "file:///new%20project"));
+        s.message(&reply(2, "file:///old"));
+        assert_eq!(s.root, "/new project");
     }
 }
