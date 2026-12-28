@@ -324,8 +324,9 @@ impl Git {
         // makes the memo stale.
         {
             let mut memo = self.dirs.lock().unwrap();
-            let stale = dirs.iter().any(|(d, _)| {
-                memo.get(*d).is_some_and(|r| {
+            let stale = dirs.iter().any(|(d, below)| {
+                // A recursive event can hide a .git change anywhere below d.
+                *below || memo.get(*d).is_some_and(|r| {
                     let root = r.as_ref().is_some_and(|r| r.root == *d);
                     root != std::fs::symlink_metadata(OsStr::from_bytes(&[d, &b"/.git"[..]].concat())).is_ok()
                 })
@@ -855,6 +856,24 @@ mod tests {
         assert_eq!(Sel::parse("m"), Some(Sel::Modified));
         assert_eq!(Sel::parse("c"), Some(Sel::Clean));
         assert!(Sel::Modified.test(Some(UNTRACKED)) && !Sel::Modified.test(Some(IGNORED)) && !Sel::Clean.test(None));
+    }
+
+    #[test]
+    fn recursive_change_discovers_new_nested_repo() {
+        if git_bin().is_none() {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("fsearch-nested-{}", std::process::id()));
+        let sub = d.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("file");
+        let g = Git::new("/nonexistent");
+        assert!(g.repo(file.as_os_str().as_bytes()).is_none());
+        std::fs::create_dir(sub.join(".git")).unwrap();
+        g.changed(&[(d.as_os_str().as_bytes(), true)]);
+        let repo = g.repo(file.as_os_str().as_bytes());
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(repo.as_ref().map(|r| r.root.as_slice()), Some(sub.as_os_str().as_bytes()));
     }
 
     #[test]
