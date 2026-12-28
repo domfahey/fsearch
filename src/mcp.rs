@@ -413,9 +413,7 @@ impl Session {
         };
         let mut r = value_of(match main {
             // Not a regex after all (an unbalanced paren): as text.
-            Err(e) if regex && !multi && a["regex"].as_bool().is_none() && e.contains("regex") => {
-                self.ask(&req(&pattern, false, &p.globs, offset))
-            }
+            Err(e) if regex && !multi && a["regex"].as_bool().is_none() && e.contains("regex") => self.ask(&req(&pattern, false, &p.globs, offset)),
             r => r,
         })?;
         let mut note = None;
@@ -1243,9 +1241,13 @@ fn clip(line: &str, pat: &str, max: usize) -> String {
 
 /// A file's text (for context lines), if it reads as text.
 fn read_text(path: &str) -> String {
+    fsearch::content::open_regular(path.as_bytes()).map(read_context).unwrap_or_default()
+}
+
+fn read_context(file: impl Read) -> String {
     const MAX: u64 = 8 << 20;
     let mut b = Vec::new();
-    match std::fs::File::open(path).and_then(|f| f.take(MAX + 1).read_to_end(&mut b)) {
+    match file.take(MAX + 1).read_to_end(&mut b) {
         Ok(n) if n as u64 <= MAX => String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
         _ => String::new(),
     }
@@ -1311,24 +1313,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn context_does_not_wait_for_a_fifo_writer() {
+        let path = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-context-pipe-{}", std::process::id()));
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_text(p.to_str().unwrap()));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), "");
+    }
+
     /// Context lines come from files of up to 8 MB; one that turns out
     /// longer is not read to its end first.
     #[test]
     fn context_reads_are_bounded() {
-        let f = std::env::temp_dir().join(format!("fsearch-context-{}", std::process::id()));
-        let _ = std::fs::remove_file(&f);
-        let c = std::ffi::CString::new(f.to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        let to = f.clone();
-        let writer = std::thread::spawn(move || {
-            let mut w = std::fs::OpenOptions::new().write(true).open(to).unwrap();
-            let chunk = [b'x'; 64 << 10];
-            (0..512).take_while(|_| w.write_all(&chunk).is_ok()).count() * chunk.len()
-        });
-        let text = read_text(f.to_str().unwrap());
-        let wrote = writer.join().unwrap();
-        std::fs::remove_file(&f).unwrap();
-        assert!(text.is_empty() && wrote < 9 << 20, "read {wrote} bytes");
+        let f = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-context-{}", std::process::id()));
+        let mut source = std::io::repeat(b'x').take(32 << 20);
+        assert!(read_context(&mut source).is_empty());
+        assert_eq!(source.limit(), (24 << 20) - 1);
         std::fs::write(&f, "a\nb\n").unwrap();
         let text = read_text(f.to_str().unwrap());
         std::fs::remove_file(&f).unwrap();
