@@ -620,6 +620,27 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    #[test]
+    fn overlay_limits_keep_the_same_prefix() {
+        use crate::query::{Query, Searcher};
+        let mut live = Live::new(Index::build(vec![Listing::default()], 0, 0, b""));
+        for i in (0..300).rev() {
+            let path = format!("/item{i:03}").into_bytes();
+            let kind = if i % 2 == 0 { KIND_DIR } else { walk::KIND_FILE };
+            live.put(path.clone(), OEnt::new(&path, kind, 0, 0));
+        }
+        let paths = |limit| {
+            let q = Query::parse(&format!("item limit:{limit}"), "/h").unwrap();
+            Searcher { live: &live }.search(&q).into_iter().map(|h| h.over.unwrap()).collect::<Vec<_>>()
+        };
+        let all = paths(300);
+        assert_eq!(all.len(), 300);
+        assert_eq!(all[0], b"/item001");
+        for n in [0, 1, 2, 149, 150, 151, 299] {
+            assert_eq!(paths(n), all[..n], "limit {n}");
+        }
+    }
+
     /// An index of `root` with real paths: the folders above it as one-entry
     /// listings, then a scan of it.
     fn base_for(root: &[u8]) -> Index {

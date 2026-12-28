@@ -3508,16 +3508,16 @@ impl Searcher<'_> {
                 let dir = &path[..cut];
                 if let Some(score) = q.match_path_with(path, o.kind, o.size, o.mtime, |_| *memo.entry(dir).or_insert_with(|| q.dir_match(dir))) {
                     let score = score + o.prior as i32 + rank_tweaks(name_flags(&path[cut + 1..]), o.kind, o.mtime, now);
-                    out.push(Hit { score, idx: u32::MAX, over: Some(path.clone()) });
+                    let key = entry_key(score, i32::MAX as u32, o.kind & 3 == KIND_FILE);
+                    out.push((key, Hit { score, idx: u32::MAX, over: Some(path.clone()) }));
                 }
             }
             out
         };
         let mut hits = if cands.len() <= OVERLAY_CHUNK { score(&cands) } else { cands.par_chunks(OVERLAY_CHUNK).flat_map_iter(score).collect() };
-        // Best first, equal scores by path (the overlay map's order).
-        hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.over.cmp(&b.over)));
-        hits.truncate(q.limit);
-        hits
+        // Use the final file-first tie break before truncating, then path order.
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.over.cmp(&b.1.over)));
+        hits.into_iter().take(q.limit).map(|(_, hit)| hit).collect()
     }
 
     /// For each dir: which tokens its name or an ancestor's matches, with the
@@ -4177,6 +4177,8 @@ fn rank_tweaks(flags: u8, kind: u8, mtime: u32, now: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::walk::{Listing, NONE, RawEnt};
+
     #[test]
     fn brace_extensions_stay_with_their_folders() {
         let q = Query::parse("{src/*.rs,docs/*.md}", "/h").unwrap();
@@ -4193,8 +4195,6 @@ mod tests {
             assert!(!part.matches(b"x"), "{glob}");
         }
     }
-
-    use crate::walk::{Listing, NONE, RawEnt};
 
     /// An index of "/" holding files `abc` and `abd`.
     fn live() -> Live {
