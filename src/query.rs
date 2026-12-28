@@ -2160,16 +2160,32 @@ impl Searcher<'_> {
     /// The folders from `d` down that `parts` spells.
     fn walk(&self, d: u32, parts: &[Part], out: &mut Vec<u32>) {
         let idx = &self.live.base;
-        // d's child folders: dir ids follow entry order.
-        let (s, l, de) = (idx.dir_start(d as usize), idx.dir_len(d as usize), idx.dir_entries());
-        let kids = idx.dirs_before(s) as u32..idx.dirs_before(s + l) as u32;
-        match parts.split_first() {
-            None => out.push(d),
-            Some((Part::Any, rest)) => {
-                self.walk(d, rest, out);
-                kids.for_each(|c| self.walk(c, parts, out));
+        let de = idx.dir_entries();
+        let first_star = parts.iter().position(|p| matches!(p, Part::Any));
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![(d, 0)];
+        while let Some((d, i)) = stack.pop() {
+            let Some(part) = parts.get(i) else {
+                out.push(d);
+                continue;
+            };
+            let s = idx.dir_start(d as usize);
+            let kids = idx.dirs_before(s) as u32..idx.dirs_before(s + idx.dir_len(d as usize)) as u32;
+            if matches!(part, Part::Any) {
+                if matches!(parts.get(i + 1), Some(Part::Any)) {
+                    stack.push((d, i + 1));
+                    continue;
+                }
+                // Different splits between globstars can reach the same
+                // folder at the same star. Explore that suffix only once.
+                if Some(i) != first_star && !seen.insert((d, i)) {
+                    continue;
+                }
+                stack.extend(kids.map(|c| (c, i)));
+                stack.push((d, i + 1));
+            } else {
+                stack.extend(kids.filter(|&c| part.matches(&idx.name(de.get(c as usize) as usize))).map(|c| (c, i + 1)));
             }
-            Some((p, rest)) => kids.filter(|&c| p.matches(&idx.name(de.get(c as usize) as usize))).for_each(|c| self.walk(c, rest, out)),
         }
     }
 
@@ -4406,6 +4422,30 @@ mod tests {
         assert!(!parts_match(&parts, &names));
         names.push(b"z");
         assert!(parts_match(&parts, &names));
+    }
+
+    #[test]
+    fn indexed_glob_walk_visits_each_match_once() {
+        let l = live();
+        let mut out = Vec::new();
+        let mut parts = vec![Part::Any; 20000];
+        parts.push(Part::of("missing").unwrap());
+        Searcher { live: &l }.walk(0, &parts, &mut out);
+        assert!(out.is_empty());
+
+        let dir = |id, child| Listing {
+            id,
+            names: b"a".to_vec(),
+            ents: vec![RawEnt { name_off: 0, name_len: 1, kind: KIND_DIR, size: 0, mtime: 0, child }],
+            failed: false,
+        };
+        let mut tree: Vec<_> = (0..40).map(|i| dir(i, i + 1)).collect();
+        tree.push(Listing { id: 40, ..Listing::default() });
+        let l = Live::new(Index::build(tree, 0, 0, b""));
+        let parts = (0..16).flat_map(|_| [Part::Any, Part::of("a").unwrap()]).collect::<Vec<_>>();
+        Searcher { live: &l }.walk(0, &parts, &mut out);
+        out.sort_unstable();
+        assert_eq!(out, (16..=40).collect::<Vec<_>>());
     }
 
     /// `{a,{b,c}}` is a, b and c. A flat group still expands, and 65 alternatives is an error.
