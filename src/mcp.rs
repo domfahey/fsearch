@@ -451,7 +451,7 @@ impl Session {
                         && let Some(w) = spelling(&r2, &pat).filter(|w| *w != pattern)
                     {
                         let mut a2 = a.clone();
-                        a2["query"] = arg_str(a, &["query", "pattern"]).unwrap_or_default().replacen(&pattern, &w, 1).into();
+                        a2["query"] = respell(a, &pattern, &w).into();
                         return Ok(format!("0 matches for '{pattern}'; as '{w}':\n{}", self.grep(&a2, false)?));
                     }
                     (r, note) = (r2, Some(why));
@@ -1033,6 +1033,12 @@ fn is_ident(p: &str) -> bool {
     p.len() >= 3 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') && p.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// The identifier is a whole word. Its spelling may also occur in a filter or filename.
+fn respell(a: &Value, pattern: &str, replacement: &str) -> String {
+    let query = arg_str(a, &["query", "pattern"]).unwrap_or_default();
+    words(&query).iter().map(|w| if w == pattern { replacement.to_string() } else { format!(r#""{w}""#) }).collect::<Vec<_>>().join(" ")
+}
+
 /// The spelling of `re` most of `r`'s matching lines use, if one does.
 fn spelling(r: &Value, re: &str) -> Option<String> {
     let re = regex::Regex::new(re).ok()?;
@@ -1499,6 +1505,15 @@ mod tests {
         assert!(re.is_match("PARSE-HTTP-RESPONSE"));
         assert!(re.is_match("parseHTTPResponse"));
         assert!(!re.is_match("parse_h_t_t_p_response"));
+    }
+
+    #[test]
+    fn respelling_preserves_constraints() {
+        let a = json!({"query": r#""in:getId folder" getId.rs getId !test/"#});
+        let p = split(&respell(&a, "getId", "get_id"), true);
+        assert_eq!(p.words, ["get_id"]);
+        assert_eq!(p.filters, ["in:getId folder"]);
+        assert_eq!(p.globs, ["getId.rs", "!test/"]);
     }
 
     #[test]
