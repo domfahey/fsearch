@@ -4022,10 +4022,10 @@ fn lines_at(
 /// newline (or in an empty file) there is no line, so no match either.
 fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, usize)> + 'a {
     let lines_end = buf.len() + buf.last().is_some_and(|&b| b != b'\n') as usize;
-    let (mut at, mut last, mut queue) = (0, None, std::collections::VecDeque::new());
+    let (mut at, mut last, mut retry) = (0, None, None);
     std::iter::from_fn(move || {
         loop {
-            if let Some(m) = queue.pop_front() {
+            if let Some(m) = retry.as_mut().and_then(Iterator::next) {
                 return Some(m);
             }
             let m = re.find_at(buf, at.min(buf.len())).filter(|_| at <= buf.len())?;
@@ -4040,11 +4040,13 @@ fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, us
             }
             let mut ls = memchr::memrchr(b'\n', &buf[..m.start()]).map_or(0, |p| p + 1);
             let end = memchr::memchr(b'\n', &buf[m.end()..]).map_or(buf.len(), |p| m.end() + p);
-            for line in buf[ls..end].split(|&b| b == b'\n') {
-                let found = re.find_iter(line).map(|x| (ls + x.start(), ls + x.end()));
-                queue.extend(found.filter(|x| x.0 >= at && (x.1 > at || last != Some(at))));
+            // Stream the retry: a single crossing can include millions of
+            // matches on later lines that the caller may never request.
+            retry = Some(buf[ls..end].split(|&b| b == b'\n').flat_map(move |line| {
+                let base = ls;
                 ls += line.len() + 1;
-            }
+                re.find_iter(line).map(move |x| (base + x.start(), base + x.end())).filter(move |x| x.0 >= at && (x.1 > at || last != Some(at)))
+            }));
             (at, last) = (end + 1, None);
         }
     })
@@ -4063,8 +4065,7 @@ fn snippet(line: &[u8]) -> &[u8] {
             0xf0..=0xf4 => 4,
             _ => continue,
         };
-        if start + width > 400 && line.get(start..start + width).is_some_and(|s| std::str::from_utf8(s).is_ok())
-        {
+        if start + width > 400 && line.get(start..start + width).is_some_and(|s| std::str::from_utf8(s).is_ok()) {
             return &line[..start];
         }
     }
@@ -5299,6 +5300,18 @@ mod tests {
         assert_eq!(f.hits[1].before, [prefix.clone()]);
         assert_eq!(f.hits[1].after, [prefix]);
         assert_eq!(shown(b"a\xffb"), "a�b");
+    }
+
+    #[test]
+    fn cross_line_retry_streams_the_first_match() {
+        let re = Regex::new(r"x\n|.").unwrap();
+        let all = on_lines(&re, b"ax\nbc\nx\nd").collect::<Vec<_>>();
+        assert_eq!(all, [(0, 1), (1, 2), (3, 4), (4, 5), (6, 7), (8, 9)]);
+        let mut buf = b"x\n".to_vec();
+        buf.resize(8 << 20, b'a');
+        let start = std::time::Instant::now();
+        assert_eq!(on_lines(&re, &buf).next(), Some((0, 1)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "queued the whole second line");
     }
 
     /// `$` ends a line before a \r\n as before a \n.
