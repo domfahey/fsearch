@@ -107,7 +107,11 @@ fn try_lock(f: &std::fs::File) -> bool {
 /// launchd bootout) is just waited for.
 pub fn stop(dir: &Path) -> Result<(), String> {
     let path = dir.join("socket.lock");
-    let Ok(lock) = std::fs::File::open(&path) else { return Ok(()) };
+    let lock = match std::fs::File::open(&path) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     let mut killed = None;
     for _ in 0..300 {
         if try_lock(&lock) {
@@ -1164,6 +1168,14 @@ pub fn connect(dir: &Path) -> std::io::Result<UnixStream> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn stop_reports_lock_open_errors() {
+        let file = std::env::current_exe().unwrap();
+        assert!(stop(&file).is_err());
+        let missing = std::env::temp_dir().join(format!("fsearch-absent-{}", std::process::id()));
+        assert!(stop(&missing).is_ok());
+    }
 
     #[test]
     fn near() {
