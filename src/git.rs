@@ -6,7 +6,7 @@
 //! Chromium 0.05-0.13 s vs 7.5 s).
 
 use crate::frecency::decay;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -214,8 +214,8 @@ impl Git {
         let (tx, rx) = std::sync::mpsc::channel();
         let g =
             Arc::new(Git { home: home.as_bytes().to_vec(), bin: git_bin(), repos: Mutex::default(), dirs: Mutex::default(), work: Mutex::new(tx) });
-        let w = g.clone();
-        std::thread::Builder::new().name("fsearch-git".into()).spawn(move || w.worker(rx)).expect("spawn");
+        let w = Arc::downgrade(&g);
+        std::thread::Builder::new().name("fsearch-git".into()).spawn(move || Self::worker(w, rx)).expect("spawn");
         g
     }
 
@@ -312,7 +312,8 @@ impl Git {
 
     /// Repos already known at or under `dir`.
     pub fn known_under(&self, dir: &[u8]) -> Vec<Arc<Repo>> {
-        self.repos.lock().unwrap().iter().filter(|r| r.root.starts_with(dir) && r.root.get(dir.len()).is_none_or(|&b| b == b'/')).cloned().collect()
+        let under = |r: &&Arc<Repo>| r.root.starts_with(dir) && (dir.ends_with(b"/") || r.root.get(dir.len()).is_none_or(|&b| b == b'/'));
+        self.repos.lock().unwrap().iter().filter(under).cloned().collect()
     }
 
     /// FSEvents saw these folders change (`Engine::on_change`; true: and
@@ -323,14 +324,21 @@ impl Git {
         // makes the memo stale.
         {
             let mut memo = self.dirs.lock().unwrap();
-            let stale = dirs.iter().any(|(d, _)| {
-                memo.get(*d).is_some_and(|r| {
-                    let root = r.as_ref().is_some_and(|r| r.root == *d);
-                    root != std::fs::symlink_metadata(OsStr::from_bytes(&[d, &b"/.git"[..]].concat())).is_ok()
-                })
-            });
-            if stale {
+            let mut stale = HashSet::new();
+            for &(d, below) in dirs {
+                // A recursive event can hide a .git change anywhere below d.
+                let changed = |r: &Option<Arc<Repo>>| {
+                    let root = r.as_ref().is_some_and(|r| r.root == d);
+                    root != std::fs::symlink_metadata(OsStr::from_bytes(&[d, b"/.git"].concat())).is_ok()
+                };
+                if below || memo.get(d).is_some_and(changed) {
+                    stale.insert(std::path::Path::new(OsStr::from_bytes(d)));
+                }
+            }
+            if stale.contains(std::path::Path::new("/")) {
                 memo.clear();
+            } else if !stale.is_empty() {
+                memo.retain(|p, _| !std::path::Path::new(OsStr::from_bytes(p)).ancestors().any(|a| stale.contains(a)));
             }
         }
         let repos = self.repos.lock().unwrap().clone();
@@ -367,14 +375,17 @@ impl Git {
         }
     }
 
-    fn worker(&self, rx: Receiver<Arc<Repo>>) {
+    fn worker(owner: std::sync::Weak<Git>, rx: Receiver<Arc<Repo>>) {
         let mut queue: Vec<Arc<Repo>> = Vec::new();
         loop {
+            let Some(g) = owner.upgrade() else { return };
             let wait = match queue.is_empty() {
-                true if self.repos.lock().unwrap().is_empty() => None,
+                true if g.repos.lock().unwrap().is_empty() => None,
                 true => Some(IDLE_CHECK),
                 false => Some(QUIET),
             };
+            // Git owns the sender. Holding it while waiting keeps the channel alive forever.
+            drop(g);
             let got = match wait {
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 Some(t) => rx.recv_timeout(t),
@@ -384,6 +395,7 @@ impl Git {
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
             }
+            let Some(g) = owner.upgrade() else { return };
             queue.extend(rx.try_iter());
             queue.dedup_by(|a, b| Arc::ptr_eq(a, b));
             let now = ms();
@@ -393,9 +405,9 @@ impl Git {
             while let Some(i) = queue.iter().position(ripe) {
                 let r = queue.swap_remove(i);
                 r.queued.store(false, Ordering::Relaxed);
-                self.refresh(&r);
+                g.refresh(&r);
             }
-            self.drop_idle();
+            g.drop_idle();
         }
     }
 
@@ -507,7 +519,9 @@ impl Git {
                 // The root's own entries, one by one (a folder as itself, not
                 // all below): a `*` there makes git look through every folder
                 // for untracked files (1.5 s on Chromium).
-                for e in std::fs::read_dir(OsStr::from_bytes(&r.root)).into_iter().flatten().flatten() {
+                let mut present = HashSet::new();
+                for e in std::fs::read_dir(OsStr::from_bytes(&r.root)).ok()? {
+                    let e = e.ok()?;
                     let name = e.file_name();
                     if name.as_bytes() == b".git" {
                         continue;
@@ -516,6 +530,18 @@ impl Git {
                         true => [b":(glob)", &glob_escape(name.as_bytes())[..]].concat(),
                         false => [b":(literal)", name.as_bytes()].concat(),
                     });
+                    present.insert(name.as_bytes().to_vec());
+                }
+                if specs.is_empty() {
+                    return self.read_all(r);
+                }
+                // Compare root names here: ls-files --deleted can stat the
+                // entire worktree. Staged deletions are gone from the index.
+                let index = self.run(&r.root, &root_index_args(), &[])?;
+                let missing = index.split(|&b| b == 0).filter(|p| !p.is_empty() && !present.contains(*p));
+                let staged = s.files.iter().filter(|(p, b)| **b & DELETED != 0 && !p.contains(&b'/')).map(|(p, _)| &p[..]);
+                for p in missing.chain(staged) {
+                    specs.push([b":(literal)", p].concat());
                 }
             } else {
                 specs.push([b":(glob)", &glob_escape(d)[..], b"/*"].concat());
@@ -539,15 +565,12 @@ impl Git {
         if specs.is_empty() {
             return Some(s);
         }
-        let restaged: HashSet<Vec<u8>> = specs.iter().filter_map(|s| s.strip_prefix(b":(literal)")).map(<[u8]>::to_vec).collect();
+        let restaged: BTreeSet<Vec<u8>> = specs.iter().filter_map(|s| s.strip_prefix(b":(literal)")).map(<[u8]>::to_vec).collect();
         // A directory mark this read will drop has to be asked about, or an untracked
         // folder under it (which `:(glob)dir/*` does not re-report) disappears with the mark.
         for d in s.dirs.keys() {
-            if !d.is_empty() && dir_mark_drops(d, &dirs, &restaged) {
-                let spec = [b":(literal)", &d[..]].concat();
-                if !specs.contains(&spec) {
-                    specs.push(spec);
-                }
+            if !d.is_empty() && !restaged.contains(&d[..]) && dir_mark_drops(d, &dirs, &restaged) {
+                specs.push([b":(literal)", &d[..]].concat());
             }
         }
         let found = parse(&self.run(&r.root, &status_args(), &specs)?);
@@ -561,11 +584,21 @@ impl Git {
         let me = self.run(root, &["config", "user.email"], &[]).map(|e| String::from_utf8_lossy(&e).trim().to_string());
         let Some(me) = me.filter(|e| !e.is_empty()) else { return (out, now) };
         let author = format!("--author=<{me}>");
-        let args = ["log", "-F", &author, "--since=60.days", "-n", "1000", "--no-merges", "--name-only", "--format=%x00%at"];
-        for commit in self.run(root, &args, &[]).unwrap_or_default().split(|&b| b == 0).filter(|c| !c.is_empty()) {
-            let mut lines = commit.split(|&b| b == b'\n');
-            let t: u32 = lines.next().and_then(|l| std::str::from_utf8(l).ok()?.trim().parse().ok()).unwrap_or(0);
-            let files: Vec<&[u8]> = lines.filter(|l| !l.is_empty()).collect();
+        let args = ["log", "-F", &author, "--since=60.days", "-n", "1000", "--no-merges", "--name-only", "-z", "--format=%x00%at"];
+        let log = self.run(root, &args, &[]).unwrap_or_default();
+        // An empty NUL field introduces each timestamp. Git puts one
+        // newline before the first path, which may itself start with one.
+        let mut fields = log.split(|&b| b == 0).peekable();
+        while let Some(field) = fields.next() {
+            if !field.is_empty() {
+                continue;
+            }
+            let Some(time) = fields.next() else { break };
+            let mut files = Vec::new();
+            while let Some(f) = fields.next_if(|f| !f.is_empty()) {
+                files.push(if files.is_empty() { f.strip_prefix(b"\n").unwrap_or(f) } else { f });
+            }
+            let Some(t) = std::str::from_utf8(time).ok().and_then(|s| s.parse().ok()) else { continue };
             if files.len() > 50 {
                 continue;
             }
@@ -656,12 +689,18 @@ fn covers(p: &[u8], dirs: &HashMap<Vec<u8>, bool>) -> bool {
 }
 
 /// A directory mark this update will drop, so status must be asked about it again.
-fn dir_mark_drops(p: &[u8], dirs: &HashMap<Vec<u8>, bool>, restaged: &HashSet<Vec<u8>>) -> bool {
-    covers(p, dirs) || (!p.is_empty() && restaged.iter().any(|r| r.starts_with(&[p, b"/"].concat())))
+fn dir_mark_drops(p: &[u8], dirs: &HashMap<Vec<u8>, bool>, restaged: &BTreeSet<Vec<u8>>) -> bool {
+    if covers(p, dirs) || restaged.contains(p) {
+        return true;
+    }
+    // All descendants are adjacent in byte order. Seek once per mark
+    // instead of scanning every staged path for each directory.
+    let prefix = [p, b"/"].concat();
+    restaged.range(prefix.clone()..).next().is_some_and(|r| r.starts_with(&prefix))
 }
 
 /// Merge one status read into `old`: drop what the pathspecs covered, keep the rest, insert `found`.
-fn apply_status(old: &Snap, dirs: &HashMap<Vec<u8>, bool>, restaged: &HashSet<Vec<u8>>, found: Vec<(Vec<u8>, u8)>) -> Snap {
+fn apply_status(old: &Snap, dirs: &HashMap<Vec<u8>, bool>, restaged: &BTreeSet<Vec<u8>>, found: impl IntoIterator<Item = (Vec<u8>, u8)>) -> Snap {
     let mut s = old.clone();
     s.files.retain(|p, _| !covers(p, dirs) && !restaged.contains(&p[..]));
     s.dirs.retain(|p, _| !dir_mark_drops(p, dirs, restaged));
@@ -669,6 +708,10 @@ fn apply_status(old: &Snap, dirs: &HashMap<Vec<u8>, bool>, restaged: &HashSet<Ve
         insert(&mut s, path, bits);
     }
     s
+}
+
+fn root_index_args() -> [&'static str; 4] {
+    ["ls-files", "-z", "--", ":(glob)*"]
 }
 
 fn status_args() -> [&'static str; 6] {
@@ -683,8 +726,8 @@ fn insert(s: &mut Snap, path: Vec<u8>, bits: u8) {
 }
 
 /// `git status --porcelain=v2 -z` as (path, status bits); folders end in `/`.
-fn parse(out: &[u8]) -> Vec<(Vec<u8>, u8)> {
-    let mut v = Vec::new();
+fn parse(out: &[u8]) -> HashMap<Vec<u8>, u8> {
+    let mut v = HashMap::new();
     let mut recs = out.split(|&b| b == 0);
     while let Some(rec) = recs.next() {
         let field = |n: usize| rec.splitn(n + 1, |&b| b == b' ').nth(n);
@@ -700,7 +743,8 @@ fn parse(out: &[u8]) -> Vec<(Vec<u8>, u8)> {
             _ => (None, 0),
         };
         if let Some(p) = path.filter(|p| !p.is_empty()) {
-            v.push((p.to_vec(), bits));
+            // A staged deletion and its replacement have separate records.
+            *v.entry(p.to_vec()).or_default() |= bits;
         }
     }
     v
@@ -718,6 +762,7 @@ fn xy(rec: &[u8]) -> u8 {
     };
     let work = match y {
         b'M' | b'T' => MODIFIED,
+        b'A' => ADDED, // git add -N
         b'D' => DELETED,
         _ => 0,
     };
@@ -750,10 +795,113 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_worker_releases_the_last_git_handle() {
+        let git = Git::new("/h");
+        let weak = Arc::downgrade(&git);
+        drop(git);
+        let until = Instant::now() + Duration::from_secs(1);
+        while weak.strong_count() != 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn staged_deletion_and_untracked_replacement_coexist() {
+        let Some((d, git)) = test_repo("replacement") else { return };
+        git(&["rm", "--cached", "-f", "a.txt"]);
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let snapshot = g.read_all(&r).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert_eq!(snapshot.status(b"a.txt"), STAGED | DELETED | UNTRACKED);
+    }
+
+    #[test]
+    fn root_index_lists_present_and_missing_files_without_descendants() {
+        let Some((d, git)) = test_repo("root-index") else { return };
+        std::fs::create_dir(d.join("dir")).unwrap();
+        std::fs::write(d.join("dir/nested"), "nested").unwrap();
+        std::fs::write(d.join("present"), "present").unwrap();
+        git(&["add", "."]);
+        std::fs::remove_file(d.join("a.txt")).unwrap();
+        let names = git(&root_index_args());
+        std::fs::remove_dir_all(d).unwrap();
+        assert_eq!(names, b"a.txt\0present\0");
+    }
+
+    #[test]
+    fn root_refresh_finds_missing_tracked_files_beside_siblings() {
+        let Some((d, git)) = test_repo("root-deleted") else { return };
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        std::fs::write(d.join("sibling"), "two").unwrap();
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let before = g.read_all(&r).unwrap();
+        std::fs::remove_file(d.join("a.txt")).unwrap();
+        let deleted = g.update(&r, &before, root_changed(), false).unwrap();
+        git(&["add", "-u"]);
+        let staged = g.read_all(&r).unwrap();
+        let refreshed = g.update(&r, &staged, root_changed(), false).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert_eq!(deleted.status(b"a.txt"), DELETED);
+        assert_eq!(refreshed.status(b"a.txt"), STAGED | DELETED);
+    }
+
+    #[test]
+    fn empty_root_forgets_untracked_files() {
+        let Some((d, git)) = test_repo("empty-root") else { return };
+        git(&["rm", "-q", "-f", "a.txt"]);
+        git(&["commit", "-q", "-m", "empty tree"]);
+        std::fs::write(d.join("new"), "hello").unwrap();
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let before = g.read_all(&r).unwrap();
+        assert_eq!(before.status(b"new"), UNTRACKED);
+        std::fs::remove_file(d.join("new")).unwrap();
+        let after = g.update(&r, &before, root_changed(), false).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert!(after.files.is_empty());
+    }
+
+    #[test]
+    fn intent_to_add_is_a_worktree_change() {
+        let Some((d, git)) = test_repo("intent") else { return };
+        std::fs::write(d.join("new"), "hello").unwrap();
+        git(&["add", "-N", "new"]);
+        let changes = parse(&git(&status_args()));
+        std::fs::remove_dir_all(d).unwrap();
+        let bits = changes[b"new".as_slice()];
+        assert!(Sel::Modified.test(Some(bits)));
+        assert!(!Sel::Staged.test(Some(bits)));
+        assert_eq!(word(bits), Some("added"));
+    }
+
+    #[test]
+    fn history_keeps_raw_names() {
+        let Some((d, git)) = test_repo("history") else { return };
+        git(&["config", "user.email", "t@example.com"]);
+        let names = ["\nfirst", "café\tfile", "with\"quote", "back\\slash"];
+        for name in names {
+            std::fs::write(d.join(name), "test").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "two"]);
+        git(&["commit", "--allow-empty", "-q", "-m", "empty"]);
+        let (history, _) = Git::new("/nonexistent-fsearch-home").history_of(d.as_os_str().as_bytes());
+        std::fs::remove_dir_all(d).unwrap();
+        for name in names {
+            assert!(history.contains_key(name.as_bytes()), "{name:?}");
+        }
+        assert_eq!(history.len(), 5);
+        assert!(history[b"a.txt".as_slice()] > 1.0);
+    }
+
+    #[test]
     fn parses_status() {
         let out = b"1 .M N... 100644 100644 100644 a b src/main.rs\x001 A. N... 0 100644 100644 a b new.rs\x002 R. N... 100644 100644 100644 a b R100 to.rs\x00from.rs\x00u UU N... 1 2 3 4 a b c x.rs\x00? junk/\x00! target/\x00";
         let v = parse(out);
-        let get = |p: &[u8]| v.iter().find(|(q, _)| q == p).map(|(_, b)| *b);
+        let get = |p: &[u8]| v.get(p).copied();
         assert_eq!(get(b"src/main.rs"), Some(MODIFIED));
         assert_eq!(get(b"new.rs"), Some(STAGED | ADDED));
         assert_eq!(get(b"to.rs"), Some(STAGED | RENAMED));
@@ -771,6 +919,39 @@ mod tests {
         assert_eq!(Sel::parse("m"), Some(Sel::Modified));
         assert_eq!(Sel::parse("c"), Some(Sel::Clean));
         assert!(Sel::Modified.test(Some(UNTRACKED)) && !Sel::Modified.test(Some(IGNORED)) && !Sel::Clean.test(None));
+    }
+
+    #[test]
+    fn recursive_change_discovers_new_nested_repo() {
+        if git_bin().is_none() {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("fsearch-nested-{}", std::process::id()));
+        let sub = d.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("file");
+        let g = Git::new("/nonexistent");
+        assert!(g.repo(file.as_os_str().as_bytes()).is_none());
+        std::fs::create_dir(sub.join(".git")).unwrap();
+        g.changed(&[(d.as_os_str().as_bytes(), true)]);
+        let repo = g.repo(file.as_os_str().as_bytes());
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(repo.as_ref().map(|r| r.root.as_slice()), Some(sub.as_os_str().as_bytes()));
+    }
+
+    #[test]
+    fn recursive_events_preserve_unrelated_cached_folders() {
+        let g = Git::new("/nonexistent");
+        for p in ["/a", "/a/b", "/ab", "/other"] {
+            g.dirs.lock().unwrap().insert(p.as_bytes().to_vec(), None);
+        }
+        g.changed(&[(b"/a", true)]);
+        let memo = g.dirs.lock().unwrap();
+        assert_eq!(memo.len(), 2);
+        assert!(memo.contains_key(b"/ab".as_slice()) && memo.contains_key(b"/other".as_slice()));
+        drop(memo);
+        g.changed(&[(b"/", true)]);
+        assert!(g.dirs.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -826,7 +1007,7 @@ mod tests {
         insert(&mut old, b"src/x.rs".to_vec(), MODIFIED);
         let mut dirs = HashMap::new();
         dirs.insert(b"newlib".to_vec(), false);
-        let s = apply_status(&old, &dirs, &HashSet::new(), vec![(b"newlib/b".to_vec(), UNTRACKED)]);
+        let s = apply_status(&old, &dirs, &BTreeSet::new(), vec![(b"newlib/b".to_vec(), UNTRACKED)]);
         assert!(!s.dirs.contains_key(&b"newlib"[..]), "non-recursive update kept the directory mark");
         assert_eq!(s.files.get(&b"newlib/a"[..]), None);
         assert_eq!(s.files.get(&b"newlib/b"[..]), Some(&UNTRACKED));
@@ -835,7 +1016,7 @@ mod tests {
         let mut old = Snap::default();
         insert(&mut old, b"newlib/".to_vec(), UNTRACKED);
         insert(&mut old, b"other/".to_vec(), UNTRACKED);
-        let restaged = HashSet::from([b"newlib/a".to_vec()]);
+        let restaged = BTreeSet::from([b"newlib/a".to_vec()]);
         assert!(dir_mark_drops(b"newlib", &HashMap::new(), &restaged));
         let s = apply_status(&old, &HashMap::new(), &restaged, vec![(b"newlib/b".to_vec(), UNTRACKED)]);
         assert!(!s.dirs.contains_key(&b"newlib"[..]), "ancestor of a restaged path");
@@ -1038,5 +1219,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         assert!(fetches, "nothing here makes git fetch");
         assert!(!ran, "the repo's uploadpack ran");
+    }
+
+    #[test]
+    fn whole_disk_includes_known_repos() {
+        let g = Git::new("/nonexistent-fsearch-home");
+        g.add(b"/p/app");
+        g.add(b"/p/apple/tools");
+        assert_eq!(g.known_under(b"/").len(), 2);
+        assert_eq!(g.known_under(b"/p/app").len(), 1);
+        assert_eq!(g.known_under(b"/p/").len(), 2);
+    }
+
+    #[test]
+    fn restaged_file_replaces_directory_mark() {
+        let mut old = Snap::default();
+        for i in 0..3000 {
+            insert(&mut old, format!("dir{i}/").into_bytes(), UNTRACKED);
+        }
+        let restaged = (0..3000).map(|i| if i % 2 == 0 { format!("dir{i}/file") } else { format!("dir{i}") }.into_bytes()).collect();
+        let s = apply_status(&old, &HashMap::new(), &restaged, vec![(b"dir1".to_vec(), STAGED)]);
+        assert!(s.dirs.is_empty());
+        assert_eq!(s.status(b"dir1"), STAGED);
     }
 }
