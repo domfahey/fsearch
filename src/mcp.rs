@@ -411,13 +411,13 @@ impl Session {
             Some(n) => both(req(&pattern, regex, &p.globs, offset), def_req(n, false, "symbol", 3, 2000)),
             None => (self.ask(&req(&pattern, regex, &p.globs, offset)), Err(String::new())),
         };
-        let mut r = match main {
+        let mut r = value_of(match main {
             // Not a regex after all (an unbalanced paren): as text.
             Err(e) if regex && !multi && a["regex"].as_bool().is_none() && e.contains("regex") => {
-                self.ask(&req(&pattern, false, &p.globs, offset))?
+                self.ask(&req(&pattern, false, &p.globs, offset))
             }
-            r => r?,
-        };
+            r => r,
+        })?;
         let mut note = None;
         if offset > 0 && files(&r).is_empty() {
             return Ok(format!("no more matches past cursor {offset}"));
@@ -578,7 +578,13 @@ fn lead(r: &mut Value, defs: &[Value]) {
 
 /// A daemon answer, or its error. An error is not an empty success.
 fn value_of(r: Result<Value, String>) -> Result<Value, String> {
-    r
+    let r = r?;
+    // A partial page can show its hits with a warning, but an empty one
+    // must not trigger spelling fallbacks or claim the search is exhausted.
+    if r["complete"] == false && files(&r).is_empty() {
+        return Err("search stopped early before finding any matches on this page; narrow the search".into());
+    }
+    Ok(r)
 }
 
 /// How a call shows paths (see `Session::view`).
@@ -1401,6 +1407,14 @@ mod tests {
         let r = json!({"files": [d, f("/p/src/b.rs", "parse")], "next": 1});
         let out = v.list_matches(&r, "parse", false, Some("parse"), Out::Content, 2, 0, 0, None);
         assert_ne!(out.lines().find_map(|l| l.strip_prefix("cursor: ")), Some("0"));
+    }
+
+    #[test]
+    fn incomplete_empty_grep_is_inconclusive() {
+        let answer = |files: Value| value_of(Ok(json!({"ok": true, "files": files, "complete": false})));
+        assert!(answer(json!([])).is_err());
+        assert!(answer(json!([{"path": "/p/a"}])).is_ok());
+        assert!(value_of(Ok(json!({"files": [], "complete": true}))).is_ok());
     }
 
     /// A git-status failure is not an empty file list.
