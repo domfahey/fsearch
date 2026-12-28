@@ -875,7 +875,10 @@ fn cursor(a: &Value) -> Result<usize, String> {
 fn patterns(v: &Value) -> Vec<String> {
     match v {
         Value::Array(a) => a.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).collect(),
-        Value::String(s) if s.trim_start().starts_with('[') => serde_json::from_str(s).unwrap_or_else(|_| vec![s.clone()]),
+        Value::String(s) if s.trim_start().starts_with('[') => match serde_json::from_str(s) {
+            Ok(list @ Value::Array(_)) => patterns(&list),
+            _ => vec![s.clone()],
+        },
         Value::String(s) if !s.is_empty() => vec![s.clone()],
         _ => Vec::new(),
     }
@@ -1459,5 +1462,13 @@ mod tests {
         s.ask_roots();
         s.message(&json!({"id":"fsearch-roots-3","result":{"roots":[]}}));
         assert_eq!(s.root, default);
+    }
+
+    #[test]
+    fn encoded_pattern_lists_match_arrays() {
+        for list in [json!(["", "café", ""]), json!([""]), json!(["x", null, "y"])] {
+            assert_eq!(patterns(&json!(list.to_string())), patterns(&list));
+        }
+        assert_eq!(patterns(&json!("[literal]")), ["[literal]"]);
     }
 }
