@@ -56,7 +56,11 @@ fn run(snap: &Path, root: &str, queries: &str, out: &str) {
     let res: Vec<Value> = qs
         .iter()
         .map(|q| {
-            let parsed = Query::parse(&format!("in:{root} {}", q["q"].as_str().unwrap()), &home).unwrap();
+            let mut parsed = Query::parse(q["q"].as_str().unwrap(), &home).unwrap();
+            parsed.filter("in", root, &home).unwrap();
+            let scope = parsed.scope.as_deref().unwrap();
+            // Count components in the resolved scope, including for aliases and trailing slashes.
+            let depth = scope.split(|&b| b == b'/').filter(|s| !s.is_empty()).count();
             let t = Instant::now();
             let hits = pool.install(|| Searcher { live: &live }.search(&parsed));
             let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -64,7 +68,8 @@ fn run(snap: &Path, root: &str, queries: &str, out: &str) {
                 .iter()
                 .map(|h| {
                     live.base.path(h.idx as usize, &mut p);
-                    String::from_utf8_lossy(&p[root.len() + 1..]).into_owned()
+                    let relative = p.splitn(depth + 2, |&b| b == b'/').last().unwrap();
+                    String::from_utf8_lossy(relative).into_owned()
                 })
                 .collect();
             let want: Vec<&str> = q["want"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
@@ -73,4 +78,27 @@ fn run(snap: &Path, root: &str, queries: &str, out: &str) {
         })
         .collect();
     std::fs::write(out, serde_json::to_string(&res).unwrap()).unwrap();
+}
+
+#[test]
+fn ranks_paths_relative_to_the_resolved_scope() {
+    use fsearch::walk::{KIND_DIR, KIND_FILE, Listing, NONE, RawEnt};
+    let snap = std::env::temp_dir().join(format!("fsearch-quality-{}", std::process::id()));
+    std::fs::create_dir_all(&snap).unwrap();
+    let listing = |id, name: &str, kind, child| Listing {
+        id,
+        names: name.as_bytes().to_vec(),
+        ents: vec![RawEnt { name_off: 0, name_len: name.len() as u16, kind, size: 0, mtime: 0, child }],
+        failed: false,
+    };
+    let lists = vec![listing(0, "猫 folder", KIND_DIR, 1), listing(1, "sample.rs", KIND_FILE, NONE)];
+    Index::build(lists, 0, 0, b"").save(&snap.join("index.bin")).unwrap();
+    let (queries, out) = (snap.join("queries.json"), snap.join("out.json"));
+    for (root, want) in [("/", "猫 folder/sample.rs"), ("/猫 folder/", "sample.rs")] {
+        std::fs::write(&queries, json!([{"q":"sample.rs", "want":[want]}]).to_string()).unwrap();
+        run(&snap, root, queries.to_str().unwrap(), out.to_str().unwrap());
+        let ranks: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(ranks[0]["rank"], 1, "{root}: {ranks}");
+    }
+    std::fs::remove_dir_all(snap).unwrap();
 }

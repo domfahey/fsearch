@@ -119,15 +119,8 @@ fn main() {
     // random files, compared as sets (tie order follows segment layout).
     let mut fresh = Content::open(work.join("fresh"));
     sync(&mut fresh, &live, &hb, &[], std::slice::from_ref(&hb), &mut Stats::default());
-    let word = regex::Regex::new(r"\b[a-z][a-z0-9_]{9,30}\b").unwrap();
     let (mut asked, mut differ) = (0, 0);
-    while asked < 40 {
-        let Ok(body) = std::fs::read_to_string(&files[rng.below(files.len())]) else { continue };
-        let found: Vec<&str> = word.find_iter(&body).map(|m| m.as_str()).collect();
-        if found.is_empty() {
-            continue;
-        }
-        let q = format!("grep:{}", found[rng.below(found.len())]);
+    for q in sample_queries(files, &mut rng) {
         asked += 1;
         let (a, b) = (grep(&c, &q, &home), grep(&fresh, &q, &home));
         if a != b {
@@ -210,4 +203,34 @@ fn text_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(p);
         }
     }
+}
+
+fn sample_queries(mut files: Vec<PathBuf>, rng: &mut Rng) -> Vec<String> {
+    let word = regex::Regex::new(r"\b[a-z][a-z0-9_]{9,30}\b").unwrap();
+    let mut queries = Vec::new();
+    while queries.len() < 40 && !files.is_empty() {
+        let i = rng.below(files.len());
+        let body = std::fs::read_to_string(&files[i]).unwrap_or_default();
+        let found: Vec<&str> = word.find_iter(&body).map(|m| m.as_str()).collect();
+        if found.is_empty() {
+            files.swap_remove(i);
+            continue;
+        }
+        let q = format!("grep:{}", found[rng.below(found.len())]);
+        queries.push(q);
+    }
+    queries
+}
+
+#[test]
+fn sampling_terminates_without_eligible_words() {
+    let path = std::env::temp_dir().join(format!("churn-short-{}", std::process::id()));
+    std::fs::write(&path, "短 short").unwrap();
+    let queries = sample_queries(vec![path.clone()], &mut Rng(1));
+    std::fs::write(&path, "eligible_word").unwrap();
+    let eligible = sample_queries(vec![path.clone()], &mut Rng(1));
+    std::fs::remove_file(path).unwrap();
+    assert!(queries.is_empty());
+    assert_eq!(eligible.len(), 40);
+    assert!(sample_queries(vec![], &mut Rng(1)).is_empty());
 }

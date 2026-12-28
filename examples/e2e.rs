@@ -70,8 +70,19 @@ impl Conn {
                 r.read_line(line).unwrap();
             }
         }
+        assert!(line.ends_with('\n'), "incomplete daemon response");
         t.elapsed()
     }
+}
+
+#[test]
+#[should_panic(expected = "incomplete daemon response")]
+fn truncated_reply_is_not_a_sample() {
+    let (w, mut peer) = UnixStream::pair().unwrap();
+    peer.write_all(b"{\"ok\":tr").unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut conn = Conn::Sock { r: BufReader::new(w.try_clone().unwrap()), w };
+    conn.ask("{}\n", &mut String::new());
 }
 
 impl Drop for Conn {
@@ -92,29 +103,24 @@ fn fnv(h: &mut u64, b: &[u8]) {
 /// took_us, and a digest of the line with timing/progress fields removed.
 fn digest(line: &str) -> (Option<u64>, u64) {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut took = None;
-    let mut rest = line.trim_end();
-    for key in ["\"took_us\":", "\"indexing\":"] {
-        if let Some(p) = rest.find(key) {
-            let after = &rest[p + key.len()..];
-            let n = after.bytes().take_while(u8::is_ascii_digit).count();
-            if key.starts_with("\"took") {
-                took = after[..n].parse().ok();
-            }
-            fnv(&mut h, &rest.as_bytes()[..p]);
-            rest = &after[n..];
-        }
-    }
-    fnv(&mut h, rest.as_bytes());
-    // Another tool's daemon may report it as "ms":1.234 instead.
-    if took.is_none()
-        && let Some(p) = line.find("\"ms\":")
-    {
-        let after = &line[p + 5..];
-        let n = after.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
-        took = after[..n].parse::<f64>().ok().map(|ms| (ms * 1e3) as u64);
-    }
-    (took, h)
+    let Ok(Value::Object(mut fields)) = serde_json::from_str(line) else {
+        fnv(&mut h, line.as_bytes());
+        return (None, h);
+    };
+    let us = fields.remove("took_us").and_then(|v| v.as_u64());
+    let ms = fields.remove("ms").and_then(|v| v.as_f64());
+    fields.remove("indexing");
+    fnv(&mut h, &serde_json::to_vec(&fields).unwrap());
+    (us.or_else(|| ms.map(|ms| (ms * 1e3) as u64)), h)
+}
+
+#[test]
+fn digest_ignores_progress_and_time_in_any_order() {
+    let (t, a) = digest(r#"{"indexing":12,"files":["猫"],"took_us":55}"#);
+    assert_eq!(t, Some(55));
+    assert_eq!(a, digest(r#"{"indexing":0,"files":["猫"],"took_us":9}"#).1);
+    assert_eq!(a, digest(r#"{"ms":0.125,"files":["猫"]}"#).1);
+    assert_ne!(a, digest(r#"{"files":["犬"]}"#).1);
 }
 
 #[derive(Default)]
@@ -237,7 +243,7 @@ fn cli(a: &[String]) {
             .stderr(std::process::Stdio::null())
             .output()
             .unwrap();
-        (t.elapsed(), String::from_utf8_lossy(&out.stdout).into_owned())
+        (t.elapsed(), json!({"ok": out.status.success(), "status": out.status.code(), "stdout": String::from_utf8_lossy(&out.stdout)}).to_string())
     };
     for k in 0..2 {
         for (_, q) in &names {
@@ -259,6 +265,23 @@ fn cli(a: &[String]) {
     out.insert("B".into(), Value::Object(recs[1].res.clone()));
     std::fs::write(&a[5], serde_json::to_string(&out).unwrap()).unwrap();
     compare(&recs[0].res, &recs[1].res);
+}
+
+#[test]
+fn cli_distinguishes_no_hits_from_failure() {
+    let dir = std::env::temp_dir().join(format!("e2e-cli-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let corpus = dir.join("corpus");
+    let out = dir.join("out");
+    std::fs::write(&corpus, r#"{"names":[{"cat":"exact","q":"猫"}]}"#).unwrap();
+    let home = dir.to_str().unwrap();
+    cli(&["/usr/bin/true", "/usr/bin/false", home, home, corpus.to_str().unwrap(), out.to_str().unwrap(), "1"].map(String::from));
+    let data: Value = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let (a, b) = (&data["A"]["cli 猫"], &data["B"]["cli 猫"]);
+    assert_eq!(a["ok"], true);
+    assert_eq!(b["ok"], false);
+    assert_ne!(a["digest"], b["digest"]);
 }
 
 fn compare(ra: &serde_json::Map<String, Value>, rb: &serde_json::Map<String, Value>) {
@@ -417,6 +440,7 @@ fn main() {
                     s.write_all(b"{\"op\":\"ping\"}\n").unwrap();
                     line.clear();
                     BufReader::new(&s).read_line(&mut line).unwrap();
+                    assert!(line.ends_with('\n'), "incomplete daemon response");
                     drop(s);
                     rec.add("connping", "connping", "connping", t.elapsed(), &line);
                 }

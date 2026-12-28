@@ -60,8 +60,13 @@ fn gen_corpus(snap: &Path, out: &str) {
 
     // Unique names people would type: the exact name, then one typo of it.
     let mut targets = Vec::new();
-    while targets.len() < 60 {
-        let k = rng.below(idx.u);
+    // Sample without replacement: a small snapshot may never fill a category.
+    let mut ids: Vec<u32> = (0..idx.u as u32).collect();
+    let mut left = ids.len();
+    while targets.len() < 60 && left > 0 {
+        ids.swap(rng.below(left), left - 1);
+        left -= 1;
+        let k = ids[left] as usize;
         let n = text(k);
         // Words, not cache hashes: mostly letters, no long hex runs.
         let letters = n.chars().filter(char::is_ascii_alphabetic).count();
@@ -89,13 +94,14 @@ fn gen_corpus(snap: &Path, out: &str) {
     }
     // Common short words (names many entries share), and folder + name pairs.
     let mut words = std::collections::BTreeSet::new();
-    while words.len() < 30 {
-        let k = rng.below(idx.u);
+    while words.len() < 30 && !ids.is_empty() {
+        let k = ids.swap_remove(rng.below(ids.len())) as usize;
         let stem = text(k).split('.').next().unwrap_or("").to_ascii_lowercase();
         if idx.ents(k as u32).len() >= 20 && (3..=10).contains(&stem.len()) && stem.chars().all(|c| c.is_ascii_lowercase()) {
             words.insert(stem);
         }
     }
+    drop(ids);
     for w in words {
         push("word", w);
     }
@@ -122,14 +128,14 @@ fn gen_corpus(snap: &Path, out: &str) {
     let content = Content::open_shared(snap.join("content"));
     let ident = regex::Regex::new(r"\b[a-z][a-z0-9_]{9,30}\b").unwrap();
     let mut rare = std::collections::BTreeSet::new();
-    let docs: Vec<(usize, u32)> = content
+    let mut docs: Vec<(usize, u32)> = content
         .segs
         .iter()
         .enumerate()
         .flat_map(|(si, s)| (0..s.ndocs as u32).filter(move |&d| !s.is_dead(d) && s.rank()[d as usize] >= 0).map(move |d| (si, d)))
         .collect();
-    while rare.len() < 40 {
-        let (si, d) = docs[rng.below(docs.len())];
+    while rare.len() < 40 && !docs.is_empty() {
+        let (si, d) = docs.swap_remove(rng.below(docs.len()));
         let Ok(body) = std::fs::read_to_string(std::str::from_utf8(&content.segs[si].path(d)).unwrap_or("")) else { continue };
         let found: Vec<&str> = ident.find_iter(&body).map(|m| m.as_str()).collect();
         if !found.is_empty() {
@@ -308,4 +314,20 @@ fn summarize(res: &serde_json::Map<String, Value>) {
         let max = meds.iter().cloned().fold(0.0, f64::max);
         println!("{kind:7} {cat:8} n={:3}  geomean {geo:8.3} ms  worst {max:8.2} ms", meds.len());
     }
+}
+
+#[test]
+fn sparse_snapshot_generates_a_partial_corpus() {
+    use fsearch::walk::{Listing, NONE, RawEnt};
+    let snap = std::env::temp_dir().join(format!("fsearch-rig-{}", std::process::id()));
+    std::fs::create_dir_all(snap.join("content")).unwrap();
+    let mut root = Listing { names: b"sample.rs".to_vec(), ..Listing::default() };
+    root.ents.push(RawEnt { name_off: 0, name_len: 9, kind: fsearch::walk::KIND_FILE, size: 0, mtime: 0, child: NONE });
+    Index::build(vec![root], 0, 0, b"").save(&snap.join("index.bin")).unwrap();
+    let out = snap.join("corpus.json");
+    gen_corpus(&snap, out.to_str().unwrap());
+    let corpus: Value = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+    std::fs::remove_dir_all(snap).unwrap();
+    assert_eq!(corpus["typing"].as_array().unwrap().len(), 1);
+    assert!(!corpus["grep"].as_array().unwrap().is_empty());
 }

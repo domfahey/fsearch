@@ -253,7 +253,7 @@ impl Engine {
         std::fs::create_dir_all(&opts.dir).map_err(|e| e.to_string())?;
         // Home as paths are compared to it: "/h/" put nothing in content scope.
         if opts.home.len() > 1 && opts.home.ends_with('/') {
-            opts.home = opts.home.trim_end_matches('/').to_string();
+            opts.home.truncate(opts.home.trim_end_matches('/').len().max(1));
         }
         // One writer per index: a second one would race index writes. The
         // lock dies with the process.
@@ -479,6 +479,11 @@ impl Engine {
         let (paths, _) = self.s.with_names(scope, |live| search_pool().install(|| content::scan_paths(live, q.clone_for_scan())))?;
         let _hold = walk::Hold::new();
         Ok((content::verify(g, &paths, q.limit), false))
+    }
+
+    /// Whether unscoped grep can use the content index.
+    pub fn content_ready(&self) -> bool {
+        self.s.content_holds(None)
     }
 
     pub fn status(&self) -> Status {
@@ -760,7 +765,15 @@ fn rescan_unskipped(shared: &Shared) {
 
 /// Is `path` `dir` or inside it?
 pub(crate) fn under(path: &[u8], dir: &[u8]) -> bool {
-    path.starts_with(dir) && (path.len() == dir.len() || path[dir.len()] == b'/')
+    path.starts_with(dir) && (dir == b"/" || path.len() == dir.len() || path[dir.len()] == b'/')
+}
+
+#[test]
+fn root_contains_absolute_descendants() {
+    assert!(under(b"/", b"/"));
+    assert!(under(b"/Users/me", b"/"));
+    assert!(!under(b"relative", b"/"));
+    assert!(!under(b"/Users/me2", b"/Users/me"));
 }
 
 /// Threads for listing one folder a search waits on (the whole-disk crawl
@@ -778,7 +791,11 @@ fn folder_listings(dir: &[u8]) -> Vec<Listing> {
     let (mut out, mut path) = (Vec::new(), b"/".to_vec());
     for (i, &c) in comps.iter().enumerate() {
         let found = walk::list_one(&path).and_then(|l| l.ents.iter().copied().find(|e| &l.names[e.name_off as usize..][..e.name_len as usize] == c));
-        let Some(e) = found else { return out };
+        let Some(e) = found else {
+            // Finish the chain even when its first listing (root) is empty.
+            out.push(Listing { id: i as u32, ..Listing::default() });
+            return out;
+        };
         path = crate::live::join(&path, c);
         let descend = e.kind & 3 == KIND_DIR && e.kind & walk::FLAG_MOUNT == 0 && !walk::blocked(&path);
         let child = if descend { i as u32 + 1 } else { NONE };
@@ -1584,6 +1601,28 @@ mod tests {
         e
     }
 
+    #[test]
+    fn empty_index_can_finish_the_first_build() {
+        let d = std::env::temp_dir().join(format!("fsearch-empty-build-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let (s, _) = owner(&d, Index::build(vec![Listing::default()], 0, 0, b"/h"));
+        let e = Engine { s };
+        std::fs::remove_dir_all(d).unwrap();
+        e.s.content_ready.store(false, Ordering::Release);
+        assert!(!e.content_ready());
+        e.s.content_ready.store(true, Ordering::Release);
+        assert_eq!(e.status().content_docs, 0);
+        assert!(e.content_ready());
+    }
+
+    #[test]
+    fn missing_top_level_scope_builds_an_empty_early_index() {
+        let dir = b"/nonexistent-fsearch-early-scope/src";
+        let idx = Index::build(folder_listings(dir), 0, 0, b"/h");
+        assert_eq!(idx.n, 1);
+        assert_eq!(idx.lookup(dir), None);
+    }
+
     /// The same event id with a newer file is a new save. An equal mtime is not.
     #[test]
     fn same_event_id_newer_mtime_reloads() {
@@ -1620,6 +1659,7 @@ mod tests {
     fn home_with_trailing_slash() {
         assert_eq!(gated("/h/")[0], b"/h/Desktop");
         assert_eq!(follower("home", "/h//").home(), "/h");
+        assert_eq!(follower("root-home", "///").home(), "/");
     }
 
     /// Skip entries are folders however written: "/a/" is /a, and an empty

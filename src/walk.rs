@@ -197,7 +197,7 @@ pub fn yield_to_searches() {
 }
 
 pub fn blocked(path: &[u8]) -> bool {
-    SKIP.get().is_some_and(|s| s.iter().any(|s| path.starts_with(s.as_slice()) && (path.len() == s.len() || path[s.len()] == b'/')))
+    SKIP.get().is_some_and(|s| s.iter().any(|dir| crate::engine::under(path, dir)))
 }
 
 /// A folder holding a regular file named CACHEDIR.TAG is a cache wherever
@@ -315,7 +315,7 @@ fn scan_with(root: &[u8], threads: usize, disk: bool) -> Vec<Listing> {
         return vec![l];
     }
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).start_handler(|_| crate::no_materialize()).build().unwrap();
-    let ctx = Ctx { next_id: AtomicU32::new(1), out: (0..threads + 1).map(|_| Mutex::new(Vec::new())).collect(), disk };
+    let ctx = Ctx { next_id: AtomicU32::new(1), out: (0..=pool.current_num_threads()).map(|_| Mutex::new(Vec::new())).collect(), disk };
     pool.scope(|s| descend(s, fd, path, l, &ctx));
     let parts: Vec<Vec<Listing>> = ctx.out.into_iter().map(|m| m.into_inner().unwrap()).collect();
     let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
@@ -769,5 +769,16 @@ mod tests {
         let mut l = Listing::default();
         assert!(!list_fd(-1, &mut l));
         assert!(l.failed && l.ents.is_empty());
+    }
+
+    #[test]
+    fn scan_with_default_thread_count() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("walk-default-{}", std::process::id()));
+        for i in 0..32 {
+            std::fs::create_dir_all(root.join(i.to_string())).unwrap();
+        }
+        let listings = scan(root.as_os_str().as_bytes(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(listings.len(), 33);
     }
 }
