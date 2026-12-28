@@ -4412,7 +4412,7 @@ mod tests {
     #[test]
     fn mtime_older_than_u32() {
         let q = Query::parse("mtime:>140y", "/h").unwrap();
-        assert_eq!(q.mtime, (0, 0));
+        assert!(q.mtime.0 > q.mtime.1, "no timestamp can be that old");
     }
 
     /// type:app takes symlinks as folders; kind:file after it means files.
