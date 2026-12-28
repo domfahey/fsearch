@@ -3756,6 +3756,7 @@ struct NameKey {
     not_exts: Vec<Vec<u8>>,
     globs: Vec<(String, bool)>,
     name_re: Option<String>,
+    path_words: bool,        // A slash disables the joined-word score bonus.
     path_re: Option<String>, // Anchored suffixes filter the name table too.
     /// The entry range whose names alone were scored, if not all.
     scope: Option<(usize, usize)>,
@@ -3769,6 +3770,7 @@ impl NameKey {
             not_exts: q.not_exts.clone(),
             globs: q.globs.iter().map(|g| (g.text.clone(), g.negate)).collect(),
             name_re: q.name_re.as_ref().map(|r| r.as_str().to_string()),
+            path_words: q.tokens.iter().any(|t| t.under),
             path_re: q.path_re.as_ref().map(|r| r.as_str().to_string()),
             scope,
         }
@@ -4182,6 +4184,20 @@ fn rank_tweaks(flags: u8, kind: u8, mtime: u32, now: u32) -> i32 {
 mod tests {
     use super::*;
     use crate::walk::{Listing, NONE, RawEnt};
+
+    #[test]
+    fn cached_scores_distinguish_paths_from_words() {
+        let l = live();
+        let score = |l: &Live, s: &str| {
+            let q = Query::parse(s, "/h").unwrap();
+            let pos = q.tokens.iter().collect::<Vec<_>>();
+            let table = Searcher { live: l }.names(&q, &pos, &[], 1, l.base.n);
+            table.names.get(l.base.ent_names().get(1)).unwrap().score
+        };
+        for s in ["a bc", "a/bc", "a bc"] {
+            assert_eq!(score(&l, s), score(&live(), s), "{s}");
+        }
+    }
 
     #[test]
     fn cached_path_suffix_does_not_hide_later_hits() {
