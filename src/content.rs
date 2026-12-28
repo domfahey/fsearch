@@ -1930,6 +1930,7 @@ fn glob_regex(g: &[u8]) -> Option<String> {
     }
     // The tokens read so far; inside {}, one list per alternative after it.
     let mut stack: Vec<Vec<T>> = vec![Vec::new()];
+    let mut no_more_classes = false;
     let mut i = 0;
     while i < g.len() {
         let depth = stack.len();
@@ -1956,7 +1957,7 @@ fn glob_regex(g: &[u8]) -> Option<String> {
                     }
                 }
             }
-            b'[' => {
+            b'[' if !no_more_classes => {
                 // A class; unclosed, a literal '['.
                 let neg = matches!(g.get(i + 1), Some(b'!' | b'^'));
                 let start = i + 1 + neg as usize;
@@ -1985,7 +1986,11 @@ fn glob_regex(g: &[u8]) -> Option<String> {
                         top.push(T::Class(re));
                         i = end;
                     }
-                    None => top.push(T::Lit(b'[')),
+                    None => {
+                        // Later classes would search a suffix of the same bytes.
+                        no_more_classes = true;
+                        top.push(T::Lit(b'['));
+                    }
                 }
             }
             b'{' if depth > 1 => return None,
@@ -5122,6 +5127,16 @@ mod tests {
             assert_eq!(rules.decide(b"dir/a.b", false), Some(true));
             assert_eq!(rules.decide(b"dir/a/b", false), None, "{pattern}");
         }
+    }
+
+    #[test]
+    fn ignore_unclosed_classes_scan_once() {
+        let mut pattern = b"[ab]".to_vec();
+        pattern.extend_from_slice(&[b'['; 32_000]);
+        let start = std::time::Instant::now();
+        let re = glob_regex(&pattern).unwrap();
+        assert_eq!(re.matches(r"\x5b").count(), 32_000);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
