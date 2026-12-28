@@ -690,7 +690,7 @@ fn dir_mark_drops(p: &[u8], dirs: &HashMap<Vec<u8>, bool>, restaged: &BTreeSet<V
 }
 
 /// Merge one status read into `old`: drop what the pathspecs covered, keep the rest, insert `found`.
-fn apply_status(old: &Snap, dirs: &HashMap<Vec<u8>, bool>, restaged: &BTreeSet<Vec<u8>>, found: Vec<(Vec<u8>, u8)>) -> Snap {
+fn apply_status(old: &Snap, dirs: &HashMap<Vec<u8>, bool>, restaged: &BTreeSet<Vec<u8>>, found: impl IntoIterator<Item = (Vec<u8>, u8)>) -> Snap {
     let mut s = old.clone();
     s.files.retain(|p, _| !covers(p, dirs) && !restaged.contains(&p[..]));
     s.dirs.retain(|p, _| !dir_mark_drops(p, dirs, restaged));
@@ -712,8 +712,8 @@ fn insert(s: &mut Snap, path: Vec<u8>, bits: u8) {
 }
 
 /// `git status --porcelain=v2 -z` as (path, status bits); folders end in `/`.
-fn parse(out: &[u8]) -> Vec<(Vec<u8>, u8)> {
-    let mut v = Vec::new();
+fn parse(out: &[u8]) -> HashMap<Vec<u8>, u8> {
+    let mut v = HashMap::new();
     let mut recs = out.split(|&b| b == 0);
     while let Some(rec) = recs.next() {
         let field = |n: usize| rec.splitn(n + 1, |&b| b == b' ').nth(n);
@@ -729,7 +729,8 @@ fn parse(out: &[u8]) -> Vec<(Vec<u8>, u8)> {
             _ => (None, 0),
         };
         if let Some(p) = path.filter(|p| !p.is_empty()) {
-            v.push((p.to_vec(), bits));
+            // A staged deletion and its replacement have separate records.
+            *v.entry(p.to_vec()).or_default() |= bits;
         }
     }
     v
@@ -792,6 +793,17 @@ mod tests {
     }
 
     #[test]
+    fn staged_deletion_and_untracked_replacement_coexist() {
+        let Some((d, git)) = test_repo("replacement") else { return };
+        git(&["rm", "--cached", "-f", "a.txt"]);
+        let g = Git::new("/nonexistent-fsearch-home");
+        let r = g.add(d.as_os_str().as_bytes());
+        let snapshot = g.read_all(&r).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert_eq!(snapshot.status(b"a.txt"), STAGED | DELETED | UNTRACKED);
+    }
+
+    #[test]
     fn empty_root_forgets_untracked_files() {
         let Some((d, git)) = test_repo("empty-root") else { return };
         git(&["rm", "-q", "-f", "a.txt"]);
@@ -814,7 +826,7 @@ mod tests {
         git(&["add", "-N", "new"]);
         let changes = parse(&git(&status_args()));
         std::fs::remove_dir_all(d).unwrap();
-        let bits = changes.iter().find(|(p, _)| p == b"new").unwrap().1;
+        let bits = changes[b"new".as_slice()];
         assert!(Sel::Modified.test(Some(bits)));
         assert!(!Sel::Staged.test(Some(bits)));
         assert_eq!(word(bits), Some("added"));
@@ -844,7 +856,7 @@ mod tests {
     fn parses_status() {
         let out = b"1 .M N... 100644 100644 100644 a b src/main.rs\x001 A. N... 0 100644 100644 a b new.rs\x002 R. N... 100644 100644 100644 a b R100 to.rs\x00from.rs\x00u UU N... 1 2 3 4 a b c x.rs\x00? junk/\x00! target/\x00";
         let v = parse(out);
-        let get = |p: &[u8]| v.iter().find(|(q, _)| q == p).map(|(_, b)| *b);
+        let get = |p: &[u8]| v.get(p).copied();
         assert_eq!(get(b"src/main.rs"), Some(MODIFIED));
         assert_eq!(get(b"new.rs"), Some(STAGED | ADDED));
         assert_eq!(get(b"to.rs"), Some(STAGED | RENAMED));
