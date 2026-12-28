@@ -132,6 +132,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn concurrent_opens_count_once_per_debounce_window() {
+        let f = Frecency::load(PathBuf::new());
+        // Keep this test in memory, without starting the delayed writer.
+        f.saving.store(true, Ordering::Relaxed);
+        let path = "/p/猫.rs".as_bytes();
+        for (now, expected) in [(100, 1.0), (129, 1.0), (130, 1.0 + decay(30))] {
+            let barrier = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        barrier.wait();
+                        assert_eq!(f.open(path, now), expected);
+                    });
+                }
+            });
+        }
+        assert_eq!(f.under(b"/p", 130), [(path.to_vec(), 1.0 + decay(30))]);
+    }
+
+    #[test]
     fn malformed_history_cannot_poison_new_opens() {
         let path = std::env::temp_dir().join(format!("fsearch-scores-{}", std::process::id()));
         let rows = b"2\t100\t/good\nNaN\t100\t/nan\n1e50\t100\t/overflow\n-2\t100\t/negative\n1\tinf\t/time\n1\t4294967296\t/past_max\n";
