@@ -1206,8 +1206,21 @@ fn clip(line: &str, pat: &str, max: usize) -> String {
         return t.to_string();
     }
     let at = if pat.is_empty() { None } else { t.to_lowercase().find(&pat.to_lowercase()) };
-    let start = at.map_or(0, |i| i.saturating_sub(max / 3));
-    let start = (0..=start).rev().find(|&i| t.is_char_boundary(i)).unwrap_or(0);
+    // Map the lowercase byte offset back to the original character position.
+    let start = at.map_or(0, |mut i| {
+        let pos = t
+            .chars()
+            .take_while(|c| {
+                let bytes = c.to_lowercase().map(char::len_utf8).sum::<usize>();
+                if i < bytes {
+                    return false;
+                }
+                i -= bytes;
+                true
+            })
+            .count();
+        t.char_indices().nth(pos.saturating_sub(max / 3)).map_or(0, |(i, _)| i)
+    });
     let end = t[start..].char_indices().nth(max).map_or(t.len(), |(i, _)| start + i);
     format!("{}{}{}", if start > 0 { "…" } else { "" }, &t[start..end], if end < t.len() { "…" } else { "" })
 }
@@ -1265,6 +1278,16 @@ fn file_uri(u: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_match_survives_case_mapping() {
+        for prefix in ["İ", "K", "界", "x"] {
+            let line = format!("{}Needle{}", prefix.repeat(90), "y".repeat(200));
+            let excerpt = clip(&line, "needle", 120);
+            assert!(excerpt.contains("Needle"), "{prefix}: {excerpt}");
+            assert!(excerpt.chars().count() <= 122);
+        }
+    }
 
     /// Context lines come from files of up to 8 MB; one that turns out
     /// longer is not read to its end first.
