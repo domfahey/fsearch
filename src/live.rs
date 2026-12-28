@@ -10,6 +10,9 @@ use crate::index::{Index, enc_size};
 use crate::walk::{self, FLAG_MOUNT, KIND_DIR, Listing, NONE, RawEnt};
 use std::collections::{BTreeMap, HashMap};
 
+// A mount hides the old subtree. Unmounting exposes a folder to scan again.
+const STRUCTURAL: u8 = 3 | FLAG_MOUNT;
+
 #[derive(Clone, Copy)]
 pub struct OEnt {
     pub kind: u8,
@@ -247,8 +250,8 @@ impl Live {
             }
             let name = &listing.names[r.name_off as usize..][..r.name_len as usize];
             let was_dir = match cur.get(name) {
-                Some(Some(c)) => self.base.kind(*c as usize) & 3 == KIND_DIR,
-                Some(None) => self.over.get(&join(&f.path, name)).is_some_and(|o| o.kind & 3 == KIND_DIR),
+                Some(Some(c)) => self.base.kind(*c as usize) & STRUCTURAL == KIND_DIR,
+                Some(None) => self.over.get(&join(&f.path, name)).is_some_and(|o| o.kind & STRUCTURAL == KIND_DIR),
                 None => false,
             };
             if !was_dir {
@@ -311,8 +314,17 @@ impl Live {
             return Applied::Done;
         }
         let Some(listing) = f.listing else {
-            if f.attrs.is_none() {
-                self.remove_path(&p);
+            match f.attrs {
+                None => self.remove_path(&p),
+                Some(now) if now.kind & 3 != KIND_DIR => {
+                    // A directory event can arrive before its parent's listing.
+                    let old = self.over.get(&p).map(|o| o.kind).or_else(|| self.base_alive(&p).map(|i| self.base.kind(i as usize)));
+                    if old.is_some_and(|k| k & 3 == KIND_DIR) {
+                        self.remove_path(&p);
+                        self.put(p, now);
+                    }
+                }
+                Some(_) => {} // Unreadable directory: keep its children.
             }
             return Applied::Done;
         };
@@ -329,7 +341,7 @@ impl Live {
                 Some(Some(c)) => {
                     let c = c as usize;
                     let was_kind = self.base.kind(c);
-                    if was_kind & 3 != now.kind & 3 {
+                    if was_kind & STRUCTURAL != now.kind & STRUCTURAL {
                         // A folder no more: what was added in it goes too.
                         if was_kind & 3 == KIND_DIR {
                             self.trees.push(child.clone());
@@ -338,14 +350,16 @@ impl Live {
                         self.kill_subtree(c as u32);
                         let scan = f.scans.remove(&child);
                         self.add_new(child, now, scan);
-                    } else if now.kind & 3 != KIND_DIR && (self.base.size_raw(c) != enc_size(now.size) || self.base.mtime(c) != now.mtime) {
+                    } else if now.kind & 3 != KIND_DIR
+                        && (was_kind != now.kind || self.base.size_raw(c) != enc_size(now.size) || self.base.mtime(c) != now.mtime)
+                    {
                         self.kill(c as u32);
                         self.put(child, now);
                     }
                 }
                 Some(None) => {
                     let old = self.over[&child];
-                    if old.kind & 3 != now.kind & 3 {
+                    if old.kind & STRUCTURAL != now.kind & STRUCTURAL {
                         if old.kind & 3 == KIND_DIR {
                             self.trees.push(child.clone());
                         }
@@ -612,13 +626,60 @@ pub fn lstat(path: &[u8]) -> Option<OEnt> {
         libc::S_IFLNK => walk::KIND_LINK,
         _ => walk::KIND_OTHER,
     };
-    Some(OEnt::new(path, kind, st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
+    let hidden = if st.st_flags & libc::UF_HIDDEN != 0 { walk::FLAG_HIDDEN } else { 0 };
+    Some(OEnt::new(path, kind | hidden, st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn relisted_folder_became_a_file() {
+        let d = std::env::temp_dir().join(format!("fsearch-relisted-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("swap")).unwrap();
+        std::fs::write(d.join("swap/old"), "x").unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes();
+        let mut live = Live::new(base_for(root));
+        let swap = join(root, b"swap");
+        std::fs::write(d.join("swap/new"), "y").unwrap();
+        live.apply_dir(&swap, false);
+        std::fs::remove_dir_all(d.join("swap")).unwrap();
+        std::fs::write(d.join("swap"), "abc").unwrap();
+        for _ in 0..2 {
+            live.apply_dir(&swap, false);
+        }
+        std::fs::remove_dir_all(d).unwrap();
+        let saved = Index::build(live.to_listings(), 0, 0, b"");
+        let id = saved.lookup_exact(&swap).unwrap() as usize;
+        assert_eq!(saved.kind(id) & 3, walk::KIND_FILE);
+        assert_eq!(saved.size_of(id), 3);
+        assert!(live.current_children(&swap).is_empty());
+        assert_eq!(live.trees, [swap]);
+    }
+
+    #[test]
+    fn overlay_limits_keep_the_same_prefix() {
+        use crate::query::{Query, Searcher};
+        let mut live = Live::new(Index::build(vec![Listing::default()], 0, 0, b""));
+        for i in (0..300).rev() {
+            let path = format!("/item{i:03}").into_bytes();
+            let kind = if i % 2 == 0 { KIND_DIR } else { walk::KIND_FILE };
+            live.put(path.clone(), OEnt::new(&path, kind, 0, 0));
+        }
+        let paths = |limit| {
+            let q = Query::parse(&format!("item limit:{limit}"), "/h").unwrap();
+            Searcher { live: &live }.search(&q).into_iter().map(|h| h.over.unwrap()).collect::<Vec<_>>()
+        };
+        let all = paths(300);
+        assert_eq!(all.len(), 300);
+        assert_eq!(all[0], b"/item001");
+        for n in [0, 1, 2, 149, 150, 151, 299] {
+            assert_eq!(paths(n), all[..n], "limit {n}");
+        }
+    }
 
     /// An index of `root` with real paths: the folders above it as one-entry
     /// listings, then a scan of it.
@@ -687,6 +748,69 @@ mod tests {
         assert_eq!(found(&live, "in:/DIR/foo keep"), 1);
         live.remove_path(b"/dir/Foo");
         assert_eq!((found(&live, "keep"), found(&live, "Foo kind:dir")), (0, 0));
+    }
+
+    #[test]
+    fn mount_changes_replace_the_subtree() {
+        let one = |name: &[u8], kind, child| Listing {
+            names: name.to_vec(),
+            ents: vec![RawEnt { name_off: 0, name_len: name.len() as u16, kind, size: 0, mtime: 0, child }],
+            ..Listing::default()
+        };
+        let root = one(b"disk", KIND_DIR, 1);
+        let child = Listing { id: 1, ..one(b"old", walk::KIND_FILE, NONE) };
+        let mut live = Live::new(Index::build(vec![root, child], 0, 0, b""));
+        let event = |kind, scans| Fetched {
+            path: b"/".to_vec(),
+            recursive: false,
+            blocked: false,
+            attrs: None,
+            listing: Some(one(b"disk", kind, NONE)),
+            scans,
+        };
+        live.apply(event(KIND_DIR | FLAG_MOUNT, HashMap::new()));
+        assert!(live.base_alive(b"/disk/old").is_none());
+        let scan = vec![one(b"new", walk::KIND_FILE, NONE)];
+        live.apply(event(KIND_DIR, HashMap::from([(b"/disk".to_vec(), scan)])));
+        assert!(live.over.contains_key(&b"/disk/new"[..]));
+        live.apply(event(KIND_DIR | FLAG_MOUNT, HashMap::new()));
+        assert!(!live.over.contains_key(&b"/disk/new"[..]));
+    }
+
+    #[test]
+    fn recursive_fetch_keeps_hidden_flag() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::env::temp_dir().join(format!("fsearch-hidden-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        use std::os::fd::AsRawFd;
+        assert_eq!(unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_HIDDEN) }, 0);
+        let live = Live::new(Index::build(vec![Listing::default()], 0, 0, b""));
+        let f = live.fetch(path.as_os_str().as_bytes(), true);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(f.attrs.unwrap().kind, walk::KIND_FILE | walk::FLAG_HIDDEN);
+    }
+
+    #[test]
+    fn hidden_flag_survives_relist_and_compaction() {
+        let listing = |kind| Listing {
+            names: b"file".to_vec(),
+            ents: vec![RawEnt { name_off: 0, name_len: 4, kind, size: 10, mtime: 1, child: NONE }],
+            ..Listing::default()
+        };
+        for hidden in [walk::FLAG_HIDDEN, 0] {
+            let before = walk::KIND_FILE | (hidden ^ walk::FLAG_HIDDEN);
+            let mut live = Live::new(Index::build(vec![listing(before)], 0, 0, b""));
+            live.apply(Fetched {
+                path: b"/".to_vec(),
+                recursive: false,
+                blocked: false,
+                attrs: None,
+                listing: Some(listing(walk::KIND_FILE | hidden)),
+                scans: HashMap::new(),
+            });
+            let saved = Index::build(live.to_listings(), 0, 0, b"");
+            assert_eq!(saved.kind(saved.lookup(b"/file").unwrap() as usize), walk::KIND_FILE | hidden);
+        }
     }
 
     /// A recursive event on a mount point (/dev here) doesn't crawl the

@@ -453,13 +453,29 @@ impl Query {
             && let Ok(oq) = Query::parse_form(&o, home, base)
             && oq.tokens.len() == q.tokens.len()
         {
-            q.alt = Some(oq.tokens);
+            // Results are unioned, so each search must exclude both spellings.
+            let mut alt = oq.tokens;
+            let mut different = false;
+            for i in 0..q.tokens.len() {
+                if q.tokens[i].text != alt[i].text {
+                    if q.tokens[i].negate {
+                        q.tokens.push(alt[i].clone());
+                        alt.push(q.tokens[i].clone());
+                    } else {
+                        different = true;
+                    }
+                }
+            }
+            q.alt = different.then_some(alt);
         }
         Ok(q)
     }
 
     fn parse_form(s: &str, home: &str, base: Option<&str>) -> Result<Query, String> {
         let mut q = Query { size: (0, u64::MAX), mtime: (0, u32::MAX), limit: 50, ..Default::default() };
+        // Keep the last eight positive terms separately while parsing. Removing
+        // them from a growing list of exclusions on every word is quadratic.
+        let mut positive = std::collections::VecDeque::new();
         for word in split_words(s) {
             if let Some((k, v)) = word.split_once(':')
                 && q.filter_at(k, v, home, base)?
@@ -472,13 +488,21 @@ impl Query {
                 continue;
             }
             for (i, piece) in word.split('/').filter(|p| !p.is_empty()).enumerate() {
-                let n = q.tokens.len();
-                q.push_token(piece);
-                let grew = q.tokens.len() > n;
-                if let Some(t) = q.tokens.last_mut().filter(|t| i > 0 && grew && !t.negate) {
-                    t.under = true;
+                let Some(t) = Self::piece(piece, i > 0) else { continue };
+                if t.negate {
+                    q.tokens.push(t);
+                } else {
+                    positive.push_back((q.tokens.len(), t));
+                    if positive.len() > 8 {
+                        positive.pop_front();
+                        positive[0].1.under = false;
+                    }
                 }
             }
+        }
+        // Each position counts only exclusions, so insert from the back.
+        for (i, t) in positive.into_iter().rev() {
+            q.tokens.insert(i, t);
         }
         q.fold_glob_exts();
         Ok(q)
@@ -487,7 +511,7 @@ impl Query {
     /// A glob whose names are all `*.ext` (`src/**/*.{c,h}`) leaves the
     /// name test to `exts`, which the name bitmaps answer at once.
     fn fold_glob_exts(&mut self) {
-        for g in self.globs.iter_mut().filter(|g| !g.negate) {
+        for g in self.globs.iter_mut().filter(|g| !g.negate && g.split()) {
             let Some(exts) = g.alts.iter().map(|a| a.name.as_ref()?.ext()).collect::<Option<Vec<_>>>() else { continue };
             self.exts = if self.exts.is_empty() { exts } else { self.exts.iter().filter(|e| exts.contains(e)).cloned().collect() };
             if self.exts.is_empty() {
@@ -516,6 +540,18 @@ impl Query {
     }
 
     pub fn push_token(&mut self, w: &str) {
+        let Some(t) = Self::piece(w, false) else { return };
+        if !t.negate && self.tokens.iter().filter(|t| !t.negate).count() >= 8 {
+            let first = self.tokens.iter().position(|t| !t.negate).unwrap();
+            self.tokens.remove(first);
+            if let Some(t) = self.tokens[first..].iter_mut().find(|t| !t.negate) {
+                t.under = false;
+            }
+        }
+        self.tokens.push(t);
+    }
+
+    fn piece(w: &str, under: bool) -> Option<Token> {
         let (mut t, mut negate, mut mode) = (w, false, Mode::Fuzzy);
         if let Some(r) = t.strip_prefix('!') {
             (t, negate, mode) = (r, true, Mode::Exact);
@@ -528,22 +564,13 @@ impl Query {
             (t, mode) = (r, Mode::Suffix);
         }
         if t.is_empty() {
-            return;
-        }
-        // Positive tokens are tracked in a u8 bitset: past 8, the first goes
-        // (a long path's top folders tell the least).
-        if !negate && self.tokens.iter().filter(|t| !t.negate).count() >= 8 {
-            let first = self.tokens.iter().position(|t| !t.negate).unwrap();
-            self.tokens.remove(first);
-            if let Some(t) = self.tokens[first..].iter_mut().find(|t| !t.negate) {
-                t.under = false;
-            }
+            return None;
         }
         let text: Vec<u8> = t.bytes().map(|b| b.to_ascii_lowercase()).collect();
         let mask = text.iter().fold(0, |m, &b| m | char_bit(b));
-        let mut t = Token { text, mask, mode, negate, edits: 0, deep: false, start: 0, rest: 0, under: false };
+        let mut t = Token { text, mask, mode, negate, edits: 0, deep: false, start: 0, rest: 0, under: under && !negate };
         t.set_typos(false);
-        self.tokens.push(t);
+        Some(t)
     }
 
     /// Path words ("a/b"), as bits of the positive tokens: those written
@@ -626,10 +653,7 @@ impl Query {
                 // mtime:<7d means "modified within the last 7 days".
                 let now = now_secs();
                 let (lo, hi) = range(v, parse_age)?;
-                self.mtime = (now.saturating_sub(hi.min(now as u64) as u32), now.saturating_sub(lo.min(now as u64) as u32));
-                if hi == u64::MAX {
-                    self.mtime.0 = 0;
-                }
+                self.mtime = if lo > now as u64 { (1, 0) } else { (now - hi.min(now as u64) as u32, now - lo as u32) };
             }
             "re" => self.name_re = Some(regex::bytes::Regex::new(&format!("(?i){v}")).map_err(|e| e.to_string())?),
             "path" => self.path_re = Some(regex::bytes::Regex::new(&format!("(?i){v}")).map_err(|e| e.to_string())?),
@@ -680,7 +704,7 @@ impl Query {
             return None;
         }
         let cut = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        let name = &path[cut + 1..];
+        let name = path.get(cut + 1..)?;
         if name.is_empty()
             || !self.kind_ok(kind)
             || (!self.exts.is_empty() && !ext_ok(name, &self.exts))
@@ -820,17 +844,21 @@ impl Part {
         if s == "**" {
             return Ok(Part::Any);
         }
-        if !s.contains(['*', '?', '[']) {
+        // Past the last ']', every '[' is literal. Repeatedly searching
+        // that suffix for a closing bracket would be quadratic.
+        let last_close = s.rfind(']').unwrap_or(0);
+        let simple = !s.contains('?') && !s[..last_close].contains('[');
+        if simple && !s.contains('*') {
             return Ok(Part::Lit(s.to_ascii_lowercase().into_bytes()));
         }
-        if !s.contains(['?', '[']) {
+        if simple {
             return Ok(Part::Star(s.split('*').map(|p| p.to_ascii_lowercase().into_bytes()).collect()));
         }
         // `*` any run, `?` one byte, `[..]` (or `[!..]`) a class; ASCII case.
         let (mut re, mut run, mut longest) = (String::from("(?is-u)^"), String::new(), String::new());
         let mut cs = s.char_indices();
         while let Some((i, c)) = cs.next() {
-            let close = s[i + 1..].find(']').filter(|_| c == '[');
+            let close = if c == '[' && i < last_close { s[i + 1..].find(']') } else { None };
             if matches!(c, '*' | '?') || close.is_some() {
                 if run.len() > longest.len() {
                     longest = std::mem::take(&mut run);
@@ -843,11 +871,12 @@ impl Part {
                 (_, Some(j)) => {
                     let class = &s[i + 1..i + 1 + j];
                     re.push('[');
-                    if let Some(c) = class.strip_prefix('!') {
-                        re.push('^');
-                        re.push_str(&c.replace(['\\', '[', '&', '~'], ""));
-                    } else {
-                        re.push_str(&class.replace(['\\', '[', '&', '~'], ""));
+                    let class = class.strip_prefix('!').inspect(|_| re.push('^')).unwrap_or(class);
+                    for c in class.chars() {
+                        if matches!(c, '\\' | '[' | '&' | '~') {
+                            re.push('\\');
+                        }
+                        re.push(c);
                     }
                     re.push(']');
                     cs.by_ref().take_while(|&(k, _)| k < i + 1 + j).for_each(drop);
@@ -958,11 +987,27 @@ impl Glob {
 
 /// Do `parts` spell the folder names `names` exactly (`**` any run)?
 fn parts_match(parts: &[Part], names: &[&[u8]]) -> bool {
-    match parts.split_first() {
-        None => names.is_empty(),
-        Some((Part::Any, rest)) => (0..=names.len()).any(|k| parts_match(rest, &names[k..])),
-        Some((p, rest)) => names.split_first().is_some_and(|(n, more)| p.matches(n) && parts_match(rest, more)),
+    // Only the last ** needs to grow: it can absorb anything that
+    // shifting an earlier ** would leave before the remaining suffix.
+    let (mut i, mut j, mut star) = (0, 0, None);
+    while j < names.len() {
+        match parts.get(i) {
+            Some(Part::Any) => {
+                i += 1;
+                star = Some((i, j));
+            }
+            Some(p) if p.matches(names[j]) => {
+                i += 1;
+                j += 1;
+            }
+            _ => {
+                let Some((resume, start)) = star else { return false };
+                (i, j) = (resume, start + 1);
+                star = Some((i, j));
+            }
+        }
     }
+    parts[i..].iter().all(|p| matches!(p, Part::Any))
 }
 
 /// `~` and `~/...` expand against `home`. `~user` is left as written.
@@ -981,66 +1026,63 @@ pub fn expand_home(p: &str, home: &str) -> String {
 /// `w` with its brace groups expanded: `*.{c,h}` is `*.c` and `*.h`.
 /// Groups nest. More than 64 alternatives is an error. An unclosed `{` is left as written.
 fn expand_braces(w: &str) -> Result<Vec<String>, String> {
-    fn matching(w: &str, open: usize) -> Option<usize> {
-        let mut depth = 0i32;
-        for (i, b) in w.as_bytes().iter().enumerate().skip(open) {
-            match b {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+    if !w.contains('{') {
+        return Ok(vec![w.to_string()]);
     }
-    fn parts(body: &str) -> Vec<&str> {
-        let (mut out, mut start, mut depth) = (Vec::new(), 0, 0i32);
-        for (i, b) in body.as_bytes().iter().enumerate() {
-            match b {
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                b',' if depth == 0 => {
-                    out.push(&body[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
+    // Link each opener and comma to the next separator in its group.
+    // Unmatched closing braces are literal, as is the first unclosed group.
+    let mut next = vec![0; w.len()];
+    let mut stack = Vec::new();
+    for (i, b) in w.bytes().enumerate() {
+        match b {
+            b'{' => stack.push((i, i)),
+            b',' if let Some((_, prev)) = stack.last_mut() => {
+                next[*prev] = i;
+                *prev = i;
             }
-        }
-        out.push(&body[start..]);
-        out
-    }
-    fn walk(w: &str, out: &mut Vec<String>) -> Result<(), String> {
-        let Some(open) = w.find('{') else {
-            out.push(w.to_string());
-            return Ok(());
-        };
-        let Some(close) = matching(w, open) else {
-            out.push(w.to_string());
-            return Ok(());
-        };
-        let (head, body, tail) = (&w[..open], &w[open + 1..close], &w[close + 1..]);
-        let mut tails = Vec::new();
-        walk(tail, &mut tails)?;
-        for alt in parts(body) {
-            let mut expanded = Vec::new();
-            walk(alt, &mut expanded)?;
-            for e in expanded {
-                for t in &tails {
-                    if out.len() >= 64 {
-                        return Err("too many alternatives".into());
-                    }
-                    out.push(format!("{head}{e}{t}"));
-                }
+            b'}' if let Some((_, prev)) = stack.pop() => {
+                next[prev] = i;
+                next[i] = i;
             }
+            _ => {}
         }
-        Ok(())
     }
+    let end = stack.first().map_or(w.len(), |&(open, _)| open);
     let mut out = Vec::new();
-    walk(w, &mut out)?;
+    let mut pending = vec![(0, String::new())];
+    while let Some((mut i, mut text)) = pending.pop() {
+        while i < end {
+            match w.as_bytes()[i] {
+                b'{' => {
+                    let base = pending.len();
+                    let mut sep = next[i];
+                    while sep != next[sep] {
+                        if pending.len() + out.len() >= 63 {
+                            return Err("too many alternatives".into());
+                        }
+                        pending.push((sep + 1, text.clone()));
+                        sep = next[sep];
+                    }
+                    pending[base..].reverse();
+                }
+                b',' if next[i] != 0 => {
+                    while i != next[i] {
+                        i = next[i];
+                    }
+                }
+                b'}' if next[i] != 0 => {}
+                _ => {
+                    let c = w[i..].chars().next().unwrap();
+                    text.push(c);
+                    i += c.len_utf8();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        text.push_str(&w[end..]);
+        out.push(text);
+    }
     Ok(out)
 }
 
@@ -1152,10 +1194,11 @@ pub fn split_words(s: &str) -> Vec<String> {
 fn range(v: &str, p: fn(&str) -> Option<(u64, bool)>) -> Result<(u64, u64), String> {
     let bad = || format!("bad range {v}");
     let below = |s: &str| p(s).map(|(x, whole)| if whole { x.checked_sub(1) } else { Some(x) });
-    let p = |s: &str| p(s).map(|(x, _)| x);
     if let Some(r) = v.strip_prefix(">=") {
-        return Ok((p(r).ok_or_else(bad)?, u64::MAX));
+        let (x, whole) = p(r).ok_or_else(bad)?;
+        return Ok(x.checked_add(u64::from(!whole)).map_or((1, 0), |lo| (lo, u64::MAX)));
     }
+    let p = |s: &str| p(s).map(|(x, _)| x);
     // Strict bounds past the ends are empty, (1, 0).
     if let Some(r) = v.strip_prefix('>') {
         return Ok(p(r).ok_or_else(bad)?.checked_add(1).map_or((1, 0), |lo| (lo, u64::MAX)));
@@ -2148,16 +2191,32 @@ impl Searcher<'_> {
     /// The folders from `d` down that `parts` spells.
     fn walk(&self, d: u32, parts: &[Part], out: &mut Vec<u32>) {
         let idx = &self.live.base;
-        // d's child folders: dir ids follow entry order.
-        let (s, l, de) = (idx.dir_start(d as usize), idx.dir_len(d as usize), idx.dir_entries());
-        let kids = idx.dirs_before(s) as u32..idx.dirs_before(s + l) as u32;
-        match parts.split_first() {
-            None => out.push(d),
-            Some((Part::Any, rest)) => {
-                self.walk(d, rest, out);
-                kids.for_each(|c| self.walk(c, parts, out));
+        let de = idx.dir_entries();
+        let first_star = parts.iter().position(|p| matches!(p, Part::Any));
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![(d, 0)];
+        while let Some((d, i)) = stack.pop() {
+            let Some(part) = parts.get(i) else {
+                out.push(d);
+                continue;
+            };
+            let s = idx.dir_start(d as usize);
+            let kids = idx.dirs_before(s) as u32..idx.dirs_before(s + idx.dir_len(d as usize)) as u32;
+            if matches!(part, Part::Any) {
+                if matches!(parts.get(i + 1), Some(Part::Any)) {
+                    stack.push((d, i + 1));
+                    continue;
+                }
+                // Different splits between globstars can reach the same
+                // folder at the same star. Explore that suffix only once.
+                if Some(i) != first_star && !seen.insert((d, i)) {
+                    continue;
+                }
+                stack.extend(kids.map(|c| (c, i)));
+                stack.push((d, i + 1));
+            } else {
+                stack.extend(kids.filter(|&c| part.matches(&idx.name(de.get(c as usize) as usize))).map(|c| (c, i + 1)));
             }
-            Some((p, rest)) => kids.filter(|&c| p.matches(&idx.name(de.get(c as usize) as usize))).for_each(|c| self.walk(c, rest, out)),
         }
     }
 
@@ -3508,16 +3567,16 @@ impl Searcher<'_> {
                 let dir = &path[..cut];
                 if let Some(score) = q.match_path_with(path, o.kind, o.size, o.mtime, |_| *memo.entry(dir).or_insert_with(|| q.dir_match(dir))) {
                     let score = score + o.prior as i32 + rank_tweaks(name_flags(&path[cut + 1..]), o.kind, o.mtime, now);
-                    out.push(Hit { score, idx: u32::MAX, over: Some(path.clone()) });
+                    let key = entry_key(score, i32::MAX as u32, o.kind & 3 == KIND_FILE);
+                    out.push((key, Hit { score, idx: u32::MAX, over: Some(path.clone()) }));
                 }
             }
             out
         };
         let mut hits = if cands.len() <= OVERLAY_CHUNK { score(&cands) } else { cands.par_chunks(OVERLAY_CHUNK).flat_map_iter(score).collect() };
-        // Best first, equal scores by path (the overlay map's order).
-        hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.over.cmp(&b.over)));
-        hits.truncate(q.limit);
-        hits
+        // Use the final file-first tie break before truncating, then path order.
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.over.cmp(&b.1.over)));
+        hits.into_iter().take(q.limit).map(|(_, hit)| hit).collect()
     }
 
     /// For each dir: which tokens its name or an ancestor's matches, with the
@@ -3755,6 +3814,8 @@ struct NameKey {
     not_exts: Vec<Vec<u8>>,
     globs: Vec<(String, bool)>,
     name_re: Option<String>,
+    path_words: bool,        // A slash disables the joined-word score bonus.
+    path_re: Option<String>, // Anchored suffixes filter the name table too.
     /// The entry range whose names alone were scored, if not all.
     scope: Option<(usize, usize)>,
 }
@@ -3767,6 +3828,8 @@ impl NameKey {
             not_exts: q.not_exts.clone(),
             globs: q.globs.iter().map(|g| (g.text.clone(), g.negate)).collect(),
             name_re: q.name_re.as_ref().map(|r| r.as_str().to_string()),
+            path_words: q.tokens.iter().any(|t| t.under),
+            path_re: q.path_re.as_ref().map(|r| r.as_str().to_string()),
             scope,
         }
     }
@@ -3778,6 +3841,7 @@ impl NameKey {
             && self.not_exts == prev.not_exts
             && self.globs == prev.globs
             && self.name_re == prev.name_re
+            && self.path_re == prev.path_re
             && self.scope == prev.scope
             && self.tokens.len() == prev.tokens.len()
             && self.tokens.iter().any(|t| !t.2)
@@ -4179,6 +4243,103 @@ mod tests {
     use super::*;
     use crate::walk::{Listing, NONE, RawEnt};
 
+    #[test]
+    fn unicode_exclusions_apply_to_both_searches() {
+        let mut root = Listing::default();
+        for name in ["café.txt", "cafe\u{301}.txt", "other.txt"] {
+            root.ents.push(RawEnt {
+                name_off: root.names.len() as u32,
+                name_len: name.len() as u16,
+                kind: KIND_FILE,
+                size: 0,
+                mtime: 1,
+                child: NONE,
+            });
+            root.names.extend_from_slice(name.as_bytes());
+        }
+        let live = Live::new(Index::build(vec![root], 0, 0, b""));
+        for input in ["txt !café", "txt !cafe\u{301}"] {
+            let q = Query::parse(input, "/h").unwrap();
+            let hits = Searcher { live: &live }.search(&q);
+            assert_eq!(hits.len(), 1, "{input}");
+            assert_eq!(&*live.base.name(hits[0].idx as usize), b"other.txt");
+        }
+    }
+
+    #[test]
+    fn empty_path_is_not_a_hit() {
+        let q = Query::parse("", "/h").unwrap();
+        assert_eq!(q.match_path(b"", KIND_FILE, 0, 0), None);
+        assert_eq!(q.match_path(b"/", KIND_FILE, 0, 0), None);
+        assert!(q.match_path(b"/a", KIND_FILE, 0, 0).is_some());
+    }
+
+    #[test]
+    fn cached_scores_distinguish_paths_from_words() {
+        let l = live();
+        let score = |l: &Live, s: &str| {
+            let q = Query::parse(s, "/h").unwrap();
+            let pos = q.tokens.iter().collect::<Vec<_>>();
+            let table = Searcher { live: l }.names(&q, &pos, &[], 1, l.base.n);
+            table.names.get(l.base.ent_names().get(1)).unwrap().score
+        };
+        for s in ["a bc", "a/bc", "a bc"] {
+            assert_eq!(score(&l, s), score(&live(), s), "{s}");
+        }
+    }
+
+    #[test]
+    fn cached_path_suffix_does_not_hide_later_hits() {
+        let l = live();
+        let searcher = Searcher { live: &l };
+        for (s, want) in [("path:c$", 1), ("path:d$", 1), ("", 2), ("path:xyz$", 0), ("path:ab", 2)] {
+            let q = Query::parse(s, "/h").unwrap();
+            for _ in 0..2 {
+                assert_eq!(searcher.search(&q).len(), want, "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn glob_classes_keep_punctuation() {
+        for c in ["&", "~", "[", "\\"] {
+            for neg in ["", "!"] {
+                let glob = format!("[{neg}a-c{c}]");
+                let part = Part::of(&glob).unwrap();
+                for name in [c, "B", "z"] {
+                    assert_eq!(part.matches(name.as_bytes()), (name != "z") == neg.is_empty(), "{glob} on {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn brace_extensions_stay_with_their_folders() {
+        let q = Query::parse("{src/*.rs,docs/*.md}", "/h").unwrap();
+        for (path, want) in [("/src/a.rs", true), ("/docs/b.md", true), ("/src/b.md", false), ("/docs/a.rs", false)] {
+            assert_eq!(q.match_path(path.as_bytes(), KIND_FILE, 0, 0).is_some(), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn unmatched_brackets_use_literal_matching() {
+        let name = "[".repeat(64_000);
+        let part = Part::of(&name).unwrap();
+        assert!(part.matches(name.as_bytes()));
+        assert!(matches!(part, Part::Lit(_)), "unclosed brackets need no regex");
+        assert!(Part::of("a[?").unwrap().matches(b"a[b"));
+        assert!(Part::of("[ab][[").unwrap().matches(b"a[["));
+    }
+
+    #[test]
+    fn unicode_glob_literals() {
+        for (glob, name) in [("é?.rs", "éA.rs"), ("[ab]猫*", "B猫.txt"), ("?🦀", "x🦀")] {
+            let part = Part::of(glob).unwrap();
+            assert!(part.matches(name.as_bytes()), "{glob}");
+            assert!(!part.matches(b"x"), "{glob}");
+        }
+    }
+
     /// An index of "/" holding files `abc` and `abd`.
     fn live() -> Live {
         let ent = |off| RawEnt { name_off: off, name_len: 3, kind: KIND_FILE, size: 1, mtime: 1, child: NONE };
@@ -4191,6 +4352,42 @@ mod tests {
         let l = live();
         let q = Query::parse(&format!("limit:{} ab", usize::MAX), "/h").unwrap();
         assert_eq!(Searcher { live: &l }.search(&q).len(), 2);
+    }
+
+    #[test]
+    fn mixed_exclusions_do_not_rescan_all_prior_tokens() {
+        let input = "!omit keep ".repeat(25_000);
+        let start = std::time::Instant::now();
+        let q = Query::parse(&input, "/h").unwrap();
+        assert_eq!(q.tokens.len(), 25_008);
+        assert!(q.tokens[..24_992].iter().all(|t| t.negate));
+        assert!(q.tokens[24_992..].chunks_exact(2).all(|pair| pair[0].negate && !pair[1].negate));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn long_paths_rank_the_actual_leaf_first() {
+        let q = Query::parse("a/b/c/d/e/f/g/h/i", "/h").unwrap();
+        let score = |path: &[u8]| q.match_path(path, KIND_FILE, 1, 1).unwrap();
+        assert!(score(b"/b/c/d/e/f/g/h/i") > score(b"/b/c/d/e/f/g/i/h"));
+        assert_eq!(q.path_bits(), (0b11111110, 0b10000000));
+    }
+
+    #[test]
+    fn inclusive_minimum_between_integers() {
+        assert_eq!(range(">=1.5", parse_size), Ok((2, u64::MAX)));
+        assert_eq!(range(">=1.5s", parse_age), Ok((2, u64::MAX)));
+        assert_eq!(range(">=1.5kb", parse_size), Ok((1500, u64::MAX)));
+        assert_eq!(range(">=18446744073709551615.1", parse_size), Ok((1, 0)));
+    }
+
+    #[test]
+    fn ages_before_epoch_are_empty() {
+        for filter in ["mtime:>200y", "mtime:200y", "mtime:200y..300y"] {
+            let q = Query::parse(filter, "/h").unwrap();
+            assert!(q.match_path(b"/f", KIND_FILE, 1, 0).is_none(), "{filter}");
+        }
+        assert!(Query::parse("mtime:<200y", "/h").unwrap().match_path(b"/f", KIND_FILE, 1, 0).is_some());
     }
 
     /// Strict bounds leave the bound out: size:>5 and size:<5 don't take 5.
@@ -4262,7 +4459,7 @@ mod tests {
     #[test]
     fn mtime_older_than_u32() {
         let q = Query::parse("mtime:>140y", "/h").unwrap();
-        assert_eq!(q.mtime, (0, 0));
+        assert!(q.mtime.0 > q.mtime.1, "no timestamp can be that old");
     }
 
     /// type:app takes symlinks as folders; kind:file after it means files.
@@ -4285,6 +4482,53 @@ mod tests {
         let only = Query::parse("type:app", "/h").unwrap();
         assert!(!only.kind_ok(KIND_FILE));
         assert!(only.kind_ok(KIND_DIR) && only.kind_ok(KIND_LINK));
+    }
+
+    #[test]
+    fn long_brace_sequences_stay_on_the_heap() {
+        let choices = expand_braces(&"{0,1}".repeat(6)).unwrap();
+        assert_eq!(choices, (0..64).map(|n| format!("{n:06b}")).collect::<Vec<_>>());
+        assert!(expand_braces(&"{0,1}".repeat(7)).is_err());
+        let repeated = "{x}".repeat(12000);
+        assert_eq!(expand_braces(&repeated).unwrap(), ["x".repeat(12000)]);
+        let nested = format!("{}a,b{}", "{".repeat(12000), "}".repeat(12000));
+        assert_eq!(expand_braces(&nested).unwrap(), ["a", "b"]);
+        assert_eq!(expand_braces("α{a,b}{}x{b,{c,d}").unwrap(), ["αax{b,{c,d}", "αbx{b,{c,d}"]);
+    }
+
+    #[test]
+    fn many_globstars_match_without_backtracking_over_partitions() {
+        assert!(parts_match(&vec![Part::Any; 20000], &[]));
+        let mut parts = (0..16).flat_map(|_| [Part::Any, Part::of("a").unwrap()]).collect::<Vec<_>>();
+        parts.push(Part::of("z").unwrap());
+        let mut names = vec![&b"a"[..]; 40];
+        assert!(!parts_match(&parts, &names));
+        names.push(b"z");
+        assert!(parts_match(&parts, &names));
+    }
+
+    #[test]
+    fn indexed_glob_walk_visits_each_match_once() {
+        let l = live();
+        let mut out = Vec::new();
+        let mut parts = vec![Part::Any; 20000];
+        parts.push(Part::of("missing").unwrap());
+        Searcher { live: &l }.walk(0, &parts, &mut out);
+        assert!(out.is_empty());
+
+        let dir = |id, child| Listing {
+            id,
+            names: b"a".to_vec(),
+            ents: vec![RawEnt { name_off: 0, name_len: 1, kind: KIND_DIR, size: 0, mtime: 0, child }],
+            failed: false,
+        };
+        let mut tree: Vec<_> = (0..40).map(|i| dir(i, i + 1)).collect();
+        tree.push(Listing { id: 40, ..Listing::default() });
+        let l = Live::new(Index::build(tree, 0, 0, b""));
+        let parts = (0..16).flat_map(|_| [Part::Any, Part::of("a").unwrap()]).collect::<Vec<_>>();
+        Searcher { live: &l }.walk(0, &parts, &mut out);
+        out.sort_unstable();
+        assert_eq!(out, (16..=40).collect::<Vec<_>>());
     }
 
     /// `{a,{b,c}}` is a, b and c. A flat group still expands, and 65 alternatives is an error.
