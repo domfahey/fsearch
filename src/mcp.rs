@@ -958,14 +958,10 @@ fn words(s: &str) -> Vec<String> {
     out
 }
 
-/// `*.rs`, `**/*.rs`, `*.{ts,tsx}`: the extensions, as `ext:` takes them.
+/// `*.rs`, `**/*.rs`, `*.ts,tsx`, `*.{ts,tsx}`: the extensions, as `ext:` takes them.
 fn ext_glob(w: &str) -> Option<String> {
     let rest = w.strip_prefix("**/").unwrap_or(w).strip_prefix("*.")?;
-    let list = match rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
-        Some(list) => list,
-        None if rest.contains(',') => return None,
-        None => rest,
-    };
+    let list = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')).unwrap_or(rest);
     let ok = !list.is_empty() && list.split(',').all(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
     ok.then(|| list.to_string())
 }
@@ -975,7 +971,6 @@ fn ext_glob(w: &str) -> Option<String> {
 fn is_glob(w: &str) -> bool {
     let wild = w.contains(['*', '?', '[']) || (w.contains('{') && w.contains(','));
     wild && (w.contains('/')
-        || (w.starts_with("*.") && w.contains(','))
         || (w.contains('{') && w.contains('}'))
         || (w.len() > 2 && w.starts_with('*') && w.ends_with('*') && !w[1..w.len() - 1].contains('*')))
 }
@@ -1502,9 +1497,15 @@ mod tests {
     }
 
     #[test]
-    fn literal_comma_in_extension() {
-        assert_eq!(split("*.rs,md", false).globs, ["*.rs,md"]);
-        assert_eq!(ext_glob("*.{rs,md}").as_deref(), Some("rs,md"));
+    fn comma_separated_extensions_become_filters() {
+        for query in ["*.ts,tsx", "**/*.ts,tsx", "*.{ts,tsx}"] {
+            let parts = split(query, false);
+            assert_eq!(parts.filters, ["ext:ts,tsx"], "{query}");
+            assert!(parts.globs.is_empty());
+        }
+        let parts = split("needle *.ts,tsx", true);
+        assert_eq!(parts.words, ["needle"]);
+        assert_eq!(parts.filters, ["ext:ts,tsx"]);
     }
 
     #[test]
