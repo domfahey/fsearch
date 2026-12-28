@@ -1392,7 +1392,7 @@ pub fn dec_size(v: u32) -> u64 {
 }
 
 /// The stored size meets inclusive `[lo, hi]`. Below 2 GiB it is exact.
-/// Above, it is the start of a 2 MiB bucket, and the true size is anywhere in that bucket.
+/// Above, buckets span 2 MiB except the last, which holds all larger sizes too.
 pub fn bucket_holds(raw: u32, lo: u64, hi: u64) -> bool {
     lo <= hi && dec_size(raw) <= hi && bucket_reaches(raw, lo)
 }
@@ -1400,7 +1400,7 @@ pub fn bucket_holds(raw: u32, lo: u64, hi: u64) -> bool {
 /// The stored size can be at least `lo` (a zone whose largest bucket is entirely below `lo` cannot).
 pub fn bucket_reaches(raw: u32, lo: u64) -> bool {
     let dec = dec_size(raw);
-    if raw & (1 << 31) == 0 { dec >= lo } else { dec.saturating_add(1 << 21) > lo }
+    if raw & (1 << 31) == 0 { dec >= lo } else { raw == u32::MAX || dec.saturating_add(1 << 21) > lo }
 }
 
 /// FxHash: interning 7.5M names wants a hasher cheaper than SipHash.
@@ -1562,6 +1562,17 @@ mod tests {
         let raw = enc_size(base);
         assert!(bucket_holds(raw, base + 1, base + 1));
         assert!(!bucket_holds(raw, base + 2, base + 1));
+    }
+
+    #[test]
+    fn saturated_size_bucket_keeps_its_files() {
+        for size in [(1u64 << 52) - 1, 1 << 52, i64::MAX as u64] {
+            let raw = enc_size(size);
+            assert!(bucket_reaches(raw, size), "{size}");
+            assert!(bucket_holds(raw, size, size));
+            assert!(!bucket_holds(raw, 0, dec_size(raw) - 1));
+        }
+        assert!(!bucket_reaches(enc_size(1 << 31), (1 << 31) + (1 << 21)));
     }
 
     #[test]
