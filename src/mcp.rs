@@ -1123,6 +1123,9 @@ fn is_def(line: &str, name: Option<&str>) -> bool {
                         });
                         end.map_or("", |e| t[e + 1..].trim_start())
                     });
+                    if *k != "class" && c_fn(line, n) {
+                        return true;
+                    }
                     tail.is_empty() || tail.starts_with(['{', ':', '(']) || ["where", "extends", "implements"].iter().any(|w| tail.starts_with(w))
                 }
                 _ => !tail.ends_with(';') || tail.contains(['=', '{']),
@@ -1141,10 +1144,9 @@ fn c_fn(line: &str, n: &str) -> bool {
     !line.starts_with([' ', '\t'])
         && !t.ends_with(';')
         && !t.starts_with("extern")
-        && t.find(n).is_some_and(|i| {
-            let (before, after) = (&t[..i], t[i + n.len()..].trim_start());
-            after.starts_with('(') && !before.contains(['=', '(']) && (before.is_empty() || before.ends_with([' ', '*']))
-        })
+        && t.split_once('(')
+            .and_then(|(decl, _)| decl.trim_end().strip_suffix(n))
+            .is_some_and(|before| !before.contains('=') && (before.is_empty() || before.ends_with([' ', '\t', '*'])))
 }
 
 /// Does a definition's first line open a body to show: `{`, a macro going
@@ -1490,5 +1492,13 @@ mod tests {
     fn literal_comma_in_extension() {
         assert_eq!(split("*.rs,md", false).globs, ["*.rs,md"]);
         assert_eq!(ext_glob("*.{rs,md}").as_deref(), Some("rs,md"));
+    }
+
+    #[test]
+    fn function_name_also_in_return_type() {
+        assert!(is_def("struct packet *packet(int n) {", Some("packet")));
+        assert!(is_def("packet_t\tpacket (int n)", Some("packet")));
+        assert!(!is_def("packet_t unpack_packet(int n)", Some("packet")));
+        assert!(!is_def("packet_t x = packet(n)", Some("packet")));
     }
 }
