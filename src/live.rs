@@ -311,8 +311,17 @@ impl Live {
             return Applied::Done;
         }
         let Some(listing) = f.listing else {
-            if f.attrs.is_none() {
-                self.remove_path(&p);
+            match f.attrs {
+                None => self.remove_path(&p),
+                Some(now) if now.kind & 3 != KIND_DIR => {
+                    // A directory event can arrive before its parent's listing.
+                    let old = self.over.get(&p).map(|o| o.kind).or_else(|| self.base_alive(&p).map(|i| self.base.kind(i as usize)));
+                    if old.is_some_and(|k| k & 3 == KIND_DIR) {
+                        self.remove_path(&p);
+                        self.put(p, now);
+                    }
+                }
+                Some(_) => {} // Unreadable directory: keep its children.
             }
             return Applied::Done;
         };
@@ -619,6 +628,31 @@ pub fn lstat(path: &[u8]) -> Option<OEnt> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn relisted_folder_became_a_file() {
+        let d = std::env::temp_dir().join(format!("fsearch-relisted-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("swap")).unwrap();
+        std::fs::write(d.join("swap/old"), "x").unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes();
+        let mut live = Live::new(base_for(root));
+        let swap = join(root, b"swap");
+        std::fs::write(d.join("swap/new"), "y").unwrap();
+        live.apply_dir(&swap, false);
+        std::fs::remove_dir_all(d.join("swap")).unwrap();
+        std::fs::write(d.join("swap"), "abc").unwrap();
+        for _ in 0..2 {
+            live.apply_dir(&swap, false);
+        }
+        std::fs::remove_dir_all(d).unwrap();
+        let saved = Index::build(live.to_listings(), 0, 0, b"");
+        let id = saved.lookup_exact(&swap).unwrap() as usize;
+        assert_eq!(saved.kind(id) & 3, walk::KIND_FILE);
+        assert_eq!(saved.size_of(id), 3);
+        assert!(live.current_children(&swap).is_empty());
+        assert_eq!(live.trees, [swap]);
+    }
 
     #[test]
     fn overlay_limits_keep_the_same_prefix() {
