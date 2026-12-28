@@ -3513,7 +3513,8 @@ impl Grep {
             GrepMode::Regex => case.regex_insensitive(pattern),
             _ => case.insensitive(pattern),
         };
-        let short = (1..=4096).contains(&pattern.len());
+        // Keep patterns containing a newline on the line-by-line regex path.
+        let short = (1..=4096).contains(&pattern.len()) && !pattern.contains('\n');
         let literal = match mode {
             GrepMode::Symbol if short && !case_insensitive => Some(Literal::Definition(memchr::memmem::Finder::new(pattern.as_bytes()).into_owned())),
             GrepMode::Literal if short && pattern.is_ascii() => Some(match case_insensitive {
@@ -5053,6 +5054,17 @@ fn open_ahead_sized(path: &[u8]) -> Option<(std::fs::File, u64)> {
 mod tests {
     use super::*;
     use crate::walk::{Listing, RawEnt};
+
+    #[test]
+    fn literal_matches_agree_with_single_pattern_or() {
+        for pat in ["a\nb", "A\nB", "é\nb", "a", "k", "ab", "ſ"] {
+            let single = Grep::new(pat, GrepMode::Literal).unwrap();
+            let union = Grep::any_of(&[pat], Case::Smart).unwrap();
+            for buf in ["", "a\nb\n", "A\nB", "é\nb", "abAB\r\nK k\nsſ"] {
+                assert_eq!(lines(&single, buf.as_bytes()), lines(&union, buf.as_bytes()), "{pat:?} in {buf:?}");
+            }
+        }
+    }
 
     #[test]
     fn skip_paths_expand_only_home_and_trim_slashes() {
